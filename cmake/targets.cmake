@@ -786,6 +786,7 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_tp_host
     shelf_hip_graph_util
     shelf_quant_io
+    shelf_cpu_moe_runtime
 )
 target_compile_options(shelf_mistral5_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_mistral5_model)

@@ -1,5 +1,13 @@
 #include <shelf/models/mistral5/state/residency.h>
 #include <shelf/weights/quant_tensor_io.h>
+#include <shelf/quantization/exl3/exl3_int8.h>
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <numeric>
+#include <sstream>
+#include <sys/mman.h>
+#include <thread>
 
 #include <shelf/core/gpu/gfx_arch.h>
 #include <shelf/kernels/optimized/linear/mxfp8.h>
@@ -197,6 +205,349 @@ Status upload_mxfp4_plane(gpu::GpuArena& arena, hipStream_t stream, const Mxfp4E
     } else {
         dst.row_ref = nullptr;
     }
+    return Status::make_ok();
+}
+
+std::vector<std::vector<std::uint64_t>> load_moe_freq_profile(std::uint32_t expected_experts) {
+    std::vector<std::vector<std::uint64_t>> out;
+    const char* env_path = std::getenv("SHELF_MISTRAL5_MOE_PROFILE");
+    if (env_path == nullptr || env_path[0] == '\0') {
+        return out;
+    }
+    std::string s(env_path);
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "0" || s == "off" || s == "none" || s == "false" || s == "no") {
+        std::fprintf(stderr, "mistral5: SHELF_MISTRAL5_MOE_PROFILE=%s (opt-out; using default 0..hot-1)\n", env_path);
+        return out;
+    }
+    const char* path = env_path;
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        std::fprintf(stderr, "mistral5: WARNING failed to open SHELF_MISTRAL5_MOE_PROFILE=%s, using default 0..hot-1\n", path);
+        return out;
+    }
+    std::string line;
+    std::size_t line_no = 0u;
+    std::size_t malformed_lines = 0u;
+    while (std::getline(ifs, line)) {
+        ++line_no;
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        std::vector<std::uint64_t> row;
+        std::uint64_t v = 0u;
+        while (iss >> v) row.push_back(v);
+        if (row.size() == expected_experts + 1u) {
+            row.erase(row.begin());
+        }
+        if (row.size() == expected_experts) {
+            out.push_back(std::move(row));
+        } else {
+            ++malformed_lines;
+            std::fprintf(stderr, "mistral5: WARNING malformed line %zu in SHELF_MISTRAL5_MOE_PROFILE=%s (got %zu cols, expected %u)\n",
+                         line_no, path, row.size(), expected_experts);
+        }
+    }
+    if (malformed_lines > 0u) {
+        std::fprintf(stderr, "mistral5: WARNING rejecting SHELF_MISTRAL5_MOE_PROFILE=%s due to %zu malformed line(s); falling back to default 0..hot-1\n",
+                     path, malformed_lines);
+        return {};
+    }
+    std::fprintf(stderr, "mistral5: loaded SHELF_MISTRAL5_MOE_PROFILE=%s (%zu layers x %u experts)\n",
+                 path, out.size(), expected_experts);
+    return out;
+}
+
+std::vector<std::uint32_t> compute_nonuniform_hot_budget(
+    const std::vector<std::vector<std::uint64_t>>& profile,
+    std::uint32_t main_moe_layers,
+    std::uint32_t total_moe_layers,
+    std::uint32_t num_experts,
+    std::uint32_t uniform_hot,
+    std::uint32_t floor_hot) {
+    std::vector<std::uint32_t> budget(total_moe_layers, uniform_hot);
+    if (profile.size() < main_moe_layers || main_moe_layers == 0u || uniform_hot >= num_experts) {
+        return budget;
+    }
+    const std::uint32_t eff_floor = std::min(floor_hot, uniform_hot);
+    const std::uint64_t total_main_budget = static_cast<std::uint64_t>(main_moe_layers) * uniform_hot;
+    const std::uint64_t base_used = static_cast<std::uint64_t>(main_moe_layers) * eff_floor;
+    if (total_main_budget <= base_used) return budget;
+    const std::uint64_t rem = total_main_budget - base_used;
+
+    struct Cand {
+        double gain;
+        std::uint32_t layer;
+        std::uint32_t rank;
+    };
+    std::vector<Cand> cands;
+    cands.reserve(static_cast<std::size_t>(main_moe_layers) * (num_experts - eff_floor));
+    for (std::uint32_t li = 0u; li < main_moe_layers; ++li) {
+        budget[li] = eff_floor;
+        std::vector<std::uint64_t> sv = profile[li];
+        sv.resize(num_experts, 0u);
+        std::sort(sv.begin(), sv.end(), std::greater<std::uint64_t>());
+        std::uint64_t tot = 0u;
+        for (std::uint64_t x : sv) tot += x;
+        const double denom = tot > 0u ? static_cast<double>(tot) : 1.0;
+        for (std::uint32_t rk = eff_floor; rk < num_experts; ++rk) {
+            cands.push_back(Cand{static_cast<double>(sv[rk]) / denom, li, rk});
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.gain != b.gain) return a.gain > b.gain;
+        if (a.layer != b.layer) return a.layer < b.layer;
+        return a.rank < b.rank;
+    });
+    for (std::uint64_t i = 0u; i < rem && i < cands.size(); ++i) {
+        ++budget[cands[i].layer];
+    }
+    return budget;
+}
+
+void build_layer_slot_partition(
+    std::uint32_t num_experts,
+    std::uint32_t hot_experts,
+    const std::vector<std::uint64_t>* freq_row,
+    std::vector<std::uint32_t>& hot_order,
+    std::vector<std::uint32_t>& cold_order,
+    std::vector<std::int32_t>& slot_map) {
+    std::vector<std::uint32_t> perm(num_experts);
+    std::iota(perm.begin(), perm.end(), 0u);
+    if (freq_row != nullptr && freq_row->size() == num_experts) {
+        std::stable_sort(perm.begin(), perm.end(), [&](std::uint32_t a, std::uint32_t b) {
+            return (*freq_row)[a] != (*freq_row)[b] ? ((*freq_row)[a] > (*freq_row)[b]) : (a < b);
+        });
+    }
+    hot_order.assign(perm.begin(), perm.begin() + hot_experts);
+    cold_order.assign(perm.begin() + hot_experts, perm.end());
+    slot_map.assign(num_experts, 0);
+    for (std::uint32_t h = 0u; h < hot_experts; ++h) {
+        slot_map[hot_order[h]] = static_cast<std::int32_t>(h);
+    }
+    for (std::uint32_t c = 0u; c < cold_order.size(); ++c) {
+        slot_map[cold_order[c]] = -static_cast<std::int32_t>(c) - 1;
+    }
+}
+
+Status upload_exl3_plane_slice(
+    gpu::GpuArena& arena, hipStream_t stream,
+    const Exl3ExpertPlaneHost& src,
+    const std::vector<std::uint32_t>& hot_order,
+    Exl3DeviceExpertPlane& dst, std::uint64_t& total_bytes) {
+    const std::uint32_t hot_experts = static_cast<std::uint32_t>(hot_order.size());
+    dst = Exl3DeviceExpertPlane{};
+    dst.num_experts = hot_experts;
+    dst.out_features = src.out_features;
+    dst.in_features = src.in_features;
+    dst.padded_out = src.padded_out;
+    dst.padded_in = src.padded_in;
+    dst.ka = src.ka;
+    dst.half = src.half;
+    dst.trellis_batch_stride_bytes = src.trellis_batch_stride_bytes;
+    dst.suh_batch_stride_bytes = src.suh_batch_stride_bytes;
+    dst.svh_batch_stride_bytes = src.svh_batch_stride_bytes;
+    if (hot_experts == 0u) return Status::make_ok();
+
+    const std::size_t t_bytes = static_cast<std::size_t>(hot_experts) * src.trellis_batch_stride_bytes;
+    const std::size_t suh_bytes = static_cast<std::size_t>(hot_experts) * src.suh_batch_stride_bytes;
+    const std::size_t svh_bytes = static_cast<std::size_t>(hot_experts) * src.svh_batch_stride_bytes;
+    std::vector<std::uint8_t> t_stage(t_bytes);
+    std::vector<std::uint8_t> suh_stage(suh_bytes);
+    std::vector<std::uint8_t> svh_stage(svh_bytes);
+    const auto* src_t = reinterpret_cast<const std::uint8_t*>(src.trellis.data());
+    const auto* src_suh = reinterpret_cast<const std::uint8_t*>(src.suh.data());
+    const auto* src_svh = reinterpret_cast<const std::uint8_t*>(src.svh.data());
+    for (std::uint32_t h = 0u; h < hot_experts; ++h) {
+        const std::size_t e = hot_order[h];
+        std::memcpy(t_stage.data() + static_cast<std::size_t>(h) * src.trellis_batch_stride_bytes,
+                    src_t + e * src.trellis_batch_stride_bytes, src.trellis_batch_stride_bytes);
+        std::memcpy(suh_stage.data() + static_cast<std::size_t>(h) * src.suh_batch_stride_bytes,
+                    src_suh + e * src.suh_batch_stride_bytes, src.suh_batch_stride_bytes);
+        std::memcpy(svh_stage.data() + static_cast<std::size_t>(h) * src.svh_batch_stride_bytes,
+                    src_svh + e * src.svh_batch_stride_bytes, src.svh_batch_stride_bytes);
+    }
+    void* p_t = nullptr;
+    void* p_suh = nullptr;
+    void* p_svh = nullptr;
+    Status st = upload_buffer(arena, stream, t_stage.data(), t_bytes, p_t);
+    if (!st.ok()) return st;
+    st = upload_buffer(arena, stream, suh_stage.data(), suh_bytes, p_suh);
+    if (!st.ok()) return st;
+    st = upload_buffer(arena, stream, svh_stage.data(), svh_bytes, p_svh);
+    if (!st.ok()) return st;
+    dst.trellis = static_cast<std::uint16_t*>(p_t);
+    dst.suh = static_cast<std::uint16_t*>(p_suh);
+    dst.svh = static_cast<std::uint16_t*>(p_svh);
+    total_bytes += t_bytes + suh_bytes + svh_bytes;
+    return Status::make_ok();
+}
+
+Status build_host_cold_exl3(
+    const Exl3ExpertPlaneHost& w1_src,
+    const Exl3ExpertPlaneHost& w2_src,
+    std::uint32_t hot_experts,
+    const std::vector<std::uint32_t>& cold_order,
+    const std::vector<std::int32_t>& slot_map,
+    std::uint32_t moe_layer_ordinal,
+    RankResidency& rr,
+    std::uint64_t& wbytes,
+    float clamp_scale,
+    RoutedExpertsDevicePayload& dst_payload) {
+    dst_payload.moe_layer_ordinal = moe_layer_ordinal;
+    void* p_sm = nullptr;
+    Status sm_st = upload_buffer(*rr.arena, rr.stream, slot_map.data(), slot_map.size() * sizeof(std::int32_t), p_sm);
+    if (!sm_st.ok()) return sm_st;
+    dst_payload.slot_map_dev = static_cast<std::int32_t*>(p_sm);
+    wbytes += slot_map.size() * sizeof(std::int32_t);
+    if (cold_order.empty()) return Status::make_ok();
+    const std::uint32_t cold = static_cast<std::uint32_t>(cold_order.size());
+    const std::uint32_t r1 = 2u * w1_src.ka + (w1_src.half ? 1u : 0u);
+    const std::uint32_t r2 = 2u * w2_src.ka + (w2_src.half ? 1u : 0u);
+    auto cold_buf = std::make_unique<HostColdExl3Experts>();
+    cold_buf->num_experts = cold;
+
+    const std::size_t w1_t_u16 = w1_src.trellis_batch_stride_bytes / sizeof(std::uint16_t);
+    const std::size_t w1_suh_u16 = w1_src.suh_batch_stride_bytes / sizeof(std::uint16_t);
+    const std::size_t w1_svh_u16 = w1_src.svh_batch_stride_bytes / sizeof(std::uint16_t);
+    const std::size_t w2_t_u16 = w2_src.trellis_batch_stride_bytes / sizeof(std::uint16_t);
+    const std::size_t w2_suh_u16 = w2_src.suh_batch_stride_bytes / sizeof(std::uint16_t);
+    const std::size_t w2_svh_u16 = w2_src.svh_batch_stride_bytes / sizeof(std::uint16_t);
+
+    cold_buf->w1_trellis.resize(static_cast<std::size_t>(cold) * w1_t_u16);
+    cold_buf->w1_suh.resize(static_cast<std::size_t>(cold) * w1_suh_u16);
+    cold_buf->w1_svh.resize(static_cast<std::size_t>(cold) * w1_svh_u16);
+    cold_buf->w2_trellis.resize(static_cast<std::size_t>(cold) * w2_t_u16);
+    cold_buf->w2_suh.resize(static_cast<std::size_t>(cold) * w2_suh_u16);
+    cold_buf->w2_svh.resize(static_cast<std::size_t>(cold) * w2_svh_u16);
+
+    const std::uint64_t w1_kt = w1_src.padded_in / 16u;
+    const std::uint64_t w1_nt = w1_src.padded_out / 16u;
+    const std::uint64_t w2_kt = w2_src.padded_in / 16u;
+    const std::uint64_t w2_nt = w2_src.padded_out / 16u;
+
+    for (std::uint32_t c = 0u; c < cold; ++c) {
+        const std::uint32_t e = cold_order[c];
+        if (!quantization::exl3::exl3_tiles_to_nmajor_rate_x2(
+                w1_src.trellis.data() + static_cast<std::size_t>(e) * w1_t_u16,
+                w1_kt, w1_nt, r1,
+                cold_buf->w1_trellis.data() + static_cast<std::size_t>(c) * w1_t_u16, 4u)) {
+            return Status::invalid_argument("mistral5: w1 nmajor transpose failed", __FILE__, __LINE__);
+        }
+        std::memcpy(cold_buf->w1_suh.data() + static_cast<std::size_t>(c) * w1_suh_u16,
+                    w1_src.suh.data() + static_cast<std::size_t>(e) * w1_suh_u16,
+                    w1_src.suh_batch_stride_bytes);
+        std::memcpy(cold_buf->w1_svh.data() + static_cast<std::size_t>(c) * w1_svh_u16,
+                    w1_src.svh.data() + static_cast<std::size_t>(e) * w1_svh_u16,
+                    w1_src.svh_batch_stride_bytes);
+
+        if (!quantization::exl3::exl3_tiles_to_nmajor_rate_x2(
+                w2_src.trellis.data() + static_cast<std::size_t>(e) * w2_t_u16,
+                w2_kt, w2_nt, r2,
+                cold_buf->w2_trellis.data() + static_cast<std::size_t>(c) * w2_t_u16, 4u)) {
+            return Status::invalid_argument("mistral5: w2 nmajor transpose failed", __FILE__, __LINE__);
+        }
+        std::memcpy(cold_buf->w2_suh.data() + static_cast<std::size_t>(c) * w2_suh_u16,
+                    w2_src.suh.data() + static_cast<std::size_t>(e) * w2_suh_u16,
+                    w2_src.suh_batch_stride_bytes);
+        std::memcpy(cold_buf->w2_svh.data() + static_cast<std::size_t>(c) * w2_svh_u16,
+                    w2_src.svh.data() + static_cast<std::size_t>(e) * w2_svh_u16,
+                    w2_src.svh_batch_stride_bytes);
+    }
+
+    auto align256 = [](std::size_t v) -> std::size_t { return (v + 255u) & ~std::size_t{255u}; };
+    const std::size_t w1_t_bytes = static_cast<std::size_t>(cold) * w1_src.trellis_batch_stride_bytes;
+    const std::size_t w1_suh_bytes = static_cast<std::size_t>(cold) * w1_src.suh_batch_stride_bytes;
+    const std::size_t w1_svh_bytes = static_cast<std::size_t>(cold) * w1_src.svh_batch_stride_bytes;
+    const std::size_t w2_t_bytes = static_cast<std::size_t>(cold) * w2_src.trellis_batch_stride_bytes;
+    const std::size_t w2_suh_bytes = static_cast<std::size_t>(cold) * w2_src.suh_batch_stride_bytes;
+    const std::size_t w2_svh_bytes = static_cast<std::size_t>(cold) * w2_src.svh_batch_stride_bytes;
+
+    std::size_t off_w1_t = 0u;
+    std::size_t off_w1_suh = align256(off_w1_t + w1_t_bytes);
+    std::size_t off_w1_svh = align256(off_w1_suh + w1_suh_bytes);
+    std::size_t off_w2_t = align256(off_w1_svh + w1_svh_bytes);
+    std::size_t off_w2_suh = align256(off_w2_t + w2_t_bytes);
+    std::size_t off_w2_svh = align256(off_w2_suh + w2_suh_bytes);
+    std::size_t total_km = (off_w2_svh + w2_svh_bytes + 4095u) & ~std::size_t{4095u};
+
+    void* km_host = mmap(nullptr, total_km, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (km_host == MAP_FAILED) {
+        return Status::insufficient_memory("mistral5: mmap cold kmajor failed", __FILE__, __LINE__);
+    }
+    const char* hp_env = std::getenv("SHELF_MISTRAL5_COLD_HUGEPAGE");
+    const bool use_cold_hp = (hp_env != nullptr && hp_env[0] == '1' && hp_env[1] == '\0');
+    (void)madvise(km_host, total_km, use_cold_hp ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+    if (use_cold_hp) {
+        std::fprintf(stderr, "mistral5: cold kmajor MADV_HUGEPAGE active (%.1f MiB)\n",
+                     static_cast<double>(total_km) / (1024.0 * 1024.0));
+    }
+    auto* hp = static_cast<std::uint8_t*>(km_host);
+    for (std::uint32_t c = 0u; c < cold; ++c) {
+        const std::size_t e = cold_order[c];
+        std::memcpy(hp + off_w1_t + static_cast<std::size_t>(c) * w1_src.trellis_batch_stride_bytes,
+                    w1_src.trellis.data() + e * w1_t_u16, w1_src.trellis_batch_stride_bytes);
+        std::memcpy(hp + off_w1_suh + static_cast<std::size_t>(c) * w1_src.suh_batch_stride_bytes,
+                    w1_src.suh.data() + e * w1_suh_u16, w1_src.suh_batch_stride_bytes);
+        std::memcpy(hp + off_w1_svh + static_cast<std::size_t>(c) * w1_src.svh_batch_stride_bytes,
+                    w1_src.svh.data() + e * w1_svh_u16, w1_src.svh_batch_stride_bytes);
+        std::memcpy(hp + off_w2_t + static_cast<std::size_t>(c) * w2_src.trellis_batch_stride_bytes,
+                    w2_src.trellis.data() + e * w2_t_u16, w2_src.trellis_batch_stride_bytes);
+        std::memcpy(hp + off_w2_suh + static_cast<std::size_t>(c) * w2_src.suh_batch_stride_bytes,
+                    w2_src.suh.data() + e * w2_suh_u16, w2_src.suh_batch_stride_bytes);
+        std::memcpy(hp + off_w2_svh + static_cast<std::size_t>(c) * w2_src.svh_batch_stride_bytes,
+                    w2_src.svh.data() + e * w2_svh_u16, w2_src.svh_batch_stride_bytes);
+    }
+
+    hipError_t reg_err = hipHostRegister(km_host, total_km, hipHostRegisterMapped);
+    if (reg_err != hipSuccess) {
+        munmap(km_host, total_km);
+        return Status::hip_error("mistral5: hipHostRegister cold kmajor failed", hipGetErrorString(reg_err), __FILE__, __LINE__);
+    }
+    void* km_dev = nullptr;
+    hipError_t ptr_err = hipHostGetDevicePointer(&km_dev, km_host, 0);
+    if (ptr_err != hipSuccess) {
+        (void)hipHostUnregister(km_host);
+        munmap(km_host, total_km);
+        return Status::hip_error("mistral5: hipHostGetDevicePointer cold kmajor failed", hipGetErrorString(ptr_err), __FILE__, __LINE__);
+    }
+    cold_buf->kmajor_host = km_host;
+    cold_buf->kmajor_dev = km_dev;
+    cold_buf->kmajor_bytes = total_km;
+    cold_buf->kmajor_registered = true;
+
+    auto* dp = static_cast<std::uint8_t*>(km_dev);
+    auto init_cold_plane = [](const Exl3ExpertPlaneHost& src, std::uint32_t n_cold,
+                              std::uint8_t* base, std::size_t o_t, std::size_t o_suh, std::size_t o_svh) {
+        Exl3DeviceExpertPlane p{};
+        p.num_experts = n_cold;
+        p.out_features = src.out_features;
+        p.in_features = src.in_features;
+        p.padded_out = src.padded_out;
+        p.padded_in = src.padded_in;
+        p.ka = src.ka;
+        p.half = src.half;
+        p.trellis_batch_stride_bytes = src.trellis_batch_stride_bytes;
+        p.suh_batch_stride_bytes = src.suh_batch_stride_bytes;
+        p.svh_batch_stride_bytes = src.svh_batch_stride_bytes;
+        p.trellis = reinterpret_cast<std::uint16_t*>(base + o_t);
+        p.suh = reinterpret_cast<std::uint16_t*>(base + o_suh);
+        p.svh = reinterpret_cast<std::uint16_t*>(base + o_svh);
+        return p;
+    };
+    dst_payload.w1_exl3_cold_host = init_cold_plane(w1_src, cold, dp, off_w1_t, off_w1_suh, off_w1_svh);
+    dst_payload.w2_exl3_cold_host = init_cold_plane(w2_src, cold, dp, off_w2_t, off_w2_suh, off_w2_svh);
+    dst_payload.has_cold_host_gpu = true;
+    dst_payload.cold_expert_offset = hot_experts;
+
+    cpu_moe::Matrix mw1{cold_buf->w1_trellis.data(), cold_buf->w1_suh.data(), cold_buf->w1_svh.data(),
+                        w1_src.padded_out, w1_src.padded_in, w1_src.ka, r1};
+    cpu_moe::Matrix mw2{cold_buf->w2_trellis.data(), cold_buf->w2_suh.data(), cold_buf->w2_svh.data(),
+                        w2_src.padded_out, w2_src.padded_in, w2_src.ka, r2};
+    auto jres = rr.cpu_moe->job_two_matrix(mw1, mw2, cold, clamp_scale);
+    if (!jres.ok()) return jres.status();
+    dst_payload.has_cpu_offload = true;
+    dst_payload.cpu_moe_job = jres.value();
+    rr.host_cold_experts.push_back(std::move(cold_buf));
     return Status::make_ok();
 }
 
@@ -938,7 +1289,8 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     bool include_mtp_kv,
     std::uint32_t dcp_page_size,
     Mxfp8Mode mxfp8_mode,
-    KvCacheSpec kv_cache_spec) {
+    KvCacheSpec kv_cache_spec,
+    std::int32_t moe_vram_experts_override) {
     RankVramBreakdown out{};
     const std::uint32_t conc = std::max(1u, num_concurrent_requests);
     const std::uint32_t page_sz = (dcp_page_size > 0u && (dcp_page_size & (dcp_page_size - 1u)) == 0u)
@@ -1030,8 +1382,11 @@ RankVramBreakdown estimate_rank_vram_breakdown(
             w_bytes += qscale_mat(tp.local_shared_hidden, D, true) + qscale_mat(D, tp.local_shared_hidden, true);
             w_bytes += E * D * 2u;
             if (is_exl3) {
-                w_bytes += E * (estimate_exl3_matrix_bytes(FE, LD, w1_bpw) +
-                                estimate_exl3_matrix_bytes(LD, FE, w2_bpw));
+                const std::size_t E_vram = (moe_vram_experts_override >= 0)
+                    ? std::min<std::size_t>(static_cast<std::size_t>(moe_vram_experts_override), E)
+                    : E;
+                w_bytes += E_vram * (estimate_exl3_matrix_bytes(FE, LD, w1_bpw) +
+                                     estimate_exl3_matrix_bytes(LD, FE, w2_bpw));
             } else {
                 w_bytes += E * (FE * (LD / 2u + LD / 32u) + LD * (FE / 2u + FE / 32u));
                 w_bytes += E * (FE + LD);
@@ -1070,8 +1425,11 @@ RankVramBreakdown estimate_rank_vram_breakdown(
                                qscale_mat(D, tp.local_shared_hidden, true);
                 mtp_w_bytes += E * D * 2u;
                 if (is_exl3) {
-                    mtp_w_bytes += E * (estimate_exl3_matrix_bytes(FE, LD, w1_bpw) +
-                                        estimate_exl3_matrix_bytes(LD, FE, w2_bpw));
+                    const std::size_t E_vram = (moe_vram_experts_override >= 0)
+                        ? std::min<std::size_t>(static_cast<std::size_t>(moe_vram_experts_override), E)
+                        : E;
+                    mtp_w_bytes += E_vram * (estimate_exl3_matrix_bytes(FE, LD, w1_bpw) +
+                                             estimate_exl3_matrix_bytes(LD, FE, w2_bpw));
                 } else {
                     mtp_w_bytes += E * (FE * (LD / 2u + LD / 32u) + LD * (FE / 2u + FE / 32u));
                     mtp_w_bytes += E * (FE + LD);
@@ -1258,6 +1616,54 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     return out;
 }
 
+namespace {
+
+struct Mistral5C4HotConfig {
+    bool active = true;
+    std::size_t headroom_override_bytes = 448ull * 1024ull * 1024ull;  // Queue 100 default: hr=448 MiB
+    std::int32_t env_hot_override = -1;
+    std::size_t vram_cap_bytes = 16179ull * 1024ull * 1024ull;  // 15.8 GiB default cap when C4 active
+};
+
+Mistral5C4HotConfig resolve_c4_hot_config() noexcept {
+    Mistral5C4HotConfig out{};
+    if (const char* v = std::getenv("SHELF_MISTRAL5_HOT_HEADROOM_MIB"); v != nullptr && v[0] != '\0') {
+        std::string s(v);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "0" || s == "off" || s == "false" || s == "no") {
+            out.active = false;
+            out.headroom_override_bytes = 0u;
+        } else {
+            char* end = nullptr;
+            const long mib = std::strtol(v, &end, 10);
+            if (end != v && mib > 0) {
+                const long clamped = std::max<long>(128L, std::min<long>(2048L, mib));
+                out.active = true;
+                out.headroom_override_bytes = static_cast<std::size_t>(clamped) * 1024ull * 1024ull;
+            }
+        }
+    }
+    if (const char* v = std::getenv("SHELF_MISTRAL5_MOE_VRAM_EXPERTS"); v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const long cnt = std::strtol(v, &end, 10);
+        if (end != v && cnt >= 0) {
+            out.active = true;
+            out.env_hot_override = static_cast<std::int32_t>(cnt);
+        }
+    }
+    if (const char* v = std::getenv("SHELF_MISTRAL5_VRAM_CAP_MIB"); v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const long cap = std::strtol(v, &end, 10);
+        if (end != v && cap >= 1024L) {
+            const long clamped = std::min<long>(65536L, cap);
+            out.vram_cap_bytes = static_cast<std::size_t>(clamped) * 1024ull * 1024ull;
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
 KvAutoTrimPlan plan_rank_kv_pages_and_arena(
     const RankVramBreakdown& est_full,
     std::uint32_t max_slots,
@@ -1346,6 +1752,9 @@ Result<std::unique_ptr<Residency>> Residency::load(
     TpShardPlan rank_tp[kMaxTpRanks]{};
     DcpPagePlan rank_dcp[kMaxTpRanks]{};
     RankVramBreakdown estimates[kMaxTpRanks]{};
+    const Mistral5C4HotConfig c4_cfg = resolve_c4_hot_config();
+    std::size_t rank_free_bytes[kMaxTpRanks]{}, rank_total_bytes[kMaxTpRanks]{};
+    std::uint32_t hot_experts = cfg.moe.enabled ? cfg.moe.num_experts : 0u;
     const bool want_mtp = options.enable_mtp && cfg.mtp.enabled && cfg.mtp.n_layers > 0u;
     for (std::uint32_t r = 0u; r < tp_size; ++r) {
         auto tp_res = plan_tp_sharding(cfg, tp_size, r);
@@ -1371,36 +1780,95 @@ Result<std::unique_ptr<Residency>> Residency::load(
         auto dev_guard = gpu::ScopedDevice::create(devs[r]);
         if (!dev_guard.ok()) return dev_guard.status();
 
-        auto& estimate = estimates[r];
-        estimate = estimate_rank_vram_breakdown(
-            cfg, tp, options.max_seq_len, options.max_batch_rows,
-            options.force_bf16_kv, options.dcp_mode, max_slots, want_mtp,
-            options.dcp_page_size, options.mxfp8_mode, options.kv_cache_spec);
         std::size_t free_bytes = 0u, total_bytes = 0u;
         const hipError_t err = hipMemGetInfo(&free_bytes, &total_bytes);
         if (err != hipSuccess) {
             return Status::hip_error("mistral5: hipMemGetInfo failed", hipGetErrorString(err), __FILE__, __LINE__);
         }
+        rank_free_bytes[r] = free_bytes;
+        rank_total_bytes[r] = total_bytes;
+        const std::size_t used_before = total_bytes > free_bytes ? (total_bytes - free_bytes) : 0u;
+        const std::size_t eff_headroom = (c4_cfg.active && c4_cfg.headroom_override_bytes > 0u)
+            ? c4_cfg.headroom_override_bytes
+            : (tp_size > 1u ? kMistral5MinP2pRuntimeHeadroomBytes : kMistral5MinSingleGpuRuntimeHeadroomBytes);
+        auto fits_with_c4 = [&](const KvAutoTrimPlan& cp) noexcept -> bool {
+            const auto avail = free_bytes - std::min(free_bytes, cp.communication_bytes);
+            if (avail < eff_headroom || cp.arena_bytes > avail - eff_headroom) return false;
+            if (cp.total_local_pages < per_slot_local_pages) return false;
+            if (c4_cfg.active && (used_before + cp.arena_bytes + cp.communication_bytes > c4_cfg.vram_cap_bytes)) return false;
+            return true;
+        };
+        auto& estimate = estimates[r];
+        std::int32_t chosen_hot = options.moe_vram_experts >= 0
+            ? options.moe_vram_experts : (c4_cfg.active ? c4_cfg.env_hot_override : -1);
+        const bool is_exl3_moe = cfg.moe.enabled &&
+            (cfg.exl3.detected || cfg.routed_expert_format == RoutedExpertFormat::Exl3Int8);
+        if (is_exl3_moe && (chosen_hot < 0 || c4_cfg.active)) {
+            const std::int32_t start_cand = chosen_hot >= 0
+                ? std::min<std::int32_t>(chosen_hot, static_cast<std::int32_t>(cfg.moe.num_experts))
+                : static_cast<std::int32_t>(cfg.moe.num_experts);
+            auto start_est = estimate_rank_vram_breakdown(
+                cfg, tp, options.max_seq_len, options.max_batch_rows, options.force_bf16_kv,
+                options.dcp_mode, max_slots, want_mtp, options.dcp_page_size, options.mxfp8_mode,
+                options.kv_cache_spec, start_cand < static_cast<std::int32_t>(cfg.moe.num_experts) ? start_cand : -1);
+            const auto start_plan = plan_rank_kv_pages_and_arena(
+                start_est, max_slots, per_slot_local_pages, free_bytes, tp_size);
+            if (!fits_with_c4(start_plan)) {
+                const std::int32_t step = c4_cfg.active ? 1 : 16;
+                const std::int32_t first_cand = c4_cfg.active
+                    ? (start_cand - 1) : (static_cast<std::int32_t>(cfg.moe.num_experts) - 16);
+                std::int32_t best_hot = 0;
+                for (std::int32_t cand = first_cand; cand >= 0; cand -= step) {
+                    auto cand_est = estimate_rank_vram_breakdown(
+                        cfg, tp, options.max_seq_len, options.max_batch_rows, options.force_bf16_kv,
+                        options.dcp_mode, max_slots, want_mtp, options.dcp_page_size, options.mxfp8_mode,
+                        options.kv_cache_spec, cand);
+                    const auto cand_plan = plan_rank_kv_pages_and_arena(
+                        cand_est, max_slots, per_slot_local_pages, free_bytes, tp_size);
+                    if (fits_with_c4(cand_plan)) { best_hot = cand; break; }
+                }
+                if (c4_cfg.active && chosen_hot >= 0 && best_hot < chosen_hot) {
+                    std::fprintf(stderr, "mistral5: C4 requested hot=%d exceeds headroom/cap on rank %u (free=%zu MiB, hr=%zu MiB, cap=%zu MiB); stepping down to %d\n",
+                                 chosen_hot, r, free_bytes >> 20u, eff_headroom >> 20u, c4_cfg.vram_cap_bytes >> 20u, best_hot);
+                }
+                chosen_hot = best_hot;
+            }
+        }
+        if (chosen_hot >= 0) hot_experts = std::min<std::uint32_t>(hot_experts, static_cast<std::uint32_t>(chosen_hot));
+        estimate = estimate_rank_vram_breakdown(
+            cfg, tp, options.max_seq_len, options.max_batch_rows, options.force_bf16_kv,
+            options.dcp_mode, max_slots, want_mtp, options.dcp_page_size, options.mxfp8_mode,
+            options.kv_cache_spec, hot_experts < cfg.moe.num_experts ? static_cast<std::int32_t>(hot_experts) : -1);
         const auto plan = plan_rank_kv_pages_and_arena(
             estimate, max_slots, per_slot_local_pages, free_bytes, tp_size);
         const auto requested = options.arena_bytes_per_rank ? options.arena_bytes_per_rank : plan.arena_bytes;
         if (options.arena_bytes_per_rank && requested < compute_arena_bytes_for_pages(estimate, 1u, 1u, false)) {
-            return Status::insufficient_memory(
-                "mistral5: --arena-gib is too small for the requested model, workspace and KV pages",
-                __FILE__, __LINE__);
+            return Status::insufficient_memory("mistral5: --arena-gib is too small for the requested model, workspace and KV pages", __FILE__, __LINE__);
         }
         const auto available = free_bytes - std::min(free_bytes, plan.communication_bytes);
-        if (available < plan.runtime_headroom_bytes || requested > available - plan.runtime_headroom_bytes) {
-            const std::string msg =
-                "mistral5: requested arena (" + std::to_string(requested >> 20u) +
-                " MiB) + comm/headroom (" + std::to_string((plan.communication_bytes >> 20u) +
-                    (plan.runtime_headroom_bytes >> 20u)) + " MiB) exceeds free VRAM (" +
-                std::to_string(free_bytes >> 20u) + " MiB) on rank " + std::to_string(r);
+        if (available < eff_headroom || requested > available - eff_headroom) {
+            const std::string msg = "mistral5: requested arena (" + std::to_string(requested >> 20u) +
+                " MiB) + comm/headroom (" + std::to_string((plan.communication_bytes >> 20u) + (eff_headroom >> 20u)) +
+                " MiB) exceeds free VRAM (" + std::to_string(free_bytes >> 20u) + " MiB) on rank " + std::to_string(r);
             return Status::insufficient_memory(msg.c_str(), __FILE__, __LINE__);
         }
-        if (!options.arena_bytes_per_rank) {
-            total_local_pages = std::min(total_local_pages, plan.total_local_pages);
+        if (!options.arena_bytes_per_rank) total_local_pages = std::min(total_local_pages, plan.total_local_pages);
+    }
+    if (c4_cfg.active && cfg.moe.enabled) {
+        for (std::uint32_t r = 0u; r < tp_size; ++r) {
+            estimates[r] = estimate_rank_vram_breakdown(
+                cfg, rank_tp[r], options.max_seq_len, options.max_batch_rows, options.force_bf16_kv,
+                options.dcp_mode, max_slots, want_mtp, options.dcp_page_size, options.mxfp8_mode,
+                options.kv_cache_spec, hot_experts < cfg.moe.num_experts ? static_cast<std::int32_t>(hot_experts) : -1);
         }
+        const std::size_t arena0 = options.arena_bytes_per_rank ? options.arena_bytes_per_rank :
+            compute_arena_bytes_for_pages(estimates[0], max_slots * per_slot_local_pages, total_local_pages);
+        const std::size_t used0 = rank_total_bytes[0] > rank_free_bytes[0] ? (rank_total_bytes[0] - rank_free_bytes[0]) : 0u;
+        const std::size_t eff_hr = c4_cfg.headroom_override_bytes > 0u ? c4_cfg.headroom_override_bytes
+            : (tp_size > 1u ? kMistral5MinP2pRuntimeHeadroomBytes : kMistral5MinSingleGpuRuntimeHeadroomBytes);
+        std::fprintf(stderr, "mistral5: C4 hot-slot expansion active: hot=%u/%u (headroom=%zu MiB, vram_cap=%zu MiB, rank0_arena=%zu MiB, rank0_est_vram=%zu MiB, rank0_free=%zu MiB)\n",
+                     hot_experts, cfg.moe.num_experts, eff_hr >> 20u, c4_cfg.vram_cap_bytes >> 20u,
+                     arena0 >> 20u, (used0 + arena0 + estimates[0].communication_bytes) >> 20u, rank_free_bytes[0] >> 20u);
     }
     auto res = std::make_unique<Residency>();
     res->config = cfg;
@@ -1416,8 +1884,19 @@ Result<std::unique_ptr<Residency>> Residency::load(
     res->mk_enabled = resolve_mk_enabled(options.mk_mode);
     res->mcu_mode = options.mcu_mode;
     res->mcu_enabled = mcu_v2::resolve_mistral5_mcu_env_enabled(options.mcu_mode);
+    res->moe_hot_experts = hot_experts;
+    res->moe_offload_enabled = cfg.moe.enabled && hot_experts < cfg.moe.num_experts;
+    if (res->moe_offload_enabled) {
+        res->mk_enabled = false;
+        res->mcu_enabled = false;
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned t_per_rank = options.moe_cpu_threads ? options.moe_cpu_threads : std::max(1u, hw / tp_size);
+        std::fprintf(stderr, "mistral5: EXL3 expert offload active: hot=%u/%u VRAM, cold=%u/%u host (%u cpu threads/rank, mk=off)\n",
+                     hot_experts, cfg.moe.num_experts, cfg.moe.num_experts - hot_experts, cfg.moe.num_experts, t_per_rank);
+    }
     res->dcp_p2p_peer_slots = tp_size > 2u ? tp_size : 1u;
     res->switch_topology = detect_switch_topology_4(devs);
+    const auto moe_freq_profile = res->moe_offload_enabled ? load_moe_freq_profile(cfg.moe.num_experts) : std::vector<std::vector<std::uint64_t>>{};
     res->ranks.resize(tp_size);
     res->p2p_comm_bufs.resize(tp_size, nullptr);
     res->p2p_hier_bufs.resize(tp_size, nullptr);
@@ -1454,22 +1933,57 @@ Result<std::unique_ptr<Residency>> Residency::load(
         return hipMalloc(ptr, bytes);
     };
 
+    std::vector<std::unique_ptr<gpu::GpuArena>> rank_arenas(tp_size);
+    while (true) {
+        Status alloc_err = Status::make_ok();
+        std::uint32_t failed_rank = 0u;
+        for (std::uint32_t r = 0u; r < tp_size; ++r) {
+            auto dev_guard = gpu::ScopedDevice::create(devs[r]);
+            if (!dev_guard.ok()) { alloc_err = dev_guard.status(); failed_rank = r; break; }
+            const std::size_t arena_bytes = options.arena_bytes_per_rank ? options.arena_bytes_per_rank :
+                compute_arena_bytes_for_pages(estimates[r], max_slots * per_slot_local_pages, total_local_pages);
+            auto arena_res = gpu::GpuArena::create(devs[r], arena_bytes);
+            if (!arena_res.ok()) { alloc_err = arena_res.status(); failed_rank = r; break; }
+            rank_arenas[r] = std::make_unique<gpu::GpuArena>(arena_res.release());
+        }
+        if (alloc_err.ok()) break;
+        for (auto& a : rank_arenas) a.reset();
+        if (!c4_cfg.active || options.arena_bytes_per_rank || !cfg.moe.enabled || hot_experts == 0u) {
+            return alloc_err;
+        }
+        const std::uint32_t prev_hot = hot_experts;
+        hot_experts = hot_experts > 4u ? (hot_experts - 4u) : 0u;
+        std::fprintf(stderr,
+                     "mistral5: WARNING C4 GpuArena OOM on rank %u at hot=%u (%s); stepping down to hot=%u\n",
+                     failed_rank, prev_hot, alloc_err.message().c_str(), hot_experts);
+        total_local_pages = max_slots * per_slot_local_pages;
+        for (std::uint32_t r = 0u; r < tp_size; ++r) {
+            estimates[r] = estimate_rank_vram_breakdown(
+                cfg, rank_tp[r], options.max_seq_len, options.max_batch_rows,
+                options.force_bf16_kv, options.dcp_mode, max_slots, want_mtp,
+                options.dcp_page_size, options.mxfp8_mode, options.kv_cache_spec,
+                hot_experts < cfg.moe.num_experts ? static_cast<std::int32_t>(hot_experts) : -1);
+            const auto plan = plan_rank_kv_pages_and_arena(
+                estimates[r], max_slots, per_slot_local_pages, rank_free_bytes[r], tp_size);
+            total_local_pages = std::min(total_local_pages, plan.total_local_pages);
+        }
+        res->total_local_pages = total_local_pages;
+        res->moe_hot_experts = hot_experts;
+        res->moe_offload_enabled = cfg.moe.enabled && hot_experts < cfg.moe.num_experts;
+    }
+
     for (std::uint32_t r = 0u; r < tp_size; ++r) {
         const auto& tp = rank_tp[r];
         const auto& dcp = rank_dcp[r];
         auto dev_guard = gpu::ScopedDevice::create(devs[r]);
         if (!dev_guard.ok()) return dev_guard.status();
-        const std::size_t arena_bytes = options.arena_bytes_per_rank ? options.arena_bytes_per_rank :
-            compute_arena_bytes_for_pages(estimates[r], max_slots * per_slot_local_pages, total_local_pages);
-        auto arena_res = gpu::GpuArena::create(devs[r], arena_bytes);
-        if (!arena_res.ok()) return arena_res.status();
 
         RankResidency& rr = res->ranks[r];
         rr.device_id = devs[r];
         rr.tp_rank = r;
         rr.tp = tp;
         rr.dcp = dcp;
-        rr.arena = std::make_unique<gpu::GpuArena>(arena_res.release());
+        rr.arena = std::move(rank_arenas[r]);
         const hipError_t st_err = hipStreamCreateWithFlags(&rr.stream, hipStreamNonBlocking);
         if (st_err != hipSuccess) {
             (void)res->shutdown();
@@ -1519,6 +2033,108 @@ Result<std::unique_ptr<Residency>> Residency::load(
         }
 
         std::uint64_t& wbytes = rr.weights.total_weight_bytes;
+        std::uint32_t moe_layer_ord = 0u;
+        std::vector<std::uint32_t> layer_hot_budget;
+        if (res->moe_offload_enabled && !moe_freq_profile.empty()) {
+            const char* nu_env = std::getenv("SHELF_MISTRAL5_MOE_NONUNIFORM");
+            if (!nu_env || std::strcmp(nu_env, "0") != 0) {
+                std::uint32_t main_moe_layers = 0u;
+                for (const auto& hb : ckpt.blocks) {
+                    if (hb.spec.ffn == FfnKind::LatentMoE || hb.spec.ffn == FfnKind::LatentShortcutMoE) ++main_moe_layers;
+                }
+                std::uint32_t total_moe_layers = main_moe_layers;
+                if (want_mtp) {
+                    for (const auto& hml : ckpt.mtp.layers) {
+                        if (hml.is_moe) ++total_moe_layers;
+                    }
+                }
+                std::uint32_t floor_hot = 64u;
+                if (const char* fl_env = std::getenv("SHELF_MISTRAL5_MOE_FLOOR")) {
+                    const long v = std::strtol(fl_env, nullptr, 10);
+                    if (v >= 0 && v <= static_cast<long>(hot_experts)) floor_hot = static_cast<std::uint32_t>(v);
+                }
+                layer_hot_budget = compute_nonuniform_hot_budget(
+                    moe_freq_profile, main_moe_layers, total_moe_layers, cfg.moe.num_experts, hot_experts, floor_hot);
+                if (r == 0u) {
+                    std::uint32_t sum_h = 0u, mn = cfg.moe.num_experts, mx = 0u;
+                    for (std::uint32_t h : layer_hot_budget) { sum_h += h; mn = std::min(mn, h); mx = std::max(mx, h); }
+                    std::fprintf(stderr, "mistral5: non-uniform hot allocation enabled (floor=%u, total=%u/%u, min=%u, max=%u, MTP=%u):",
+                                 floor_hot, sum_h, total_moe_layers * cfg.moe.num_experts, mn, mx,
+                                 total_moe_layers > main_moe_layers ? layer_hot_budget[main_moe_layers] : 0u);
+                    for (std::size_t i = 0u; i < layer_hot_budget.size(); ++i) {
+                        std::fprintf(stderr, " %u", layer_hot_budget[i]);
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
+        if (res->moe_offload_enabled) {
+            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+            const unsigned t_per_rank = options.moe_cpu_threads ? options.moe_cpu_threads : std::max(1u, hw / tp_size);
+            rr.cpu_moe = std::make_unique<execution::CpuMoe>(t_per_rank);
+            Status cst = rr.cpu_moe->initialize(cfg.moe.expert_latent_dim);
+            if (!cst.ok()) { (void)res->shutdown(); return cst; }
+            std::vector<std::int32_t> slot_map(cfg.moe.num_experts);
+            for (std::uint32_t e = 0u; e < cfg.moe.num_experts; ++e) {
+                slot_map[e] = e < hot_experts ? static_cast<std::int32_t>(e)
+                                              : -static_cast<std::int32_t>(e - hot_experts) - 1;
+            }
+            void* p_sm = nullptr;
+            cst = upload_buffer(*rr.arena, rr.stream, slot_map.data(), slot_map.size() * sizeof(std::int32_t), p_sm);
+            if (!cst.ok()) { (void)res->shutdown(); return cst; }
+            rr.moe_slot_map_dev = static_cast<std::int32_t*>(p_sm);
+            wbytes += slot_map.size() * sizeof(std::int32_t);
+            if (r == 0u) {
+                std::uint32_t total_moe_layers = 0u;
+                for (const auto& hb : ckpt.blocks) {
+                    if (hb.spec.ffn == FfnKind::LatentMoE || hb.spec.ffn == FfnKind::LatentShortcutMoE) ++total_moe_layers;
+                }
+                if (want_mtp) {
+                    for (const auto& hml : ckpt.mtp.layers) {
+                        if (hml.is_moe) ++total_moe_layers;
+                    }
+                }
+                const char* dump_env = std::getenv("SHELF_MISTRAL5_MOE_PROFILE_DUMP");
+                if (dump_env && *dump_env && total_moe_layers > 0u) {
+                    const std::size_t cbytes = static_cast<std::size_t>(total_moe_layers) * cfg.moe.num_experts * sizeof(std::uint64_t);
+                    const hipError_t m_err = hipMalloc(&rr.moe_profile_counts_dev, cbytes);
+                    const hipError_t z_err = (m_err == hipSuccess)
+                        ? hipMemset(rr.moe_profile_counts_dev, 0, cbytes)
+                        : m_err;
+                    if (m_err == hipSuccess && z_err == hipSuccess) {
+                        rr.moe_profile_layers = total_moe_layers;
+                        rr.moe_profile_experts = cfg.moe.num_experts;
+                        rr.moe_profile_dump_path = dump_env;
+                        std::fprintf(stderr, "mistral5: routing profile dump enabled -> %s (%u layers x %u experts)\n",
+                                     dump_env, total_moe_layers, cfg.moe.num_experts);
+                    } else {
+                        if (rr.moe_profile_counts_dev != nullptr) {
+                            (void)hipFree(rr.moe_profile_counts_dev);
+                            rr.moe_profile_counts_dev = nullptr;
+                        }
+                        std::fprintf(stderr, "mistral5: WARNING failed to allocate/zero moe_profile_counts_dev (%zu bytes): %s\n",
+                                     cbytes, hipGetErrorString(z_err));
+                    }
+                }
+                const char* stats_env = std::getenv("SHELF_MISTRAL5_MOE_STATS");
+                if (stats_env && std::strcmp(stats_env, "1") == 0) {
+                    const hipError_t m_err = hipMalloc(&rr.moe_stats_dev, sizeof(MoeRuntimeStats));
+                    const hipError_t z_err = (m_err == hipSuccess)
+                        ? hipMemset(rr.moe_stats_dev, 0, sizeof(MoeRuntimeStats))
+                        : m_err;
+                    if (m_err == hipSuccess && z_err == hipSuccess) {
+                        std::fprintf(stderr, "mistral5: routing hit/cold stats enabled\n");
+                    } else {
+                        if (rr.moe_stats_dev != nullptr) {
+                            (void)hipFree(rr.moe_stats_dev);
+                            rr.moe_stats_dev = nullptr;
+                        }
+                        std::fprintf(stderr, "mistral5: WARNING failed to allocate/zero moe_stats_dev: %s\n",
+                                     hipGetErrorString(z_err));
+                    }
+                }
+            }
+        }
         Status st = upload_matrix(*rr.arena, rr.stream, ckpt.tok_embeddings, rr.weights.tok_embeddings, wbytes);
         if (!st.ok()) { (void)res->shutdown(); return st; }
         st = upload_vector(*rr.arena, rr.stream, ckpt.final_norm, rr.weights.final_norm, wbytes);
@@ -1614,8 +2230,20 @@ Result<std::unique_ptr<Residency>> Residency::load(
                 st = upload_matrix(*rr.arena, rr.stream, hb.moe.shared_w2, db.moe.shared_w2, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                 db.moe.routed.format = hb.moe.routed.format;
                 if (hb.moe.routed.format == RoutedExpertFormat::Exl3Int8) {
-                    st = upload_exl3_plane(*rr.arena, rr.stream, hb.moe.routed.w1_exl3, db.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
-                    st = upload_exl3_plane(*rr.arena, rr.stream, hb.moe.routed.w2_exl3, db.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    if (res->moe_offload_enabled) {
+                        const std::vector<std::uint64_t>* frow = (moe_layer_ord < moe_freq_profile.size()) ? &moe_freq_profile[moe_layer_ord] : nullptr;
+                        std::vector<std::uint32_t> hot_order, cold_order;
+                        std::vector<std::int32_t> l_slot_map;
+                        const std::uint32_t layer_hot = (moe_layer_ord < layer_hot_budget.size()) ? layer_hot_budget[moe_layer_ord] : hot_experts;
+                        build_layer_slot_partition(cfg.moe.num_experts, layer_hot, frow, hot_order, cold_order, l_slot_map);
+                        st = upload_exl3_plane_slice(*rr.arena, rr.stream, hb.moe.routed.w1_exl3, hot_order, db.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                        st = upload_exl3_plane_slice(*rr.arena, rr.stream, hb.moe.routed.w2_exl3, hot_order, db.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                        st = build_host_cold_exl3(hb.moe.routed.w1_exl3, hb.moe.routed.w2_exl3, layer_hot, cold_order, l_slot_map, moe_layer_ord, rr, wbytes, cfg.squared_relu_tanh_clamp_scale, db.moe.routed); if (!st.ok()) { (void)res->shutdown(); return st; }
+                        ++moe_layer_ord;
+                    } else {
+                        st = upload_exl3_plane(*rr.arena, rr.stream, hb.moe.routed.w1_exl3, db.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                        st = upload_exl3_plane(*rr.arena, rr.stream, hb.moe.routed.w2_exl3, db.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                    }
                 } else {
                     st = upload_mxfp4_plane(*rr.arena, rr.stream, hb.moe.routed.w1_mxfp4, db.moe.routed.w1_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                     st = upload_mxfp4_plane(*rr.arena, rr.stream, hb.moe.routed.w2_mxfp4, db.moe.routed.w2_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
@@ -1686,8 +2314,20 @@ Result<std::unique_ptr<Residency>> Residency::load(
                     st = upload_matrix(*rr.arena, rr.stream, hml.moe.shared_w2, dml.moe.shared_w2, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                     dml.moe.routed.format = hml.moe.routed.format;
                     if (hml.moe.routed.format == RoutedExpertFormat::Exl3Int8) {
-                        st = upload_exl3_plane(*rr.arena, rr.stream, hml.moe.routed.w1_exl3, dml.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
-                        st = upload_exl3_plane(*rr.arena, rr.stream, hml.moe.routed.w2_exl3, dml.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                        if (res->moe_offload_enabled) {
+                            const std::vector<std::uint64_t>* frow = (moe_layer_ord < moe_freq_profile.size()) ? &moe_freq_profile[moe_layer_ord] : nullptr;
+                            std::vector<std::uint32_t> hot_order, cold_order;
+                            std::vector<std::int32_t> l_slot_map;
+                            const std::uint32_t layer_hot = (moe_layer_ord < layer_hot_budget.size()) ? layer_hot_budget[moe_layer_ord] : hot_experts;
+                            build_layer_slot_partition(cfg.moe.num_experts, layer_hot, frow, hot_order, cold_order, l_slot_map);
+                            st = upload_exl3_plane_slice(*rr.arena, rr.stream, hml.moe.routed.w1_exl3, hot_order, dml.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                            st = upload_exl3_plane_slice(*rr.arena, rr.stream, hml.moe.routed.w2_exl3, hot_order, dml.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                            st = build_host_cold_exl3(hml.moe.routed.w1_exl3, hml.moe.routed.w2_exl3, layer_hot, cold_order, l_slot_map, moe_layer_ord, rr, wbytes, cfg.squared_relu_tanh_clamp_scale, dml.moe.routed); if (!st.ok()) { (void)res->shutdown(); return st; }
+                            ++moe_layer_ord;
+                        } else {
+                            st = upload_exl3_plane(*rr.arena, rr.stream, hml.moe.routed.w1_exl3, dml.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                            st = upload_exl3_plane(*rr.arena, rr.stream, hml.moe.routed.w2_exl3, dml.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
+                        }
                     } else {
                         st = upload_mxfp4_plane(*rr.arena, rr.stream, hml.moe.routed.w1_mxfp4, dml.moe.routed.w1_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                         st = upload_mxfp4_plane(*rr.arena, rr.stream, hml.moe.routed.w2_mxfp4, dml.moe.routed.w2_mxfp4, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
@@ -1954,6 +2594,12 @@ Result<std::unique_ptr<Residency>> Residency::load(
         (void)hipGetLastError();
     }
     res->graph_enabled = resolve_graph_enabled(options.graph_mode, tp_size, res->p2p_enabled);
+    if (res->moe_offload_enabled) {
+        std::fprintf(stderr, "mistral5: offload runtime flags: graph=%s p2p=%s mk=%s\n",
+                     res->graph_enabled ? "on" : "off",
+                     res->p2p_enabled ? "on" : "off",
+                     res->mk_enabled ? "on" : "off");
+    }
 
     Status rst = res->reset_state();
     if (!rst.ok()) {
@@ -2039,6 +2685,77 @@ Status Residency::reset_state() {
 
 Status Residency::shutdown() noexcept {
     Status first_err = Status::make_ok();
+    for (auto& rr : ranks) {
+        if (rr.moe_profile_counts_dev != nullptr || rr.moe_stats_dev != nullptr) {
+            (void)hipSetDevice(rr.device_id);
+            (void)hipDeviceSynchronize();
+            if (rr.moe_profile_counts_dev != nullptr) {
+                const std::size_t n = static_cast<std::size_t>(rr.moe_profile_layers) * rr.moe_profile_experts;
+                std::vector<std::uint64_t> hcounts(n, 0u);
+                if (hipMemcpy(hcounts.data(), rr.moe_profile_counts_dev, n * sizeof(std::uint64_t), hipMemcpyDeviceToHost) == hipSuccess) {
+                    std::ofstream ofs(rr.moe_profile_dump_path);
+                    if (ofs.is_open()) {
+                        ofs << "# mistral5_moe_profile layers=" << rr.moe_profile_layers << " experts=" << rr.moe_profile_experts << "\n";
+                        for (std::uint32_t l = 0u; l < rr.moe_profile_layers; ++l) {
+                            ofs << l;
+                            for (std::uint32_t e = 0u; e < rr.moe_profile_experts; ++e) {
+                                ofs << " " << hcounts[static_cast<std::size_t>(l) * rr.moe_profile_experts + e];
+                            }
+                            ofs << "\n";
+                        }
+                        std::fprintf(stderr, "mistral5: wrote routing profile to %s\n", rr.moe_profile_dump_path.c_str());
+                    }
+                }
+                (void)hipFree(rr.moe_profile_counts_dev);
+                rr.moe_profile_counts_dev = nullptr;
+            }
+            if (rr.moe_stats_dev != nullptr) {
+                MoeRuntimeStats hs{};
+                if (hipMemcpy(&hs, rr.moe_stats_dev, sizeof(MoeRuntimeStats), hipMemcpyDeviceToHost) == hipSuccess) {
+                    const double dec_cnt_hit = hs.dec_routes ? (100.0 * double(hs.dec_hot_routes) / double(hs.dec_routes)) : 0.0;
+                    const double dec_wt_hit = hs.dec_weight_u64 ? (100.0 * double(hs.dec_hot_weight_u64) / double(hs.dec_weight_u64)) : 0.0;
+                    const double pf_cnt_hit = hs.pf_routes ? (100.0 * double(hs.pf_hot_routes) / double(hs.pf_routes)) : 0.0;
+                    const double pf_wt_hit = hs.pf_weight_u64 ? (100.0 * double(hs.pf_hot_weight_u64) / double(hs.pf_weight_u64)) : 0.0;
+                    std::fprintf(stderr,
+                        "MISTRAL5_MOE_STATS dec_routes=%llu dec_hot=%llu dec_cnt_hit=%.4f%% dec_wt_hit=%.4f%% dec_cold_unique=%llu dec_tokens=%llu dec_calls=%llu "
+                        "pf_routes=%llu pf_hot=%llu pf_cnt_hit=%.4f%% pf_wt_hit=%.4f%% pf_cold_unique=%llu pf_tokens=%llu pf_calls=%llu\n",
+                        static_cast<unsigned long long>(hs.dec_routes),
+                        static_cast<unsigned long long>(hs.dec_hot_routes),
+                        dec_cnt_hit, dec_wt_hit,
+                        static_cast<unsigned long long>(hs.dec_cold_unique),
+                        static_cast<unsigned long long>(hs.dec_tokens),
+                        static_cast<unsigned long long>(hs.dec_calls),
+                        static_cast<unsigned long long>(hs.pf_routes),
+                        static_cast<unsigned long long>(hs.pf_hot_routes),
+                        pf_cnt_hit, pf_wt_hit,
+                        static_cast<unsigned long long>(hs.pf_cold_unique),
+                        static_cast<unsigned long long>(hs.pf_tokens),
+                        static_cast<unsigned long long>(hs.pf_calls));
+                }
+                (void)hipFree(rr.moe_stats_dev);
+                rr.moe_stats_dev = nullptr;
+            }
+        }
+        if (rr.cpu_moe) {
+            (void)hipSetDevice(rr.device_id);
+            (void)rr.cpu_moe->shutdown();
+            rr.cpu_moe.reset();
+        }
+        for (auto& hc : rr.host_cold_experts) {
+            if (hc && hc->kmajor_host != nullptr) {
+                (void)hipSetDevice(rr.device_id);
+                if (hc->kmajor_registered) {
+                    (void)hipHostUnregister(hc->kmajor_host);
+                    hc->kmajor_registered = false;
+                }
+                munmap(hc->kmajor_host, hc->kmajor_bytes);
+                hc->kmajor_host = nullptr;
+                hc->kmajor_dev = nullptr;
+            }
+        }
+        rr.host_cold_experts.clear();
+        rr.moe_slot_map_dev = nullptr;
+    }
     for (auto& rr : ranks) {
         if (!rr.stream && !rr.aux_stream) continue;
         hipError_t err = hipSetDevice(rr.device_id);
