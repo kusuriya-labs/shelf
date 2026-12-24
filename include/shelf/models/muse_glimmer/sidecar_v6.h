@@ -111,7 +111,7 @@ struct SidecarV6ControlConfig {
     float loop_trigger_th = 0.65f;
     float fork_trigger_th = 0.60f;
     float stop_trigger_th = 0.85f;
-    float abstain_trigger_th = 0.88f;
+    float abstain_trigger_th = 0.40f;
 };
 
 struct SidecarV6TraceRow {
@@ -191,6 +191,8 @@ struct SidecarV6Snapshot {
     float active_ach_prompt_bias = 0.0f;
     SidecarV6NeuromodState neuromod{};
     SidecarV6Scores scores{};
+    float abstain_after16_mean = 0.0f;
+    float abstain_after16_max = 0.0f;
     std::size_t trace_size = 0u;
 };
 
@@ -254,6 +256,9 @@ private:
     std::uint32_t stop_triggers_ = 0u;
     std::uint32_t rewind_triggers_ = 0u;
     std::uint32_t abstain_triggers_ = 0u;
+    double abstain_after16_sum_ = 0.0;
+    std::uint32_t abstain_after16_count_ = 0u;
+    float abstain_after16_max_ = 0.0f;
     std::uint32_t ep_rewind_count_ = 0u;
     std::uint32_t last_rewind_step_ = 0u;
     SidecarV6AutonomousAction last_action_ = SidecarV6AutonomousAction::Continue;

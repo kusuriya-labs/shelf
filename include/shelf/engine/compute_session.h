@@ -321,6 +321,7 @@ class ComputeSession {
     Status finish_parallel_case();
     Status sync_all_ranks() const;
     runtime::TpCoordinator* tp_coordinator() noexcept;
+    Status release_resident_decode() noexcept;
     Status synchronize() const;
     Status copy_logits(std::vector<float>& out, std::size_t& rows,
                        std::size_t row_limit = SIZE_MAX);

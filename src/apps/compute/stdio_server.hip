@@ -596,6 +596,9 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 if (action == "set") {
+                    if (request.contains("loop_lora_path") || request.contains("sleep_lora_path")) {
+                        (void)runtime.release_resident_decode();
+                    }
                     if (request.contains("weights_path") && request["weights_path"].is_string()) {
                         const std::string wp = request["weights_path"].get<std::string>();
                         if (!wp.empty()) {
@@ -750,6 +753,8 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         {"loop_depth", snap.scores.loop_depth},
                         {"ne_drive", snap.scores.ne_drive},
                     }},
+                    {"abstain_after16_mean", snap.abstain_after16_mean},
+                    {"abstain_after16_max", snap.abstain_after16_max},
                 });
                 continue;
             }
@@ -760,6 +765,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     if (request.contains("qsa_path") && request["qsa_path"].is_string()) {
                         const std::string qp = request["qsa_path"].get<std::string>();
                         if (!qp.empty()) {
+                            (void)runtime.release_resident_decode();
                             const auto st = qsa.load_file(qp);
                             if (!st.ok()) {
                                 emit_error_with_code(nullptr, "invalid_argument", st.message());
@@ -811,6 +817,10 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 if (action == "ple_set") {
+                    if (request.contains("bridge_path") || request.contains("delta_ple_path") ||
+                        request.contains("semantic_l2_path") || request.contains("shallow_ple_path")) {
+                        (void)runtime.release_resident_decode();
+                    }
                     auto& ple = shelf::muse_glimmer::global_muse_franken_ple();
                     const int dev_id = runtime.config().devices.empty() ? 0 : runtime.config().devices.front();
                     if (request.contains("qwen4_dir") && request["qwen4_dir"].is_string()) {
@@ -870,6 +880,23 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                             if (!ok_dev) continue;
                         }
                     }
+                    if (request.contains("shallow_ple_path") && request["shallow_ple_path"].is_string()) {
+                        const std::string shp = request["shallow_ple_path"].get<std::string>();
+                        if (!shp.empty()) {
+                            std::vector<int> ple_devs = runtime.config().devices;
+                            if (ple_devs.empty()) ple_devs.push_back(0);
+                            bool ok_dev = true;
+                            for (int d : ple_devs) {
+                                const auto st = ple.load_shallow_ple_file(shp, d);
+                                if (!st.ok()) {
+                                    emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                    ok_dev = false;
+                                    break;
+                                }
+                            }
+                            if (!ok_dev) continue;
+                        }
+                    }
                     auto pcfg = ple.config();
                     const std::string mode_s = request.value("mode", std::string{});
                     if (mode_s == "off") pcfg.mode = shelf::muse_glimmer::FrankenPleMode::Off;
@@ -884,10 +911,15 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     pcfg.semantic_l2_alpha = request.value("semantic_l2_alpha", pcfg.semantic_l2_alpha);
                     pcfg.semantic_l2_tau_sim = request.value("semantic_l2_tau_sim", pcfg.semantic_l2_tau_sim);
                     pcfg.semantic_l2_tau_margin = request.value("semantic_l2_tau_margin", pcfg.semantic_l2_tau_margin);
+                    pcfg.shallow_ple_enabled = request.value("shallow_ple_enabled", pcfg.shallow_ple_enabled);
+                    pcfg.shallow_ple_shuffled = request.value("shallow_ple_shuffled", pcfg.shallow_ple_shuffled);
+                    pcfg.shallow_ple_alpha = request.value("shallow_ple_alpha", pcfg.shallow_ple_alpha);
+                    pcfg.shallow_ple_shuffle_seed = request.value("shallow_ple_shuffle_seed", pcfg.shallow_ple_shuffle_seed);
                     ple.set_config(pcfg);
                     emit_json(nlohmann::json{
                         {"event", "sidecar_v7"}, {"action", "ple_set"}, {"ok", true},
-                        {"active", ple.fast_active()}});
+                        {"active", ple.fast_active()},
+                        {"shallow_active", ple.shallow_ple_active()}});
                     continue;
                 }
                 if (action == "ple_stats") {
@@ -900,7 +932,10 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         {"sem_l2_blocked_l1", ps.sem_l2_blocked_l1},
                         {"sem_l2_blocked_unknown_entity", ps.sem_l2_blocked_unknown_entity},
                         {"sem_l2_dispatches", ps.sem_l2_dispatches},
-                        {"feedback_events", ps.feedback_events}});
+                        {"feedback_events", ps.feedback_events},
+                        {"mip1_hits", ps.mip1_hits},
+                        {"mip0_page_faults", ps.mip0_page_faults},
+                        {"shallow_ple_injections", ps.shallow_ple_injections}});
                     continue;
                 }
                 if (action == "ple_feedback") {

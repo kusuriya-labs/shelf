@@ -79,6 +79,23 @@ struct Sfl2mHeader {
 };
 static_assert(sizeof(Sfl2mHeader) == 64u);
 
+struct SfmpHeader {
+    char magic[8];
+    std::uint32_t version;
+    std::uint32_t hidden_size;
+    std::uint32_t ple_dim;
+    std::uint32_t num_heads;
+    std::uint32_t gate_dim;
+    std::uint32_t conv_width;
+    std::uint64_t num_slots;
+    std::uint64_t table_offset;
+    std::uint32_t inject_layer;
+    float default_alpha;
+    float gate_scale;
+    float gate_bias;
+};
+static_assert(sizeof(SfmpHeader) == 64u);
+
 struct DeltaSlotView {
     std::uint64_t key_sig = 0u;
     float val_scale = 0.0f;
@@ -732,6 +749,128 @@ void muse_l2_semantic_inject_kernel(
     }
 }
 
+__global__ __launch_bounds__(256u)
+void muse_shallow_ple_direct_kernel(
+    bf16_t* hidden,
+    const bf16_t* e_conv,
+    const bf16_t* w_val,
+    const bf16_t* w_key,
+    const bf16_t* w_q,
+    std::uint32_t ple_dim,
+    std::uint32_t gate_dim,
+    float alpha,
+    float gate_scale,
+    float gate_bias) {
+    const std::uint32_t m = blockIdx.x;
+    const std::uint32_t tid = threadIdx.x;
+    if (ple_dim == 0u || ple_dim > kShallowPleMaxDim || gate_dim > kShallowPleMaxGateDim) return;
+    bf16_t* h_row = hidden + static_cast<std::size_t>(m) * kFrankenHiddenDim;
+    const bf16_t* e_row = e_conv + static_cast<std::size_t>(m) * ple_dim;
+
+    __shared__ float s_e[kShallowPleMaxDim];
+    __shared__ float s_q[kShallowPleMaxGateDim];
+    __shared__ float s_k[kShallowPleMaxGateDim];
+    __shared__ float s_red[256];
+    __shared__ float s_rms_h;
+    __shared__ float s_gate;
+    __shared__ float s_eff;
+
+    for (std::uint32_t j = tid; j < ple_dim; j += 256u) {
+        s_e[j] = bf16_to_f32_ple(e_row[j]);
+    }
+    float h_ss = 0.0f;
+    for (std::uint32_t i = tid; i < kFrankenHiddenDim; i += 256u) {
+        const float hv = bf16_to_f32_ple(h_row[i]);
+        h_ss += hv * hv;
+    }
+    s_red[tid] = h_ss;
+    __syncthreads();
+    for (std::uint32_t off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] += s_red[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        s_rms_h = sqrtf(s_red[0] / static_cast<float>(kFrankenHiddenDim) + 1e-6f);
+    }
+    __syncthreads();
+
+    if (gate_dim > 0u && w_q != nullptr && w_key != nullptr) {
+        const float inv_h = 1.0f / s_rms_h;
+        if (tid < gate_dim) {
+            const bf16_t* qrow = w_q + static_cast<std::size_t>(tid) * kFrankenHiddenDim;
+            float qacc = 0.0f;
+            for (std::uint32_t i = 0u; i < kFrankenHiddenDim; ++i) {
+                qacc += (bf16_to_f32_ple(h_row[i]) * inv_h) * bf16_to_f32_ple(qrow[i]);
+            }
+            s_q[tid] = qacc;
+        }
+        if (tid >= 128u && tid < 128u + gate_dim) {
+            const std::uint32_t g = tid - 128u;
+            const bf16_t* krow = w_key + static_cast<std::size_t>(g) * ple_dim;
+            float kacc = 0.0f;
+            for (std::uint32_t j = 0u; j < ple_dim; ++j) {
+                kacc += s_e[j] * bf16_to_f32_ple(krow[j]);
+            }
+            s_k[g] = kacc;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float qn = 0.0f;
+            float kn = 0.0f;
+            float dot = 0.0f;
+            for (std::uint32_t g = 0u; g < gate_dim; ++g) {
+                qn += s_q[g] * s_q[g];
+                kn += s_k[g] * s_k[g];
+                dot += s_q[g] * s_k[g];
+            }
+            const float cos_s = dot * rsqrtf(qn + 1e-8f) * rsqrtf(kn + 1e-8f);
+            const float logit = fmaxf(-20.0f, fminf(20.0f, cos_s * gate_scale + gate_bias));
+            s_gate = 1.0f / (1.0f + expf(-logit));
+        }
+    } else if (tid == 0u) {
+        s_gate = 1.0f;
+    }
+    __syncthreads();
+
+    float d_ss = 0.0f;
+    for (std::uint32_t o = tid; o < kFrankenHiddenDim; o += 256u) {
+        const bf16_t* wrow = w_val + static_cast<std::size_t>(o) * ple_dim;
+        float acc = 0.0f;
+        for (std::uint32_t j = 0u; j < ple_dim; j += 4u) {
+            acc += bf16_to_f32_ple(wrow[j + 0u]) * s_e[j + 0u];
+            acc += bf16_to_f32_ple(wrow[j + 1u]) * s_e[j + 1u];
+            acc += bf16_to_f32_ple(wrow[j + 2u]) * s_e[j + 2u];
+            acc += bf16_to_f32_ple(wrow[j + 3u]) * s_e[j + 3u];
+        }
+        d_ss += acc * acc;
+    }
+    s_red[tid] = d_ss;
+    __syncthreads();
+    for (std::uint32_t off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] += s_red[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        const float rms_d = sqrtf(s_red[0] / static_cast<float>(kFrankenHiddenDim) + 1e-6f);
+        s_eff = alpha * s_gate * (s_rms_h / fmaxf(rms_d, 1e-6f));
+    }
+    __syncthreads();
+
+    const float eff = s_eff;
+    for (std::uint32_t o = tid; o < kFrankenHiddenDim; o += 256u) {
+        const bf16_t* wrow = w_val + static_cast<std::size_t>(o) * ple_dim;
+        float acc = 0.0f;
+        for (std::uint32_t j = 0u; j < ple_dim; j += 4u) {
+            acc += bf16_to_f32_ple(wrow[j + 0u]) * s_e[j + 0u];
+            acc += bf16_to_f32_ple(wrow[j + 1u]) * s_e[j + 1u];
+            acc += bf16_to_f32_ple(wrow[j + 2u]) * s_e[j + 2u];
+            acc += bf16_to_f32_ple(wrow[j + 3u]) * s_e[j + 3u];
+        }
+        const float out = bf16_to_f32_ple(h_row[o]) + eff * acc;
+        h_row[o] = f32_to_bf16_ple(out);
+    }
+}
+
 }
 
 Status CausalUtf8SuffixBridge::load_tokenizers(
@@ -916,6 +1055,11 @@ bool FrankenPleRuntime::sem_l2_loaded_locked() const noexcept {
            !host_sem_w_q_.empty() && !host_sem_w_out_.empty();
 }
 
+bool FrankenPleRuntime::shallow_loaded_locked() const noexcept {
+    return shallow_table_bytes_ != nullptr && shallow_num_slots_ > 0u &&
+           shallow_ple_dim_ > 0u && !host_shallow_w_val_.empty();
+}
+
 void FrankenPleRuntime::close_delta_mmap_locked() noexcept {
     if (delta_mmap_ptr_ != nullptr && delta_mmap_size_ > 0u) {
         (void)::munmap(delta_mmap_ptr_, delta_mmap_size_);
@@ -933,6 +1077,15 @@ void FrankenPleRuntime::close_sem_mmap_locked() noexcept {
     sem_mmap_size_ = 0u;
 }
 
+void FrankenPleRuntime::close_shallow_mmap_locked() noexcept {
+    if (shallow_mmap_ptr_ != nullptr && shallow_mmap_size_ > 0u) {
+        (void)::munmap(shallow_mmap_ptr_, shallow_mmap_size_);
+    }
+    shallow_mmap_ptr_ = nullptr;
+    shallow_mmap_size_ = 0u;
+    shallow_table_bytes_ = nullptr;
+}
+
 void FrankenPleRuntime::update_active_locked() {
     const bool l2_ok = (cfg_.mode != FrankenPleMode::Off && cfg_.alpha != 0.0f &&
                         donor_table_ != nullptr && bridge_.loaded() && d_w_val_ != nullptr);
@@ -940,7 +1093,191 @@ void FrankenPleRuntime::update_active_locked() {
                         delta_loaded_locked());
     const bool sem_ok = (cfg_.semantic_l2_enabled && cfg_.semantic_l2_alpha != 0.0f &&
                          sem_l2_loaded_locked());
+    const float sh_alpha = (cfg_.shallow_ple_alpha > 0.0f) ? cfg_.shallow_ple_alpha : shallow_default_alpha_;
+    const bool sh_ok = (cfg_.shallow_ple_enabled && sh_alpha != 0.0f && shallow_loaded_locked());
     active_flag_.store(l2_ok || l1_ok || sem_ok, std::memory_order_release);
+    shallow_active_flag_.store(sh_ok, std::memory_order_release);
+}
+
+void FrankenPleRuntime::free_shallow_device_locked(DeltaDeviceState& ds, hipError_t& first) noexcept {
+    auto fp = [&](auto*& p) {
+        if (p != nullptr) {
+            const hipError_t e = hipFree(p);
+            if (first == hipSuccess && e != hipSuccess) first = e;
+            p = nullptr;
+        }
+    };
+    fp(ds.d_shallow_w_val);
+    fp(ds.d_shallow_w_key);
+    fp(ds.d_shallow_w_q);
+    fp(ds.d_shallow_e_conv);
+    fp(ds.d_mip1_pool);
+    ds.d_shallow_w_val_elems = 0u;
+    ds.d_shallow_w_key_elems = 0u;
+    ds.d_shallow_w_q_elems = 0u;
+    ds.d_shallow_e_conv_elems = 0u;
+    ds.d_mip1_pool_bytes = 0u;
+    ds.mip1_tags.clear();
+}
+
+Status FrankenPleRuntime::ensure_shallow_device_locked(int device_id, std::uint32_t min_rows) {
+    if (!shallow_loaded_locked()) return Status::make_ok();
+    if (device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return Status::invalid_argument("franken_ple: invalid device_id", __FILE__, __LINE__);
+    }
+    auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
+    const std::size_t need_e = static_cast<std::size_t>(std::max<std::uint32_t>(min_rows, kMaxVerifyRows)) * shallow_ple_dim_;
+    const bool w_ok =
+        ds.d_shallow_w_val != nullptr && ds.d_shallow_w_val_elems == host_shallow_w_val_.size() &&
+        (host_shallow_w_key_.empty() || (ds.d_shallow_w_key != nullptr && ds.d_shallow_w_key_elems == host_shallow_w_key_.size())) &&
+        (host_shallow_w_q_.empty() || (ds.d_shallow_w_q != nullptr && ds.d_shallow_w_q_elems == host_shallow_w_q_.size())) &&
+        ds.d_mip1_pool != nullptr;
+    const bool e_ok = (ds.d_shallow_e_conv != nullptr && ds.d_shallow_e_conv_elems >= need_e);
+    if (w_ok && e_ok) return Status::make_ok();
+
+    auto dg = gpu::ScopedDevice::create(device_id);
+    if (!dg.ok()) return dg.status();
+    if (!w_ok) {
+        hipError_t fe = hipSuccess;
+        free_shallow_device_locked(ds, fe);
+    } else if (!e_ok && ds.d_shallow_e_conv != nullptr) {
+        (void)hipFree(ds.d_shallow_e_conv);
+        ds.d_shallow_e_conv = nullptr;
+        ds.d_shallow_e_conv_elems = 0u;
+    }
+
+    const std::size_t pool_bytes = static_cast<std::size_t>(kMip1PoolSlots) * shallow_slot_stride_;
+    bool ok = true;
+    if (ds.d_shallow_w_val == nullptr) {
+        ok = ok && (hipMalloc(&ds.d_shallow_w_val, host_shallow_w_val_.size() * sizeof(bf16_t)) == hipSuccess) &&
+             (hipMemcpy(ds.d_shallow_w_val, host_shallow_w_val_.data(),
+                        host_shallow_w_val_.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess);
+        if (ok) ds.d_shallow_w_val_elems = host_shallow_w_val_.size();
+    }
+    if (ok && !host_shallow_w_key_.empty() && ds.d_shallow_w_key == nullptr) {
+        ok = ok && (hipMalloc(&ds.d_shallow_w_key, host_shallow_w_key_.size() * sizeof(bf16_t)) == hipSuccess) &&
+             (hipMemcpy(ds.d_shallow_w_key, host_shallow_w_key_.data(),
+                        host_shallow_w_key_.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess);
+        if (ok) ds.d_shallow_w_key_elems = host_shallow_w_key_.size();
+    }
+    if (ok && !host_shallow_w_q_.empty() && ds.d_shallow_w_q == nullptr) {
+        ok = ok && (hipMalloc(&ds.d_shallow_w_q, host_shallow_w_q_.size() * sizeof(bf16_t)) == hipSuccess) &&
+             (hipMemcpy(ds.d_shallow_w_q, host_shallow_w_q_.data(),
+                        host_shallow_w_q_.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess);
+        if (ok) ds.d_shallow_w_q_elems = host_shallow_w_q_.size();
+    }
+    if (ok && ds.d_mip1_pool == nullptr) {
+        ok = ok && (hipMalloc(&ds.d_mip1_pool, pool_bytes) == hipSuccess) &&
+             (hipMemset(ds.d_mip1_pool, 0, pool_bytes) == hipSuccess);
+        if (ok) {
+            ds.d_mip1_pool_bytes = pool_bytes;
+            ds.mip1_tags.assign(kMip1PoolSlots, UINT64_MAX);
+        }
+    }
+    if (ok && ds.d_shallow_e_conv == nullptr) {
+        ok = ok && (hipMalloc(&ds.d_shallow_e_conv, need_e * sizeof(bf16_t)) == hipSuccess);
+        if (ok) ds.d_shallow_e_conv_elems = need_e;
+    }
+    if (!ok) {
+        hipError_t fe = hipSuccess;
+        free_shallow_device_locked(ds, fe);
+        return Status::hip_error("franken_ple: shallow_ple upload failed", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
+void FrankenPleRuntime::compute_shallow_e_conv_locked(
+    DeltaDeviceState& ds,
+    const std::int32_t* h_toks,
+    std::uint32_t rows,
+    std::uint32_t first_pos) {
+    const std::uint32_t pdim = shallow_ple_dim_;
+    const std::uint32_t nheads = shallow_num_heads_;
+    const std::uint32_t hdim = shallow_head_dim_;
+    const std::uint32_t cw = std::max<std::uint32_t>(1u, std::min<std::uint32_t>(shallow_conv_width_, kShallowPleMaxConvWidth));
+    if (first_pos == 0u) {
+        ds.shallow_tok_hist.clear();
+        ds.shallow_conv_ring.assign(static_cast<std::size_t>(kShallowPleMaxConvWidth) * pdim, 0.0f);
+        ds.shallow_seq_len = 0u;
+    } else if (first_pos < ds.shallow_seq_len) {
+        const std::uint32_t back = ds.shallow_seq_len - first_pos;
+        if (back >= ds.shallow_tok_hist.size()) {
+            ds.shallow_tok_hist.clear();
+        } else {
+            ds.shallow_tok_hist.resize(ds.shallow_tok_hist.size() - back);
+        }
+        ds.shallow_conv_ring.assign(static_cast<std::size_t>(kShallowPleMaxConvWidth) * pdim, 0.0f);
+        ds.shallow_seq_len = first_pos;
+    }
+    if (ds.shallow_conv_ring.size() != static_cast<std::size_t>(kShallowPleMaxConvWidth) * pdim) {
+        ds.shallow_conv_ring.assign(static_cast<std::size_t>(kShallowPleMaxConvWidth) * pdim, 0.0f);
+    }
+    if (ds.mip1_tags.size() != kMip1PoolSlots) {
+        ds.mip1_tags.assign(kMip1PoolSlots, UINT64_MAX);
+    }
+    ds.h_shallow_e_conv.resize(static_cast<std::size_t>(rows) * pdim);
+    std::vector<float> cur_raw(pdim, 0.0f);
+
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        const std::int32_t tok_id = h_toks[r];
+        ds.shallow_tok_hist.push_back(tok_id);
+        if (ds.shallow_tok_hist.size() > 64u) {
+            ds.shallow_tok_hist.erase(ds.shallow_tok_hist.begin(), ds.shallow_tok_hist.end() - 64u);
+        }
+        const std::size_t hlen = ds.shallow_tok_hist.size();
+        const std::uint32_t pos = first_pos + r;
+        for (std::uint32_t hd = 0u; hd < nheads; ++hd) {
+            std::uint32_t gram = 1u;
+            if (hd >= 2u && hd <= 4u) gram = 2u;
+            else if (hd >= 5u) gram = 3u;
+            const std::uint32_t eff_g = static_cast<std::uint32_t>(std::min<std::size_t>(gram, hlen));
+            const std::uint64_t nh = hash_muse_ngram(&ds.shallow_tok_hist[hlen - eff_g], eff_g);
+            const std::uint64_t salt = (static_cast<std::uint64_t>(hd) + 1u) * 0x9E3779B97F4A7C15ULL;
+            std::uint64_t slot = splitmix64(nh ^ salt) % shallow_num_slots_;
+            if (cfg_.shallow_ple_shuffled) {
+                slot = splitmix64(slot ^ cfg_.shallow_ple_shuffle_seed ^ (salt * 3u)) % shallow_num_slots_;
+            }
+            const std::size_t pool_idx = static_cast<std::size_t>(slot % kMip1PoolSlots);
+            if (ds.mip1_tags[pool_idx] == slot) {
+                stats_.mip1_hits += 1u;
+            } else {
+                stats_.mip0_page_faults += 1u;
+                ds.mip1_tags[pool_idx] = slot;
+                if ((stats_.mip0_page_faults & 63u) == 1u) {
+                    record_host_feedback_locked(slot, 5u, pos);
+                }
+            }
+            const std::uint8_t* sptr =
+                shallow_table_bytes_ + static_cast<std::size_t>(slot) * shallow_slot_stride_;
+            float sc = 0.0f;
+            std::memcpy(&sc, sptr, sizeof(float));
+            const std::uint8_t* q4 = sptr + 4u;
+            float* dst_h = cur_raw.data() + static_cast<std::size_t>(hd) * hdim;
+            const std::uint32_t pairs = hdim >> 1u;
+            for (std::uint32_t pi = 0u; pi < pairs; ++pi) {
+                const std::uint8_t b = q4[pi];
+                dst_h[pi * 2u + 0u] = shallow_lloyd_lut_[b & 0x0Fu] * sc;
+                dst_h[pi * 2u + 1u] = shallow_lloyd_lut_[(b >> 4u) & 0x0Fu] * sc;
+            }
+        }
+        for (std::uint32_t k = cw - 1u; k > 0u; --k) {
+            std::memcpy(
+                ds.shallow_conv_ring.data() + static_cast<std::size_t>(k) * pdim,
+                ds.shallow_conv_ring.data() + static_cast<std::size_t>(k - 1u) * pdim,
+                pdim * sizeof(float));
+        }
+        std::memcpy(ds.shallow_conv_ring.data(), cur_raw.data(), pdim * sizeof(float));
+        bf16_t* out_row = ds.h_shallow_e_conv.data() + static_cast<std::size_t>(r) * pdim;
+        for (std::uint32_t j = 0u; j < pdim; ++j) {
+            float acc = 0.0f;
+            for (std::uint32_t k = 0u; k < cw; ++k) {
+                acc += host_shallow_conv_w_[static_cast<std::size_t>(k) * pdim + j] *
+                       ds.shallow_conv_ring[static_cast<std::size_t>(k) * pdim + j];
+            }
+            out_row[j] = f32_to_bf16_ple(acc);
+        }
+    }
+    ds.shallow_seq_len = first_pos + rows;
 }
 
 void FrankenPleRuntime::free_sem_l2_device_locked(DeltaDeviceState& ds, hipError_t& first) noexcept {
@@ -1659,26 +1996,163 @@ Status FrankenPleRuntime::load_semantic_l2_file(const std::string& sfl2m_path, i
         auto& ds = delta_devs_[d];
         ds.sem_reset_pending = true;
         if (ds.d_sem_w_q != nullptr) {
-            auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
-            if (dg.ok()) {
-                hipError_t fe = hipSuccess;
-                free_sem_l2_device_locked(ds, fe);
-            }
             Status st = ensure_sem_l2_device_locked(static_cast<int>(d));
             if (!st.ok()) return st;
+            auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
+            if (dg.ok()) {
+                const std::int32_t init_state[4] = {-1, 0, -1, 0};
+                (void)hipMemcpy(ds.d_sem_w_q, host_sem_w_q_.data(), host_sem_w_q_.size() * sizeof(bf16_t), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_w_out, host_sem_w_out_.data(), host_sem_w_out_.size() * sizeof(bf16_t), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_centroids_i8, host_sem_centroids_i8_.data(), host_sem_centroids_i8_.size() * sizeof(std::int8_t), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_centroids_sc, host_sem_centroids_sc_.data(), host_sem_centroids_sc_.size() * sizeof(float), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_cluster_offsets, host_sem_cluster_offsets_.data(), host_sem_cluster_offsets_.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_keys_i8, host_sem_keys_i8_.data(), host_sem_keys_i8_.size() * sizeof(std::int8_t), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_keys_sc, host_sem_keys_sc_.data(), host_sem_keys_sc_.size() * sizeof(float), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_num_steps, host_sem_num_steps_.data(), host_sem_num_steps_.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_step_toks, host_sem_step_toks_.data(), host_sem_step_toks_.size() * sizeof(std::int32_t), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_vals_i8, host_sem_vals_i8_.data(), host_sem_vals_i8_.size() * sizeof(std::int8_t), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_vals_sc, host_sem_vals_sc_.data(), host_sem_vals_sc_.size() * sizeof(float), hipMemcpyHostToDevice);
+                (void)hipMemcpy(ds.d_sem_state, init_state, sizeof(init_state), hipMemcpyHostToDevice);
+            }
         }
     }
     if (device_id >= 0 && static_cast<std::size_t>(device_id) < kMaxDevices) {
         auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
-        if (ds.d_sem_w_q != nullptr) {
-            auto dg = gpu::ScopedDevice::create(device_id);
+        if (ds.d_sem_w_q == nullptr) {
+            Status st = ensure_sem_l2_device_locked(device_id);
+            if (!st.ok()) return st;
+        }
+    }
+    update_active_locked();
+    return Status::make_ok();
+}
+
+Status FrankenPleRuntime::load_shallow_ple_file(const std::string& sfmp_path, int device_id) {
+    const int fd = ::open(sfmp_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return Status::invalid_argument("franken_ple: cannot open .sfmp file", __FILE__, __LINE__);
+    }
+    struct stat st_buf{};
+    if (::fstat(fd, &st_buf) != 0 || st_buf.st_size < static_cast<off_t>(sizeof(SfmpHeader))) {
+        ::close(fd);
+        return Status::invalid_argument("franken_ple: invalid .sfmp file size", __FILE__, __LINE__);
+    }
+    const std::size_t file_size = static_cast<std::size_t>(st_buf.st_size);
+    void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        return Status::invalid_argument("franken_ple: mmap failed for SFMP0001", __FILE__, __LINE__);
+    }
+    (void)::madvise(mapped, file_size, MADV_RANDOM);
+    SfmpHeader hdr{};
+    std::memcpy(&hdr, mapped, sizeof(hdr));
+    if (std::memcmp(hdr.magic, "SFMP0001", 8u) != 0 || hdr.version != 1u ||
+        hdr.hidden_size != kFrankenHiddenDim ||
+        hdr.ple_dim == 0u || hdr.ple_dim > kShallowPleMaxDim || (hdr.ple_dim % 4u) != 0u ||
+        hdr.num_heads == 0u || hdr.num_heads > kShallowPleMaxHeads || (hdr.ple_dim % hdr.num_heads) != 0u ||
+        hdr.gate_dim > kShallowPleMaxGateDim ||
+        hdr.conv_width == 0u || hdr.conv_width > kShallowPleMaxConvWidth ||
+        hdr.inject_layer > 3u || hdr.num_slots == 0u) {
+        (void)::munmap(mapped, file_size);
+        return Status::invalid_argument("franken_ple: invalid SFMP0001 header", __FILE__, __LINE__);
+    }
+    const std::uint32_t head_dim = hdr.ple_dim / hdr.num_heads;
+    if ((head_dim % 2u) != 0u) {
+        (void)::munmap(mapped, file_size);
+        return Status::invalid_argument("franken_ple: head_dim must be even", __FILE__, __LINE__);
+    }
+    const std::uint32_t raw_stride = 4u + (head_dim >> 1u);
+    const std::uint32_t slot_stride = (raw_stride + 7u) & ~7u;
+    const std::size_t wv_elems = static_cast<std::size_t>(kFrankenHiddenDim) * hdr.ple_dim;
+    const std::size_t wk_elems = static_cast<std::size_t>(hdr.gate_dim) * hdr.ple_dim;
+    const std::size_t wq_elems = static_cast<std::size_t>(hdr.gate_dim) * kFrankenHiddenDim;
+    const std::size_t cw_elems = static_cast<std::size_t>(hdr.conv_width) * hdr.ple_dim;
+    const std::size_t meta_bytes =
+        sizeof(SfmpHeader) +
+        wv_elems * sizeof(bf16_t) +
+        wk_elems * sizeof(bf16_t) +
+        wq_elems * sizeof(bf16_t) +
+        cw_elems * sizeof(float) +
+        16u * sizeof(float);
+    const std::uint64_t tbl_bytes = hdr.num_slots * static_cast<std::uint64_t>(slot_stride);
+    if (hdr.table_offset < meta_bytes ||
+        hdr.table_offset > file_size ||
+        tbl_bytes > file_size - hdr.table_offset) {
+        (void)::munmap(mapped, file_size);
+        return Status::invalid_argument("franken_ple: truncated SFMP0001 payload", __FILE__, __LINE__);
+    }
+
+    const auto* cur = static_cast<const std::uint8_t*>(mapped) + sizeof(SfmpHeader);
+    auto take = [&](auto& vec, std::size_t cnt) {
+        vec.resize(cnt);
+        const std::size_t nb = cnt * sizeof(vec[0]);
+        if (nb > 0u) std::memcpy(vec.data(), cur, nb);
+        cur += nb;
+    };
+    std::vector<bf16_t> wv, wk, wq;
+    std::vector<float> cw;
+    std::array<float, 16u> lut{};
+    take(wv, wv_elems);
+    take(wk, wk_elems);
+    take(wq, wq_elems);
+    take(cw, cw_elems);
+    std::memcpy(lut.data(), cur, 16u * sizeof(float));
+
+    std::lock_guard<std::mutex> lk(mu_);
+    close_shallow_mmap_locked();
+    shallow_mmap_ptr_ = mapped;
+    shallow_mmap_size_ = file_size;
+    shallow_table_bytes_ = static_cast<const std::uint8_t*>(mapped) + hdr.table_offset;
+    shallow_num_slots_ = hdr.num_slots;
+    shallow_ple_dim_ = hdr.ple_dim;
+    shallow_num_heads_ = hdr.num_heads;
+    shallow_head_dim_ = head_dim;
+    shallow_gate_dim_ = hdr.gate_dim;
+    shallow_conv_width_ = hdr.conv_width;
+    shallow_inject_layer_ = hdr.inject_layer;
+    shallow_slot_stride_ = slot_stride;
+    shallow_default_alpha_ = hdr.default_alpha;
+    shallow_gate_scale_ = hdr.gate_scale;
+    shallow_gate_bias_ = hdr.gate_bias;
+    shallow_lloyd_lut_ = lut;
+    host_shallow_w_val_ = std::move(wv);
+    host_shallow_w_key_ = std::move(wk);
+    host_shallow_w_q_ = std::move(wq);
+    host_shallow_conv_w_ = std::move(cw);
+    if (cfg_.shallow_ple_alpha == 0.0f) {
+        cfg_.shallow_ple_alpha = hdr.default_alpha;
+    }
+
+    for (std::size_t d = 0u; d < kMaxDevices; ++d) {
+        auto& ds = delta_devs_[d];
+        ds.shallow_tok_hist.clear();
+        ds.shallow_conv_ring.clear();
+        ds.shallow_seq_len = 0u;
+        ds.mip1_tags.assign(kMip1PoolSlots, UINT64_MAX);
+        if (ds.d_shallow_w_val != nullptr) {
+            Status st = ensure_shallow_device_locked(static_cast<int>(d), kMaxVerifyRows);
+            if (!st.ok()) return st;
+            auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
             if (dg.ok()) {
-                hipError_t fe = hipSuccess;
-                free_sem_l2_device_locked(ds, fe);
+                (void)hipMemcpy(ds.d_shallow_w_val, host_shallow_w_val_.data(),
+                                host_shallow_w_val_.size() * sizeof(bf16_t), hipMemcpyHostToDevice);
+                if (!host_shallow_w_key_.empty() && ds.d_shallow_w_key != nullptr) {
+                    (void)hipMemcpy(ds.d_shallow_w_key, host_shallow_w_key_.data(),
+                                    host_shallow_w_key_.size() * sizeof(bf16_t), hipMemcpyHostToDevice);
+                }
+                if (!host_shallow_w_q_.empty() && ds.d_shallow_w_q != nullptr) {
+                    (void)hipMemcpy(ds.d_shallow_w_q, host_shallow_w_q_.data(),
+                                    host_shallow_w_q_.size() * sizeof(bf16_t), hipMemcpyHostToDevice);
+                }
             }
         }
-        Status st = ensure_sem_l2_device_locked(device_id);
-        if (!st.ok()) return st;
+    }
+    if (device_id >= 0 && static_cast<std::size_t>(device_id) < kMaxDevices) {
+        auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
+        if (ds.d_shallow_w_val == nullptr) {
+            Status st = ensure_shallow_device_locked(device_id, kMaxVerifyRows);
+            if (!st.ok()) return st;
+        }
     }
     update_active_locked();
     return Status::make_ok();
@@ -1714,6 +2188,9 @@ void FrankenPleRuntime::reset_sequence() {
         ds.tok_history.clear();
         ds.completed_ents.clear();
         ds.recent_ents.clear();
+        ds.shallow_tok_hist.clear();
+        ds.shallow_conv_ring.clear();
+        ds.shallow_seq_len = 0u;
         ds.seq_len = 0u;
         ds.sem_reset_pending = true;
         ds.staged_valid = false;
@@ -2401,6 +2878,146 @@ bool FrankenPleRuntime::delta_is_mmap() const noexcept {
     return delta_mmap_ptr_ != nullptr;
 }
 
+bool FrankenPleRuntime::shallow_ple_loaded() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return shallow_loaded_locked();
+}
+
+std::uint32_t FrankenPleRuntime::shallow_ple_inject_layer() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return shallow_inject_layer_;
+}
+
+std::uint64_t FrankenPleRuntime::shallow_ple_num_slots() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return shallow_num_slots_;
+}
+
+std::uint32_t FrankenPleRuntime::shallow_ple_dim() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return shallow_ple_dim_;
+}
+
+bool FrankenPleRuntime::shallow_ple_is_mmap() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return shallow_mmap_ptr_ != nullptr;
+}
+
+ShallowPleDeviceView FrankenPleRuntime::prepare_shallow_ple_step(
+    int device_id,
+    const std::int32_t* h_toks,
+    std::uint32_t rows,
+    std::uint32_t first_pos,
+    hipStream_t stream) {
+    ShallowPleDeviceView view{};
+    if (!shallow_ple_active() || h_toks == nullptr || rows == 0u ||
+        device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return view;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!cfg_.shallow_ple_enabled || !shallow_loaded_locked()) return view;
+    const float eff_alpha = (cfg_.shallow_ple_alpha > 0.0f) ? cfg_.shallow_ple_alpha : shallow_default_alpha_;
+    if (eff_alpha == 0.0f) return view;
+    if (!ensure_shallow_device_locked(device_id, rows).ok()) return view;
+    auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
+    compute_shallow_e_conv_locked(ds, h_toks, rows, first_pos);
+    auto dg = gpu::ScopedDevice::create(device_id);
+    if (!dg.ok()) return view;
+    const std::size_t bytes = static_cast<std::size_t>(rows) * shallow_ple_dim_ * sizeof(bf16_t);
+    if (hipMemcpyAsync(ds.d_shallow_e_conv, ds.h_shallow_e_conv.data(), bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
+        return view;
+    }
+    stats_.shallow_ple_injections += rows;
+    view.e_conv = ds.d_shallow_e_conv;
+    view.w_val = ds.d_shallow_w_val;
+    view.w_key = ds.d_shallow_w_key;
+    view.w_q = ds.d_shallow_w_q;
+    view.ple_dim = shallow_ple_dim_;
+    view.gate_dim = shallow_gate_dim_;
+    view.inject_layer = shallow_inject_layer_;
+    view.alpha = eff_alpha;
+    view.gate_scale = shallow_gate_scale_;
+    view.gate_bias = shallow_gate_bias_;
+    return view;
+}
+
+ShallowPleDeviceView FrankenPleRuntime::prepare_shallow_ple_for_mcu(
+    int device_id,
+    const std::int32_t* dev_token_ids,
+    const std::uint32_t* dev_row_positions,
+    std::uint32_t rows,
+    std::uint32_t num_requests,
+    hipStream_t stream) {
+    ShallowPleDeviceView empty{};
+    if (!shallow_ple_active() || dev_token_ids == nullptr || dev_row_positions == nullptr ||
+        rows == 0u || rows > kMaxVerifyRows || num_requests > 1u ||
+        device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return empty;
+    }
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (stream != nullptr && hipStreamIsCapturing(stream, &cap) == hipSuccess &&
+        cap != hipStreamCaptureStatusNone) {
+        return empty;
+    }
+    std::int32_t h_toks[kMaxVerifyRows]{};
+    std::uint32_t first_pos = 0u;
+    if (hipMemcpyAsync(h_toks, dev_token_ids, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(&first_pos, dev_row_positions, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return empty;
+    }
+    return prepare_shallow_ple_step(device_id, h_toks, rows, first_pos, stream);
+}
+
+Status FrankenPleRuntime::apply_shallow_ple_direct(
+    bf16_t* hidden_device,
+    std::uint32_t rows,
+    int device_id,
+    const std::int32_t* dev_token_ids,
+    const std::uint32_t* dev_row_positions,
+    std::uint32_t num_requests,
+    hipStream_t stream) {
+    if (!shallow_ple_active() || hidden_device == nullptr || dev_token_ids == nullptr ||
+        dev_row_positions == nullptr || rows == 0u || num_requests > 1u) {
+        return Status::make_ok();
+    }
+    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+    if (stream != nullptr && hipStreamIsCapturing(stream, &cap) == hipSuccess &&
+        cap != hipStreamCaptureStatusNone) {
+        return Status::make_ok();
+    }
+    std::vector<std::int32_t> h_toks(rows, 0);
+    std::uint32_t first_pos = 0u;
+    if (hipMemcpyAsync(h_toks.data(), dev_token_ids, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(&first_pos, dev_row_positions, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return Status::hip_error("shallow_ple d2h", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    const ShallowPleDeviceView spv =
+        prepare_shallow_ple_step(device_id, h_toks.data(), rows, first_pos, stream);
+    if (spv.e_conv == nullptr || spv.w_val == nullptr || spv.alpha == 0.0f) {
+        return Status::make_ok();
+    }
+    auto dg = gpu::ScopedDevice::create(device_id);
+    if (!dg.ok()) return dg.status();
+    muse_shallow_ple_direct_kernel<<<dim3(rows), dim3(256u), 0u, stream>>>(
+        hidden_device,
+        spv.e_conv,
+        spv.w_val,
+        spv.w_key,
+        spv.w_q,
+        spv.ple_dim,
+        spv.gate_dim,
+        spv.alpha,
+        spv.gate_scale,
+        spv.gate_bias);
+    const hipError_t ke = hipGetLastError();
+    if (ke != hipSuccess) {
+        return Status::hip_error("shallow_ple direct kernel", hipGetErrorString(ke), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
 Status FrankenPleRuntime::apply_readout_injection(
     bf16_t* hidden_device,
     std::uint32_t rows,
@@ -2670,7 +3287,8 @@ Status FrankenPleRuntime::shutdown() noexcept {
         if (ds.d_delta_w_out != nullptr || ds.d_delta_w_gate != nullptr ||
             ds.d_delta_vec != nullptr || ds.d_delta_key != nullptr ||
             ds.d_delta_meta != nullptr || ds.d_mip2_presence != nullptr ||
-            ds.d_sem_w_q != nullptr || ds.d_sem_state != nullptr) {
+            ds.d_sem_w_q != nullptr || ds.d_sem_state != nullptr ||
+            ds.d_shallow_w_val != nullptr || ds.d_mip1_pool != nullptr) {
             auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
             (void)dg;
             free_p(ds.d_delta_w_out);
@@ -2680,17 +3298,22 @@ Status FrankenPleRuntime::shutdown() noexcept {
             free_p(ds.d_delta_meta);
             free_p(ds.d_mip2_presence);
             free_sem_l2_device_locked(ds, first);
+            free_shallow_device_locked(ds, first);
         }
         ds.d_delta_w_out_elems = 0u;
         ds.d_delta_w_gate_elems = 0u;
         ds.tok_history.clear();
         ds.completed_ents.clear();
         ds.recent_ents.clear();
+        ds.shallow_tok_hist.clear();
+        ds.shallow_conv_ring.clear();
+        ds.shallow_seq_len = 0u;
         ds.seq_len = 0u;
         ds.sem_reset_pending = true;
     }
     close_delta_mmap_locked();
     close_sem_mmap_locked();
+    close_shallow_mmap_locked();
     donor_table_.reset();
     host_delta_slots_.clear();
     host_delta_w_out_.clear();
@@ -2708,6 +3331,18 @@ Status FrankenPleRuntime::shutdown() noexcept {
     host_sem_vals_i8_.clear();
     host_sem_vals_sc_.clear();
     host_feedback_.clear();
+    host_shallow_w_val_.clear();
+    host_shallow_w_key_.clear();
+    host_shallow_w_q_.clear();
+    host_shallow_conv_w_.clear();
+    shallow_num_slots_ = 0u;
+    shallow_ple_dim_ = 0u;
+    shallow_num_heads_ = 0u;
+    shallow_head_dim_ = 0u;
+    shallow_gate_dim_ = 0u;
+    shallow_conv_width_ = 0u;
+    shallow_slot_stride_ = 0u;
+    shallow_active_flag_.store(false, std::memory_order_release);
     vocab_blob_.clear();
     vocab_offsets_.clear();
     vocab_is_special_.clear();

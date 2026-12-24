@@ -2029,5 +2029,16 @@ Status ComputeSession::copy_target_hidden(std::size_t index, std::vector<float>&
     return Status::make_ok();
 }
 
+Status ComputeSession::release_resident_decode() noexcept {
+    if (!impl_) return Status::make_ok();
+    if (impl_->tp_coordinator_ != nullptr) {
+        return impl_->tp_coordinator_->release_resident_decode();
+    }
+    if (impl_->local_.executor_ready()) {
+        return impl_->local_.executor().release_resident_decode();
+    }
+    return Status::make_ok();
+}
+
 }  // namespace engine
 }  // namespace shelf

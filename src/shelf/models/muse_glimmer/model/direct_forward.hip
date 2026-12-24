@@ -867,8 +867,14 @@ Status run_muse_glimmer_body(
                                      l2_sp.sleep_lora_rank > 0u && l2_sp.sleep_lora_slots >= 8u &&
                                      l2_sp.sleep_lora_scale != 0.0f);
                 }
+                const bool shallow_apply_here =
+                    (i <= 3u && !ctx.capturing_graph && ctx.num_requests <= 1u &&
+                     ctx.external_input_count >= 1u && ctx.external_inputs[0] != nullptr &&
+                     ctx.row_positions != nullptr &&
+                     global_muse_franken_ple().shallow_ple_active() &&
+                     global_muse_franken_ple().shallow_ple_inject_layer() == i);
 
-                if (!l2_apply_here && reduce_dtype == RT::ValueDType::BF16 &&
+                if (!l2_apply_here && !shallow_apply_here && reduce_dtype == RT::ValueDType::BF16 &&
                     i + 1u < num_layers && carried_qkv_codes[0] != nullptr && qkv_exl3_ok(st.layers[i + 1u])) {
                     const auto& nl = st.layers[i + 1u];
                     const RT::WeightSlot* nqkv_ws[4] = {
@@ -909,6 +915,19 @@ Status run_muse_glimmer_body(
                     if (l2e != hipSuccess) {
                         return Status::hip_error("muse_glimmer l2 swiglu lora", hipGetErrorString(l2e), __FILE__, __LINE__);
                     }
+                }
+                if (shallow_apply_here && rows > 0u) {
+                    int sh_dev = 0;
+                    (void)hipGetDevice(&sh_dev);
+                    s = global_muse_franken_ple().apply_shallow_ple_direct(
+                        token_hidden,
+                        rows,
+                        sh_dev,
+                        static_cast<const std::int32_t*>(ctx.external_inputs[0]),
+                        ctx.row_positions,
+                        ctx.num_requests,
+                        stream);
+                    if (!s.ok()) return s;
                 }
             }
 

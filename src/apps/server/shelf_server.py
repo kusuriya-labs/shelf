@@ -1059,6 +1059,7 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
             "delta_ple_path", "delta_ple_enabled", "delta_ple_alpha",
             "semantic_l2_path", "semantic_l2_enabled", "semantic_l2_alpha",
             "semantic_l2_tau_sim", "semantic_l2_tau_margin",
+            "shallow_ple_path", "shallow_ple_enabled", "shallow_ple_shuffled", "shallow_ple_alpha",
         )
         if any(k in body for k in ple_keys):
             pkw = {}
@@ -1080,6 +1081,15 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
                 pkw["semantic_l2_tau_sim"] = float(body["semantic_l2_tau_sim"])
             if "semantic_l2_tau_margin" in body:
                 pkw["semantic_l2_tau_margin"] = float(body["semantic_l2_tau_margin"])
+            if "shallow_ple_path" in body and body["shallow_ple_path"]:
+                pkw["shallow_ple_path"] = str(body["shallow_ple_path"])
+                pkw.setdefault("shallow_ple_enabled", True)
+            if "shallow_ple_enabled" in body:
+                pkw["shallow_ple_enabled"] = bool(body["shallow_ple_enabled"])
+            if "shallow_ple_shuffled" in body:
+                pkw["shallow_ple_shuffled"] = bool(body["shallow_ple_shuffled"])
+            if "shallow_ple_alpha" in body:
+                pkw["shallow_ple_alpha"] = float(body["shallow_ple_alpha"])
             if pkw:
                 applied["delta_ple"] = await compute.sidecar_v7("ple_set", **pkw)
         sv6_keys = ("weights_path", "loop_lora_path", "sleep_lora_path",
@@ -1439,9 +1449,9 @@ def build_server_parser(basic_only: bool = False):
                         help="MuseGlimmer SidecarV7 の 122KB 重みファイル（.sfsv6）")
     parser.add_argument("--sidecar-v7-qsa", default=None,
                         help="MuseGlimmer SidecarV7 の QSA インデクサ重みファイル（.sfqsa）")
-    parser.add_argument("--sidecar-v7-profile", default="default",
-                        choices=("default", "harness_guard"),
-                        help="SidecarV7 自律制御プロファイル: default | harness_guard（Code 向け単発ランダム分岐抑止）")
+    parser.add_argument("--sidecar-v7-profile", default="observe",
+                        choices=("observe", "default", "harness_guard", "experimental"),
+                        help="SidecarV7 制御プロファイル: observe/default/harness_guard（既定: 無介入観測＋abstain ガードのみ、動的ループ/神経修飾/ロールバック OFF） | experimental（動的ループ・神経修飾・分岐を明示有効化）")
     parser.add_argument("--sidecar-v7-qsa-budget", type=int, default=512,
                         help="QSA 遠距離ブロック予算（4 トークン/ブロック、既定 512 = 2048 tok）")
     parser.add_argument("--sidecar-v7-qsa-fallback-th", type=float, default=0.88,
@@ -1456,8 +1466,10 @@ def build_server_parser(basic_only: bool = False):
                         help="PLE 接続ブリッジ重みファイル（.sfple）")
     parser.add_argument("--sidecar-v7-delta-ple", default=None,
                         help="L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple）")
+    parser.add_argument("--sidecar-v7-semantic-l2", default=None,
+                        help="L2 意味記憶テーブル（.sfl2m、Mip2 LINEAR サンプラ）")
     parser.add_argument("--sidecar-v7-loop-lora", default=None,
-                        help="Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr）")
+                        help="Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr、--sidecar-v7-profile experimental 時のみ有効）")
     parser.add_argument("--sidecar-v7-sleep-lora", default=None,
                         help="L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr）")
     parser.add_argument("--sidecar-v7-telemetry-dir", default=None,
@@ -1981,33 +1993,36 @@ async def _serve(opts) -> int:
             or getattr(opts, "sidecar_v7_qsa", None)
             or getattr(opts, "sidecar_v7_ple_bridge", None)
             or getattr(opts, "sidecar_v7_delta_ple", None)
+            or getattr(opts, "sidecar_v7_semantic_l2", None)
             or getattr(opts, "sidecar_v7_loop_lora", None)
             or getattr(opts, "sidecar_v7_sleep_lora", None)
             or getattr(opts, "sidecar_v7_telemetry_dir", None)
         )
     )
     if sidecar_v7_enabled:
-        sv7_profile = getattr(opts, "sidecar_v7_profile", "default")
+        sv7_profile = getattr(opts, "sidecar_v7_profile", "observe")
+        sv7_experimental = (sv7_profile == "experimental")
         if (getattr(opts, "sidecar_v7_weights", None) or
-                getattr(opts, "sidecar_v7_loop_lora", None) or
+                (sv7_experimental and getattr(opts, "sidecar_v7_loop_lora", None)) or
                 getattr(opts, "sidecar_v7_sleep_lora", None)):
             sv6_kwargs = {
                 "enabled": True,
-                "neuromod_auto": bool(getattr(opts, "sidecar_v7_weights", None)),
-                "dynamic_loop_auto": bool(getattr(opts, "sidecar_v7_weights", None)),
+                "neuromod_auto": bool(sv7_experimental and getattr(opts, "sidecar_v7_weights", None)),
+                "dynamic_loop_auto": bool(sv7_experimental and getattr(opts, "sidecar_v7_weights", None)),
                 "autonomous_fsm": bool(getattr(opts, "sidecar_v7_weights", None)),
-                "harness_guard": (sv7_profile == "harness_guard"),
+                "harness_guard": (not sv7_experimental),
             }
             if getattr(opts, "sidecar_v7_weights", None):
                 sv6_kwargs["weights_path"] = opts.sidecar_v7_weights
-            if getattr(opts, "sidecar_v7_loop_lora", None):
+            if sv7_experimental and getattr(opts, "sidecar_v7_loop_lora", None):
                 sv6_kwargs["loop_lora_path"] = opts.sidecar_v7_loop_lora
             if getattr(opts, "sidecar_v7_sleep_lora", None):
                 sv6_kwargs["sleep_lora_path"] = opts.sidecar_v7_sleep_lora
             await compute.sidecar_v6("set", **sv6_kwargs)
             _log(
                 f"MuseGlimmer SidecarV7 enabled (profile={sv7_profile}, "
-                f"weights={opts.sidecar_v7_weights}, loop_lora={opts.sidecar_v7_loop_lora})"
+                f"experimental={sv7_experimental}, "
+                f"weights={opts.sidecar_v7_weights}, loop_lora={opts.sidecar_v7_loop_lora if sv7_experimental else None})"
             )
         if getattr(opts, "sidecar_v7_qsa", None):
             await compute.sidecar_v7(
@@ -2023,7 +2038,9 @@ async def _serve(opts) -> int:
                 f"MuseGlimmer QSA sidecar enabled (qsa={opts.sidecar_v7_qsa}, "
                 f"budget={opts.sidecar_v7_qsa_budget}, fallback_th={opts.sidecar_v7_qsa_fallback_th})"
             )
-        if getattr(opts, "sidecar_v7_ple_bridge", None) or getattr(opts, "sidecar_v7_delta_ple", None):
+        if (getattr(opts, "sidecar_v7_ple_bridge", None)
+                or getattr(opts, "sidecar_v7_delta_ple", None)
+                or getattr(opts, "sidecar_v7_semantic_l2", None)):
             ple_kwargs = {}
             if getattr(opts, "sidecar_v7_ple_dir", None) and getattr(opts, "sidecar_v7_ple_bridge", None):
                 ple_kwargs["qwen4_dir"] = opts.sidecar_v7_ple_dir
@@ -2033,11 +2050,14 @@ async def _serve(opts) -> int:
             if getattr(opts, "sidecar_v7_delta_ple", None):
                 ple_kwargs["delta_ple_path"] = opts.sidecar_v7_delta_ple
                 ple_kwargs["delta_ple_enabled"] = True
+            if getattr(opts, "sidecar_v7_semantic_l2", None):
+                ple_kwargs["semantic_l2_path"] = opts.sidecar_v7_semantic_l2
+                ple_kwargs["semantic_l2_enabled"] = True
             if ple_kwargs:
                 await compute.sidecar_v7("ple_set", **ple_kwargs)
                 _log(
                     f"MuseGlimmer PLE sidecar enabled (ple_bridge={opts.sidecar_v7_ple_bridge}, "
-                    f"delta_ple={opts.sidecar_v7_delta_ple})"
+                    f"delta_ple={opts.sidecar_v7_delta_ple}, semantic_l2={opts.sidecar_v7_semantic_l2})"
                 )
 
     large_context_tokens = 262144

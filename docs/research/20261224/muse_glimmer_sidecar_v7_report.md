@@ -489,3 +489,18 @@ Phase A〜C 完了後、別セッションによる `Delta-PLE` 監査修正（�
 | **睡眠矛盾上書き（2 概念改定＋無再起動リロード）** | — | **新ルール `2/2`・旧ルール残留 `0/2`** | Stale Bleed `0%` |
 | **破損シャード自動拒否（4 項目 Shadow Gate）** | — | **自動拒否 `TRUE`**（Foil / Anchor / 長文 KLD 全検知） | 拒否動作確認 |
 | **GPU Feedback Ring 回収（`ple_feedback` RPC）** | — | **L2 GPU ヒット `28` 件＋Guard 2 遮断 `458` 件回収** | 動作・リーク `0` |
+
+### 11.5 Phase 3 実装と 30B 実機検証（Mip0 10〜15 GB 級 `SFMP0001` `mmap` ＋ Mip1 VRAM プール ＋ 浅層 Layer 1–4 ゲート付き `conv1d` PLE ＋ 常駐 MCU 安全ホットリロード修正）
+
+MuseGlimmer ネイティブトークナイザ 8 ヘッド 1/2/3-gram・4-bit Lloyd-Max 量子化 `SFMP0001`（`mmap`）・Mip1 VRAM タイルプール（`kMip1PoolSlots=16384`）・因果短窓 `conv1d`（幅 4）・文脈ゲート付き浅層 Layer 1–4 注入ノード `shelf_muse_mcu_shallow_ple_inject`（既定 `enabled=0`, `53 VGPR / occ=16.0 / spill=0 / Waterfall=0`）および `direct_forward.hip` Prefill 経路を実装し、凍結 30B Layer 2–51 貫通 3-seed 蒸留と 11.26 GB Mip0 スケール検証を実施した。
+
+- **3-seed `SHUFFLED_HASH` 厳密負の対照（36 件専門知識・未知言い換え評価）**:
+  - `seed 41`: `OFF 3.4111` / `SHUFFLED 3.3979` → **`REAL 2.6881` (`-0.710 NLL`, `paired t = 5.62`)**
+  - `seed 42`: `OFF 3.4111` / `SHUFFLED 3.4000` → **`REAL 2.5651` (`-0.835 NLL`, `paired t = 5.31`)**
+  - `seed 43`: `OFF 3.4111` / `SHUFFLED 3.4247` → **`REAL 2.5562` (`-0.869 NLL`, `paired t = 5.78`)**
+  - 全 3 シードで `paired t > 3.0`（平均 **`5.57`**）を達成し、8 エポック収束学習では `OFF 3.4111 / SHUFFLED 3.3807 → REAL 1.7008`（**`paired t = 8.45`**）へ伸長。
+- **11.26 GB Mip0 `mmap` 実機スケール（`167,772,160` 4-bit スロット、1× R9700）**:
+  - 読込み RPC: **`12.65 ms`** / コールド VRAM 増分: **`+16.06 MB`**（`31,738.86 → 31,754.92 MB`, `<= 32 MB` MALL 収容 PASS）
+  - ABBA Decode 速度差: `31.31 → 30.87 tok/s`（**`-1.42%`**, `<= 3%` PASS） / Mip1 ヒット率: **`83.2%`**（`3,689` hits / `743` faults）
+- **常駐 GPU-MCU ホットリロード時 `hipFree` デッドロック修正**:
+  - 常駐 GPU-MCU 稼働中の `ple_set` 再読込みで `hipFree()` が `amdttm` の `ttm_bo_delayed_delete` と競合し MES `REMOVE_QUEUE` タイムアウトを起こす不具合を発見。`ComputeSession::release_resident_decode()` の先行呼び出しと `franken_ple.hip` 同形状バッファのインプレース再利用へ修正し、**5 連続交互ホットリロード耐久（`6.35〜11.61 ms`・VRAM 差分 `+0.01 MB`・カーネル `amdgpu` エラー `0`）** を確認した。

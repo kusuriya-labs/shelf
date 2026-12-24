@@ -333,6 +333,9 @@ void SidecarV6Controller::reset_episode_locked(bool keep_inertia) {
     for (auto& c : conv_ring_) c.fill(0.0f);
     conv_pos_ = 0u;
     last_scores_ = SidecarV6Scores{};
+    abstain_after16_sum_ = 0.0;
+    abstain_after16_count_ = 0u;
+    abstain_after16_max_ = 0.0f;
     ep_rewind_count_ = 0u;
     last_rewind_step_ = 0u;
     last_action_ = SidecarV6AutonomousAction::Continue;
@@ -683,6 +686,12 @@ void SidecarV6Controller::on_step_completed(const MuseMcuControlState& ctrl) {
         last_scores_.ne_drive = neuro_.ne;
     }
 
+    if (neuro_.step_count >= 16u) {
+        abstain_after16_sum_ += static_cast<double>(last_scores_.abstain);
+        abstain_after16_count_ += 1u;
+        abstain_after16_max_ = std::max(abstain_after16_max_, last_scores_.abstain);
+    }
+
     if (cfg_.trace_capture && trace_.size() < 4096u) {
         SidecarV6TraceRow row{};
         row.step = neuro_.step_count;
@@ -712,9 +721,12 @@ SidecarV6StepDecision SidecarV6Controller::evaluate_autonomous_decision(bool in_
         return dec;
     }
 
-    if (last_scores_.abstain >= cfg_.abstain_trigger_th && neuro_.step_count >= 16u) {
+    const float abstain_mean = (abstain_after16_count_ > 0u)
+        ? static_cast<float>(abstain_after16_sum_ / static_cast<double>(abstain_after16_count_))
+        : 0.0f;
+    if (abstain_after16_count_ > 0u && abstain_mean >= cfg_.abstain_trigger_th) {
         dec.action = SidecarV6AutonomousAction::FlagAbstain;
-        dec.confidence = last_scores_.abstain;
+        dec.confidence = abstain_mean;
         abstain_triggers_ += 1u;
         dec.abstain_triggers = abstain_triggers_;
         last_action_ = dec.action;
@@ -782,6 +794,10 @@ SidecarV6Snapshot SidecarV6Controller::snapshot() const {
     s.active_ach_prompt_bias = active_ach_bias_;
     s.neuromod = neuro_;
     s.scores = last_scores_;
+    s.abstain_after16_mean = (abstain_after16_count_ > 0u)
+        ? static_cast<float>(abstain_after16_sum_ / static_cast<double>(abstain_after16_count_))
+        : 0.0f;
+    s.abstain_after16_max = abstain_after16_max_;
     s.trace_size = trace_.size();
     return s;
 }

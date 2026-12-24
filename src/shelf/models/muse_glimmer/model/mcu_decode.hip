@@ -74,7 +74,8 @@ constexpr std::uint16_t kVarSleepLoraRenorm = 34u;
 constexpr std::uint16_t kVarQsaProj = 35u;
 constexpr std::uint16_t kVarQsaScore = 36u;
 constexpr std::uint16_t kVarQsaSelect = 37u;
-constexpr std::uint32_t kMcuVariantCount = 38u;
+constexpr std::uint16_t kVarShallowPleInject = 38u;
+constexpr std::uint32_t kMcuVariantCount = 39u;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -305,6 +306,7 @@ enum class NodeGridKind : std::uint8_t {
     QsaProj = 17,
     QsaScore = 18,
     QsaSelect = 19,
+    ShallowPle = 20,
 };
 
 struct McuNodeMeta {
@@ -337,6 +339,8 @@ struct MuseGlimmerMcuSession::Impl {
     std::uint32_t last_loop_passes = 0u;
     bool last_sleep_lora = false;
     bool last_qsa_active = false;
+    bool last_shallow_ple = false;
+    std::uint32_t last_shallow_layer = 0xFFFFFFFFu;
     bool has_loop_plan = false;
     bool bindings_valid = false;
     std::uint32_t tp_size = 1u;
@@ -437,6 +441,7 @@ struct MuseGlimmerMcuSession::Impl {
             {kVarQsaProj, kMuseMcuSymQsaProj},
             {kVarQsaScore, kMuseMcuSymQsaScore},
             {kVarQsaSelect, kMuseMcuSymQsaSelect},
+            {kVarShallowPleInject, kMuseMcuSymShallowPleInject},
         }};
         for (const auto& [vid, sym] : syms) {
             auto r = mod.resolve_symbol(queue, sym);
@@ -626,6 +631,10 @@ struct MuseGlimmerMcuSession::Impl {
             push_node(kVarSwigluQuant, kHwBar, lptr, swiglu_per_row, NodeGridKind::Rows20);
             push_node(kVarGemm4MlpDown, kHwBarChainSig, lptr, 104u * kMuseMcuMlpDownSplits, NodeGridKind::MlpDown);
             push_node(kVarPostFfTapNextPreAttn, kChain, lptr, 1u, NodeGridKind::Rows);
+            if (l <= 3u && l + 1u < layer_count) {
+                push_node(kVarShallowPleInject, kHwBar, lptr, 1u, NodeGridKind::ShallowPle,
+                          static_cast<std::uint16_t>(l), 0u, 0u);
+            }
 
             if (has_loop_plan && l == kMuseMcuDefaultLoopEnd) {
                 for (std::uint32_t p = 0u; p < kMuseMcuMaxLoopExtraPasses; ++p) {
@@ -738,6 +747,7 @@ struct MuseGlimmerMcuSession::Impl {
         set_var(kVarQsaProj, 256u, (kMuseMcuQsaQHeads + 1u) * 16u);
         set_var(kVarQsaScore, 256u, kMuseMcuQsaScoreCtas);
         set_var(kVarQsaSelect, 256u, 1u);
+        set_var(kVarShallowPleInject, 512u, 1u);
 
         std::array<mcu::GpuMcuRetainedPacket, kMcuVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kMcuVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -1282,6 +1292,25 @@ Status try_muse_glimmer_mcu(
     }
 
     auto& qsa_rt = global_muse_qsa_sidecar();
+    bool want_shallow_ple = false;
+    std::uint32_t want_shallow_layer = 0xFFFFFFFFu;
+    if (global_muse_franken_ple().shallow_ple_active()) {
+        const ShallowPleDeviceView spv = global_muse_franken_ple().prepare_shallow_ple_for_mcu(
+            rt->device, token_ids, ctx.row_positions, rows, ctx.num_requests, stream);
+        if (spv.e_conv != nullptr && spv.w_val != nullptr && spv.alpha != 0.0f) {
+            want_shallow_ple = true;
+            want_shallow_layer = spv.inject_layer;
+            dyn.shallow_ple_e_conv = spv.e_conv;
+            dyn.shallow_ple_w_val = spv.w_val;
+            dyn.shallow_ple_w_key = spv.w_key;
+            dyn.shallow_ple_w_q = spv.w_q;
+            dyn.shallow_ple_dim = spv.ple_dim;
+            dyn.shallow_ple_gate_dim = spv.gate_dim;
+            dyn.shallow_ple_alpha = spv.alpha;
+            dyn.shallow_ple_gate_scale = spv.gate_scale;
+            dyn.shallow_ple_gate_bias = spv.gate_bias;
+        }
+    }
     bool want_qsa = false;
     if (rows == 1u && qsa_rt.fast_active()) {
         const std::uint32_t max_seq =
@@ -1334,7 +1363,9 @@ Status try_muse_glimmer_mcu(
         rt->last_stoch != is_stochastic ||
         rt->last_loop_passes != want_loop_passes ||
         rt->last_sleep_lora != want_sleep_lora ||
-        rt->last_qsa_active != want_qsa) {
+        rt->last_qsa_active != want_qsa ||
+        rt->last_shallow_ple != want_shallow_ple ||
+        rt->last_shallow_layer != want_shallow_layer) {
         bindings_reloaded = true;
         if (hipStreamQuery(stream) != hipSuccess) {
             if (const Status wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) {
@@ -1377,6 +1408,10 @@ Status try_muse_glimmer_mcu(
                 case NodeGridKind::QsaSelect:
                     b.enabled = want_qsa ? 1u : 0u;
                     b.workgroup_count_x = 1u;
+                    break;
+                case NodeGridKind::ShallowPle:
+                    b.enabled = (want_shallow_ple && nm.layer_idx == want_shallow_layer) ? 1u : 0u;
+                    b.workgroup_count_x = rows;
                     break;
                 case NodeGridKind::Rows:
                     b.workgroup_count_x = rows;
@@ -1465,6 +1500,8 @@ Status try_muse_glimmer_mcu(
         rt->last_loop_passes = want_loop_passes;
         rt->last_sleep_lora = want_sleep_lora;
         rt->last_qsa_active = want_qsa;
+        rt->last_shallow_ple = want_shallow_ple;
+        rt->last_shallow_layer = want_shallow_layer;
         rt->bindings_valid = true;
     }
 

@@ -252,7 +252,7 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--logit-bias-file LOGIT_BIAS_FILE` | トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止） |
 | Advanced | `--sidecar-v7-weights SIDECAR_V7_WEIGHTS` | MuseGlimmer SidecarV7 の 122KB 重みファイル（.sfsv6） |
 | Advanced | `--sidecar-v7-qsa SIDECAR_V7_QSA` | MuseGlimmer SidecarV7 の QSA インデクサ重みファイル（.sfqsa） |
-| Advanced | `--sidecar-v7-profile {default,harness_guard}` | SidecarV7 自律制御プロファイル: default \| harness_guard（Code 向け単発ランダム分岐抑止） |
+| Advanced | `--sidecar-v7-profile {observe,default,harness_guard,experimental}` | SidecarV7 制御プロファイル: observe/default/harness_guard（既定: 無介入観測＋abstain ガードのみ、動的ループ/神経修飾/ロールバック OFF） \| experimental（動的ループ・神経修飾・分岐を明示有効化） |
 | Advanced | `--sidecar-v7-qsa-budget SIDECAR_V7_QSA_BUDGET` | QSA 遠距離ブロック予算（4 トークン/ブロック、既定 512 = 2048 tok） |
 | Advanced | `--sidecar-v7-qsa-fallback-th SIDECAR_V7_QSA_FALLBACK_TH` | QSA 層別 GA ロールバック閾値（Top-K 質量比、既定 0.88） |
 | Advanced | `--sidecar-v7-qsa-pin-recent SIDECAR_V7_QSA_PIN_RECENT` | QSA 生成ウィンドウの直近ピン留めトークン数（例: 4096〜12288、0 で既定 512） |
@@ -260,7 +260,8 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--sidecar-v7-ple-dir SIDECAR_V7_PLE_DIR` | Qwen4 PLE ドナーモデルディレクトリ（オプトイン知識移植） |
 | Advanced | `--sidecar-v7-ple-bridge SIDECAR_V7_PLE_BRIDGE` | PLE 接続ブリッジ重みファイル（.sfple） |
 | Advanced | `--sidecar-v7-delta-ple SIDECAR_V7_DELTA_PLE` | L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple） |
-| Advanced | `--sidecar-v7-loop-lora SIDECAR_V7_LOOP_LORA` | Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr） |
+| Advanced | `--sidecar-v7-semantic-l2 SIDECAR_V7_SEMANTIC_L2` | L2 意味記憶テーブル（.sfl2m、Mip2 LINEAR サンプラ） |
+| Advanced | `--sidecar-v7-loop-lora SIDECAR_V7_LOOP_LORA` | Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr、--sidecar-v7-profile experimental 時のみ有効） |
 | Advanced | `--sidecar-v7-sleep-lora SIDECAR_V7_SLEEP_LORA` | L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr） |
 | Advanced | `--sidecar-v7-telemetry-dir SIDECAR_V7_TELEMETRY_DIR` | オンライン継続学習用の軽量テレメトリ書出しディレクトリ（既定 OFF） |
 | Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |

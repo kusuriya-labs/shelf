@@ -278,6 +278,49 @@ int main() {
         check(d_abs.action == SidecarV6AutonomousAction::FlagAbstain,
               "harness_guard preserves FlagAbstain");
 
+        SidecarV6Controller abst_ctrl;
+        SidecarV6ControlConfig acfg{};
+        check(std::fabs(acfg.abstain_trigger_th - 0.40f) < 1e-6f,
+              "default abstain_trigger_th is 0.40");
+        acfg.enabled = true;
+        acfg.autonomous_fsm = true;
+        acfg.harness_guard = true;
+        abst_ctrl.set_config(acfg);
+        MuseMcuControlState amcu{};
+        amcu.last_top1_val = 10.0f;
+        amcu.last_top2_val = 9.8f;
+        for (std::uint32_t s = 0u; s < 15u; ++s) {
+            amcu.last_min_margin = 0.2f;
+            amcu.last_approx_entropy = 2.5f;
+            amcu.tap_cos_mid_deep = 0.55f;
+            amcu.last_top1_id = static_cast<std::int32_t>(400u + s);
+            abst_ctrl.on_step_completed(amcu);
+        }
+        check(abst_ctrl.evaluate_autonomous_decision(false).action == SidecarV6AutonomousAction::Continue,
+              "abstain does not fire before step 16");
+        for (std::uint32_t s = 0u; s < 10u; ++s) {
+            amcu.last_min_margin = 0.2f;
+            amcu.last_approx_entropy = 2.5f;
+            amcu.tap_cos_mid_deep = 0.55f;
+            amcu.last_top1_id = static_cast<std::int32_t>(500u + s);
+            abst_ctrl.on_step_completed(amcu);
+        }
+        amcu.last_min_margin = 8.0f;
+        amcu.last_approx_entropy = 0.05f;
+        amcu.tap_cos_mid_deep = 0.99f;
+        amcu.last_top1_id = 600;
+        abst_ctrl.on_step_completed(amcu);
+        const auto asnap = abst_ctrl.snapshot();
+        check(asnap.scores.abstain < 0.20f, "last step abstain low");
+        check(asnap.abstain_after16_mean >= 0.40f, "after16 mean stays above default threshold");
+        const auto d_mean = abst_ctrl.evaluate_autonomous_decision(false);
+        check(d_mean.action == SidecarV6AutonomousAction::FlagAbstain,
+              "abstain fires on after16 mean even if last step is low");
+        check(std::fabs(d_mean.confidence - asnap.abstain_after16_mean) < 1e-5f,
+              "abstain confidence matches after16 mean");
+        abst_ctrl.reset_episode(false);
+        check(abst_ctrl.snapshot().abstain_after16_mean == 0.0f, "reset_episode clears after16 mean");
+
         std::error_code ec3;
         std::filesystem::remove(wfpath, ec3);
     }

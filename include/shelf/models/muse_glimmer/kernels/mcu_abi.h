@@ -81,6 +81,7 @@ inline constexpr const char* kMuseMcuSymSleepLoraRenorm = "shelf_muse_mcu_sleep_
 inline constexpr const char* kMuseMcuSymQsaProj = "shelf_muse_mcu_qsa_proj";
 inline constexpr const char* kMuseMcuSymQsaScore = "shelf_muse_mcu_qsa_score";
 inline constexpr const char* kMuseMcuSymQsaSelect = "shelf_muse_mcu_qsa_select";
+inline constexpr const char* kMuseMcuSymShallowPleInject = "shelf_muse_mcu_shallow_ple_inject";
 
 inline constexpr std::uint32_t kMuseMcuQsaGlobalLayers = 13u;
 inline constexpr std::uint32_t kMuseMcuQsaQHeads = 4u;
@@ -318,6 +319,15 @@ struct alignas(64) MuseMcuDynamicArgs {
     std::uint32_t qsa_min_sparse_tokens = 4096u;
     float qsa_fallback_mass_th = 0.72f;
     std::uint32_t qsa_force_full_ga = 0u;
+    const bf16_t* shallow_ple_e_conv = nullptr;
+    const bf16_t* shallow_ple_w_val = nullptr;
+    const bf16_t* shallow_ple_w_key = nullptr;
+    const bf16_t* shallow_ple_w_q = nullptr;
+    std::uint32_t shallow_ple_dim = 0u;
+    std::uint32_t shallow_ple_gate_dim = 0u;
+    float shallow_ple_alpha = 0.0f;
+    float shallow_ple_gate_scale = 1.0f;
+    float shallow_ple_gate_bias = 0.0f;
 };
 
 struct alignas(64) MuseMcuLayerNodeArgs {

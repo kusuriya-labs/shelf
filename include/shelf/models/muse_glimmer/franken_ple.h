@@ -31,6 +31,24 @@ inline constexpr std::uint32_t kSemL2MaxSteps = 8u;
 inline constexpr std::uint32_t kSemL2MaxClusters = 256u;
 inline constexpr std::uint32_t kFeedbackRingCap = 1024u;
 inline constexpr std::uint32_t kMip2PresenceWords = 2048u;
+inline constexpr std::uint32_t kShallowPleMaxDim = 2048u;
+inline constexpr std::uint32_t kShallowPleMaxHeads = 16u;
+inline constexpr std::uint32_t kShallowPleMaxGateDim = 128u;
+inline constexpr std::uint32_t kShallowPleMaxConvWidth = 4u;
+inline constexpr std::uint32_t kMip1PoolSlots = 16384u;
+
+struct ShallowPleDeviceView {
+    const bf16_t* e_conv = nullptr;
+    const bf16_t* w_val = nullptr;
+    const bf16_t* w_key = nullptr;
+    const bf16_t* w_q = nullptr;
+    std::uint32_t ple_dim = 0u;
+    std::uint32_t gate_dim = 0u;
+    std::uint32_t inject_layer = 1u;
+    float alpha = 0.0f;
+    float gate_scale = 1.0f;
+    float gate_bias = 0.0f;
+};
 
 enum class FrankenPleMode : std::uint8_t {
     Off = 0u,
@@ -49,6 +67,10 @@ struct FrankenPleConfig {
     float semantic_l2_alpha = 2.5f;
     float semantic_l2_tau_sim = 0.0f;
     float semantic_l2_tau_margin = 0.0f;
+    bool shallow_ple_enabled = false;
+    bool shallow_ple_shuffled = false;
+    float shallow_ple_alpha = 0.0f;
+    std::uint64_t shallow_ple_shuffle_seed = 0x5EED20261224ULL;
 };
 
 struct FrankenPleStats {
@@ -61,6 +83,9 @@ struct FrankenPleStats {
     std::uint64_t sem_l2_blocked_unknown_entity = 0u;
     std::uint64_t sem_l2_dispatches = 0u;
     std::uint64_t feedback_events = 0u;
+    std::uint64_t mip1_hits = 0u;
+    std::uint64_t mip0_page_faults = 0u;
+    std::uint64_t shallow_ple_injections = 0u;
 };
 
 struct alignas(8) FeedbackEntry {
@@ -111,6 +136,7 @@ public:
     Status load_delta_ple_file(const std::string& sfdple_path, int device_id);
     Status load_muse_vocab(const std::string& muse_tokenizer_json);
     Status load_semantic_l2_file(const std::string& sfl2m_path, int device_id);
+    Status load_shallow_ple_file(const std::string& sfmp_path, int device_id);
 
     void set_config(const FrankenPleConfig& cfg);
     FrankenPleConfig config() const;
@@ -162,6 +188,35 @@ public:
     std::uint32_t semantic_l2_query_dim() const noexcept;
     bool contains_unknown_entity_for_test(const std::int32_t* toks, std::uint32_t count) const;
     std::vector<FeedbackEntry> drain_feedback(int device_id = -1);
+    bool shallow_ple_loaded() const noexcept;
+    bool shallow_ple_active() const noexcept {
+        return shallow_active_flag_.load(std::memory_order_acquire);
+    }
+    std::uint32_t shallow_ple_inject_layer() const noexcept;
+    std::uint64_t shallow_ple_num_slots() const noexcept;
+    std::uint32_t shallow_ple_dim() const noexcept;
+    bool shallow_ple_is_mmap() const noexcept;
+    ShallowPleDeviceView prepare_shallow_ple_step(
+        int device_id,
+        const std::int32_t* h_toks,
+        std::uint32_t rows,
+        std::uint32_t first_pos,
+        hipStream_t stream);
+    ShallowPleDeviceView prepare_shallow_ple_for_mcu(
+        int device_id,
+        const std::int32_t* dev_token_ids,
+        const std::uint32_t* dev_row_positions,
+        std::uint32_t rows,
+        std::uint32_t num_requests,
+        hipStream_t stream);
+    Status apply_shallow_ple_direct(
+        bf16_t* hidden_device,
+        std::uint32_t rows,
+        int device_id,
+        const std::int32_t* dev_token_ids,
+        const std::uint32_t* dev_row_positions,
+        std::uint32_t num_requests,
+        hipStream_t stream);
 
     static std::uint32_t primary_chain_rows(
         const std::uint32_t* h_rope_positions,
@@ -224,6 +279,21 @@ private:
         std::int32_t* d_sem_state = nullptr;
         FeedbackEntry* d_feedback_ring = nullptr;
         std::uint32_t* d_feedback_head = nullptr;
+        bf16_t* d_shallow_w_val = nullptr;
+        std::size_t d_shallow_w_val_elems = 0u;
+        bf16_t* d_shallow_w_key = nullptr;
+        std::size_t d_shallow_w_key_elems = 0u;
+        bf16_t* d_shallow_w_q = nullptr;
+        std::size_t d_shallow_w_q_elems = 0u;
+        bf16_t* d_shallow_e_conv = nullptr;
+        std::size_t d_shallow_e_conv_elems = 0u;
+        std::uint8_t* d_mip1_pool = nullptr;
+        std::size_t d_mip1_pool_bytes = 0u;
+        std::vector<std::uint64_t> mip1_tags;
+        std::vector<std::int32_t> shallow_tok_hist;
+        std::vector<float> shallow_conv_ring;
+        std::uint32_t shallow_seq_len = 0u;
+        std::vector<bf16_t> h_shallow_e_conv;
         bool sem_reset_pending = true;
         bool staged_needs_sem_l2 = false;
         std::vector<std::int32_t> tok_history;
@@ -244,11 +314,20 @@ private:
     void update_active_locked();
     void close_delta_mmap_locked() noexcept;
     void close_sem_mmap_locked() noexcept;
+    void close_shallow_mmap_locked() noexcept;
     Status ensure_delta_device_locked(int device_id);
     Status ensure_sem_l2_device_locked(int device_id);
+    Status ensure_shallow_device_locked(int device_id, std::uint32_t min_rows);
     void free_sem_l2_device_locked(DeltaDeviceState& ds, hipError_t& first) noexcept;
+    void free_shallow_device_locked(DeltaDeviceState& ds, hipError_t& first) noexcept;
     bool delta_loaded_locked() const noexcept;
     bool sem_l2_loaded_locked() const noexcept;
+    bool shallow_loaded_locked() const noexcept;
+    void compute_shallow_e_conv_locked(
+        DeltaDeviceState& ds,
+        const std::int32_t* h_toks,
+        std::uint32_t rows,
+        std::uint32_t first_pos);
     bool detect_unknown_identifier_locked(const std::int32_t* toks, std::size_t count) const noexcept;
     void record_host_feedback_locked(std::uint64_t key_or_entry, std::uint32_t kind, std::uint32_t pos);
     void sync_tokens_for_step_locked(
@@ -270,6 +349,7 @@ private:
 
     mutable std::mutex mu_;
     std::atomic<bool> active_flag_{false};
+    std::atomic<bool> shallow_active_flag_{false};
     FrankenPleConfig cfg_{};
     FrankenPleStats stats_{};
 
@@ -330,6 +410,26 @@ private:
     std::vector<std::int8_t> host_sem_vals_i8_;
     std::vector<float> host_sem_vals_sc_;
     std::vector<FeedbackEntry> host_feedback_;
+
+    void* shallow_mmap_ptr_ = nullptr;
+    std::size_t shallow_mmap_size_ = 0u;
+    const std::uint8_t* shallow_table_bytes_ = nullptr;
+    std::uint64_t shallow_num_slots_ = 0u;
+    std::uint32_t shallow_ple_dim_ = 0u;
+    std::uint32_t shallow_num_heads_ = 0u;
+    std::uint32_t shallow_head_dim_ = 0u;
+    std::uint32_t shallow_gate_dim_ = 0u;
+    std::uint32_t shallow_conv_width_ = 0u;
+    std::uint32_t shallow_inject_layer_ = 1u;
+    std::uint32_t shallow_slot_stride_ = 0u;
+    float shallow_default_alpha_ = 0.0f;
+    float shallow_gate_scale_ = 1.0f;
+    float shallow_gate_bias_ = 0.0f;
+    std::array<float, 16u> shallow_lloyd_lut_{};
+    std::vector<bf16_t> host_shallow_w_val_;
+    std::vector<bf16_t> host_shallow_w_key_;
+    std::vector<bf16_t> host_shallow_w_q_;
+    std::vector<float> host_shallow_conv_w_;
 
     std::array<DeltaDeviceState, kMaxDevices> delta_devs_{};
 };
