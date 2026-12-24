@@ -15,22 +15,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sidecar_v7_sleep_distill import (
-    DEFAULT_NUM_SLOTS_V2,
-    DEFAULT_RANK_V2,
-    DEFAULT_WAY_COUNT_V2,
-    extract_fact_records_from_jsonl,
-    incremental_sleep_distill,
-    load_exl3_lm_head,
-)
-from sidecar_v7_sleep_consolidate import (
-    extract_salient_concepts,
-    load_json_dict,
-    save_json_dict,
-)
 from sidecar_v7_sleep_lora import (
     extract_sleep_rules,
+    load_json_dict,
     run_full_sleep_cycle,
+    save_json_dict,
+)
+from sidecar_v7_shallow_ple_train import (
+    load_hot_chunks_from_sfkvbank,
 )
 
 QSA_MAGIC_V2 = b"SFQSA002"
@@ -363,20 +355,6 @@ def online_qsa_self_heal(
     }
 
 
-def evaluate_delta_shadow_gate(res: dict, max_loss: float = 0.05, max_replay_mse: float = 0.01) -> tuple[bool, list[str]]:
-    failed = []
-    if float(res.get("final_loss", 999.0)) >= max_loss:
-        failed.append(f"loss_high:{res.get('final_loss')}")
-    if float(res.get("final_replay_rel_mse", 999.0)) >= max_replay_mse:
-        failed.append(f"replay_mse_high:{res.get('final_replay_rel_mse')}")
-    safety = res.get("safety_audit", {})
-    if int(safety.get("foil_collisions", 0)) > 0:
-        failed.append(f"foil_collisions:{safety.get('foil_collisions')}")
-    if int(safety.get("anchor_triggers", 0)) > 0:
-        failed.append(f"anchor_triggers:{safety.get('anchor_triggers')}")
-    return len(failed) == 0, failed
-
-
 def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dict:
     tel_dir = args.telemetry_dir
     work_dir = args.work_dir
@@ -386,106 +364,12 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         "topology": "2:2_parallel" if heavy_dev is not None else "1:1_timesliced",
         "fast_dev": fast_dev,
         "heavy_dev": heavy_dev or fast_dev,
-        "delta_ple": None,
         "qsa": None,
-        "sleep_consolidate": None,
-        "feedback_drained": 0,
+        "sleep_rules": None,
+        "kv_bank_hot": None,
         "deep_sleep": None,
         "reload": None,
     }
-
-    def do_delta_ple():
-        log_file = tel_dir / "dialog_events.jsonl"
-        if not log_file.exists():
-            return {"updated": False, "reason": "no_dialog_events"}
-        st = log_file.stat()
-        sig = (int(st.st_size), int(st.st_mtime_ns))
-        if lm_cache.get("last_delta_sig") == sig:
-            return {"updated": False, "reason": "no_new_events"}
-        recs, rej = extract_fact_records_from_jsonl(log_file)
-        if not recs:
-            lm_cache["last_delta_sig"] = sig
-            return {
-                "updated": False,
-                "reason": "no_approved_facts",
-                "rejected_facts": len(rej),
-                "rejected_details": rej[:20],
-            }
-        fact_fp = tuple(
-            sorted(
-                (
-                    str(r.get("entity", "")),
-                    str(r.get("attr", "")),
-                    str(r.get("value", "")),
-                    bool(r.get("explicit_update", False)),
-                    str(r.get("source_hash", "")),
-                )
-                for r in recs
-            )
-        )
-        if lm_cache.get("last_fact_fp") == fact_fp:
-            lm_cache["last_delta_sig"] = sig
-            return {
-                "updated": False,
-                "reason": "no_fact_changes",
-                "rejected_facts": len(rej),
-                "rejected_details": rej[:20],
-            }
-        if "lm_head" not in lm_cache:
-            lm_head, final_norm = load_exl3_lm_head(args.model_dir, torch.device(fast_dev))
-            lm_cache["lm_head"] = lm_head
-            lm_cache["final_norm"] = final_norm
-        active_dp = work_dir / "active_online.sfdple"
-        cand_dp = work_dir / "candidate_online.sfdple"
-        base_dp = active_dp if active_dp.exists() else args.base_sfdple
-        staging_q = work_dir / "staging_queue.json"
-        res = incremental_sleep_distill(
-            args.model_dir,
-            log_file,
-            cand_dp,
-            base_dp,
-            device=fast_dev,
-            steps=args.delta_steps,
-            default_alpha=args.delta_alpha,
-            max_active_slots=args.max_active_slots,
-            cached_lm_head=lm_cache["lm_head"],
-            cached_final_norm=lm_cache["final_norm"],
-            fmt=args.delta_format,
-            num_slots=args.delta_num_slots,
-            rank=args.delta_rank,
-            way_count=args.delta_way_count,
-            gate_bank_path=args.gate_bank,
-            expand_aliases=args.expand_aliases,
-            staging_queue_path=staging_q,
-            verifier_url=args.verifier_url,
-        )
-        if res.get("no_approved_updates"):
-            lm_cache["last_delta_sig"] = sig
-            lm_cache["last_fact_fp"] = fact_fp
-            res["shadow_gate_ok"] = True
-            res["updated"] = False
-            res["reason"] = "quarantined_or_no_updates"
-            return res
-        gate_ok, failed_checks = evaluate_delta_shadow_gate(res)
-        res["shadow_gate_ok"] = gate_ok
-        res["shadow_gate_failed"] = failed_checks
-        lm_cache["last_delta_sig"] = sig
-        if gate_ok:
-            lm_cache["last_fact_fp"] = fact_fp
-            if active_dp.exists():
-                shutil.copy2(active_dp, work_dir / f"delta_ple.bak_{int(time.time())}.sfdple")
-            cand_dp.replace(active_dp)
-            cand_mf = Path(str(cand_dp) + ".manifest.json")
-            if cand_mf.exists():
-                cand_mf.replace(Path(str(active_dp) + ".manifest.json"))
-            res["out_sfdple"] = str(active_dp)
-            res["updated"] = True
-        else:
-            if cand_dp.exists():
-                cand_dp.unlink()
-            res["updated"] = False
-            res["reason"] = "shadow_gate_rejected"
-        return res
 
     def do_qsa():
         qsa_dir = tel_dir / "qsa_teachers"
@@ -504,22 +388,10 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
             layers=[int(x) for x in args.qsa_layers.split(",") if x.strip()] if args.qsa_layers else None,
         )
 
-    def do_sleep_consolidate():
-        if not getattr(args, "sleep_consolidate", True):
-            return {"updated": False, "reason": "disabled"}
+    def do_sleep_rules():
         log_file = tel_dir / "dialog_events.jsonl"
         if not log_file.exists():
             return {"updated": False, "reason": "no_dialog_events"}
-        db_path = work_dir / "canonical_concepts.json"
-        db = load_json_dict(db_path)
-        prev = dict(db.get("concepts", {}))
-        concepts, rej = extract_salient_concepts(log_file, db)
-        changed = (concepts != prev)
-        if changed:
-            db["concepts"] = concepts
-            db["updated_ts"] = time.time()
-            save_json_dict(db_path, db)
-
         rdb_path = work_dir / "canonical_rules.json"
         rdb = load_json_dict(rdb_path)
         prev_r = dict(rdb.get("rules", {}))
@@ -529,62 +401,39 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
             rdb["rules"] = rules
             rdb["updated_ts"] = time.time()
             save_json_dict(rdb_path, rdb)
-
         return {
-            "updated": changed or r_changed,
-            "canonical_concepts": len(concepts),
+            "updated": r_changed,
             "canonical_rules": len(rules),
-            "rejected": len(rej) + len(r_rej),
-            "canonical_db": str(db_path),
+            "rejected": len(r_rej),
             "canonical_rules_db": str(rdb_path),
         }
 
-    def drain_server_feedback() -> tuple[int, float, int]:
+    def query_server_idle() -> tuple[float, int]:
         if not args.server_url:
-            return 0, 0.0, 0
+            return 0.0, 0
         base_url = args.server_url.rstrip("/")
-        drained = 0
-        fb = get_json(base_url + "/v1/sidecar_v7/feedback", timeout=10.0)
-        if isinstance(fb, dict) and fb.get("ok"):
-            entries = fb.get("entries", [])
-            if isinstance(entries, list) and entries:
-                drained = len(entries)
-                fb_log = work_dir / "feedback_history.jsonl"
-                with fb_log.open("a", encoding="utf-8") as fh:
-                    now_ts = time.time()
-                    for e in entries:
-                        rec = dict(e) if isinstance(e, dict) else {"raw": e}
-                        rec["ts"] = now_ts
-                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        idle_sec = 0.0
-        inflight = 0
         st = get_json(base_url + "/v1/sidecar_v7/status", timeout=10.0)
         if isinstance(st, dict) and st.get("ok"):
             status_body = st.get("status", {})
-            idle_sec = float(status_body.get("idle_sec", 0.0))
-            inflight = int(status_body.get("inflight_requests", 0))
-        return drained, idle_sec, inflight
+            return float(status_body.get("idle_sec", 0.0)), int(status_body.get("inflight_requests", 0))
+        return 0.0, 0
 
-    def do_deep_sleep(idle_sec: float, inflight: int, drained_count: int) -> dict | None:
+    def do_deep_sleep(idle_sec: float, inflight: int) -> dict | None:
         if not getattr(args, "sleep_deep", True):
             return {"ran": False, "reason": "disabled"}
         trigger_file = work_dir / "sleep_now.trigger"
         manual_trigger = trigger_file.is_file() or bool(getattr(args, "sleep_now", False))
         state_path = work_dir / "sleep_state.json"
         sleep_state = load_json_dict(state_path)
-        sleep_state["feedback_total"] = int(sleep_state.get("feedback_total", 0)) + drained_count
 
-        c_db = load_json_dict(work_dir / "canonical_concepts.json").get("concepts", {})
         r_db = load_json_dict(work_dir / "canonical_rules.json").get("rules", {})
-        if not c_db and not r_db:
+        if not r_db:
             if manual_trigger and trigger_file.is_file():
                 trigger_file.unlink(missing_ok=True)
-            if drained_count > 0:
-                save_json_dict(state_path, sleep_state)
-            return {"ran": False, "reason": "no_concepts_or_rules"}
+            return {"ran": False, "reason": "no_rules"}
 
         sleep_fp = hashlib.sha256(
-            json.dumps({"c": c_db, "r": r_db}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            json.dumps({"r": r_db}, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:16]
         last_fp = str(sleep_state.get("last_sleep_fp", ""))
         last_ts = float(sleep_state.get("last_sleep_ts", 0.0))
@@ -604,8 +453,6 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
                 trigger_reason = "once"
 
         if trigger_reason is None:
-            if drained_count > 0:
-                save_json_dict(state_path, sleep_state)
             return {"ran": False, "reason": "waiting_for_sleep_window", "idle_sec": round(idle_sec, 1)}
 
         target_dev = heavy_dev if heavy_dev is not None else fast_dev
@@ -617,20 +464,11 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         if trigger_file.is_file():
             trigger_file.unlink(missing_ok=True)
 
-        if "lm_head" in lm_cache and target_dev == fast_dev:
-            lm_cache.pop("lm_head", None)
-            lm_cache.pop("final_norm", None)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
         res = run_full_sleep_cycle(
             model_dir=args.model_dir,
             work_dir=work_dir,
-            concepts_dict=c_db,
             rules_dict=r_db,
             device=target_dev,
-            l2_q_steps=int(getattr(args, "sleep_l2_q_steps", 800)),
-            l2_ro_steps=int(getattr(args, "sleep_l2_ro_steps", 220)),
             lora_steps=int(getattr(args, "sleep_lora_steps", 80)),
             lora_rank=int(getattr(args, "sleep_lora_rank", 16)),
             lora_scale=float(getattr(args, "sleep_lora_scale", 0.25)),
@@ -641,41 +479,47 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         sleep_state["last_sleep_iso"] = time.strftime("%Y-%m-%d %H:%M:%S")
         sleep_state["last_sleep_fp"] = sleep_fp
         sleep_state["last_trigger_reason"] = trigger_reason
-        sleep_state["canonical_concepts"] = len(c_db)
         sleep_state["canonical_rules"] = len(r_db)
         sleep_state["sleep_cycles"] = int(sleep_state.get("sleep_cycles", 0)) + 1
-        sleep_state["last_semantic_l2"] = res.get("semantic_l2")
         sleep_state["last_sleep_lora"] = res.get("sleep_lora")
         save_json_dict(state_path, sleep_state)
         return res
 
-    if heavy_dev is not None:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            f_dp = ex.submit(do_delta_ple)
-            f_qsa = ex.submit(do_qsa)
-            summary["delta_ple"] = f_dp.result()
-            summary["qsa"] = f_qsa.result()
-    else:
-        summary["delta_ple"] = do_delta_ple()
-        summary["qsa"] = do_qsa()
-    summary["sleep_consolidate"] = do_sleep_consolidate()
-    drained_cnt, idle_sec, inflight = drain_server_feedback()
-    summary["feedback_drained"] = drained_cnt
-    summary["deep_sleep"] = do_deep_sleep(idle_sec, inflight, drained_cnt)
+    def do_kv_bank_hot_extract():
+        kv_bank_path = getattr(args, "kv_bank", None)
+        min_hits = int(getattr(args, "kv_bank_hot_min_hits", 2))
+        max_chunks = int(getattr(args, "kv_bank_hot_max_chunks", 64))
+        hot = []
+        if args.server_url:
+            res = get_json(
+                f"{args.server_url.rstrip('/')}/v1/kv_bank/hot?min_hits={min_hits}&max_chunks={max_chunks}",
+                timeout=10.0,
+            )
+            if isinstance(res, dict) and res.get("ok") and isinstance(res.get("hot_chunks"), list):
+                hot = res["hot_chunks"]
+        if not hot and kv_bank_path is not None:
+            hot = load_hot_chunks_from_sfkvbank(Path(kv_bank_path), min_hits=min_hits, max_chunks=max_chunks)
+        if not hot:
+            return {"extracted": 0, "out_jsonl": None}
+        out_jsonl = work_dir / "kv_bank_hot_for_shallow_ple.jsonl"
+        tmp = work_dir / "kv_bank_hot_for_shallow_ple.jsonl.tmp"
+        with tmp.open("w", encoding="utf-8") as fh:
+            for item in hot:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+        tmp.replace(out_jsonl)
+        return {"extracted": len(hot), "out_jsonl": str(out_jsonl)}
+
+    summary["qsa"] = do_qsa()
+    summary["sleep_rules"] = do_sleep_rules()
+    summary["kv_bank_hot"] = do_kv_bank_hot_extract()
+    idle_sec, inflight = query_server_idle()
+    summary["deep_sleep"] = do_deep_sleep(idle_sec, inflight)
 
     reload_payload = {}
-    if summary["delta_ple"] and summary["delta_ple"].get("updated"):
-        reload_payload["delta_ple_path"] = summary["delta_ple"]["out_sfdple"]
-        reload_payload["delta_ple_enabled"] = True
-        reload_payload["delta_ple_alpha"] = args.delta_alpha
     if summary["qsa"] and summary["qsa"].get("updated"):
         reload_payload["qsa_path"] = summary["qsa"]["out_qsa"]
         reload_payload["qsa_enabled"] = True
     ds = summary["deep_sleep"] or {}
-    sem_l2 = ds.get("semantic_l2") or {}
-    if sem_l2.get("promoted") and sem_l2.get("out_sfl2m"):
-        reload_payload["semantic_l2_path"] = sem_l2["out_sfl2m"]
-        reload_payload["semantic_l2_enabled"] = True
     slora = ds.get("sleep_lora") or {}
     if slora.get("promoted") and slora.get("out_sflr"):
         reload_payload["sleep_lora_path"] = slora["out_sflr"]
@@ -693,33 +537,20 @@ def main():
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--train-gpus", type=str, default="1")
     ap.add_argument("--server-url", type=str, default="")
-    ap.add_argument("--base-sfdple", type=Path, default=None)
     ap.add_argument("--base-sfqsa", type=Path, default=None)
     ap.add_argument("--qsa-anchor-val-dir", type=Path, default=None)
-    ap.add_argument("--delta-steps", type=int, default=160)
-    ap.add_argument("--delta-alpha", type=float, default=2.5)
-    ap.add_argument("--max-active-slots", type=int, default=100000)
-    ap.add_argument("--delta-format", type=str, choices=("v1", "v2"), default="v2")
-    ap.add_argument("--delta-num-slots", type=int, default=DEFAULT_NUM_SLOTS_V2)
-    ap.add_argument("--delta-rank", type=int, default=DEFAULT_RANK_V2)
-    ap.add_argument("--delta-way-count", type=int, default=DEFAULT_WAY_COUNT_V2)
-    ap.add_argument("--gate-bank", type=Path, default=None)
-    ap.add_argument("--expand-aliases", action="store_true", default=True)
-    ap.add_argument("--no-expand-aliases", dest="expand_aliases", action="store_false")
-    ap.add_argument("--sleep-consolidate", action="store_true", default=True)
-    ap.add_argument("--no-sleep-consolidate", dest="sleep_consolidate", action="store_false")
     ap.add_argument("--sleep-deep", action="store_true", default=True)
     ap.add_argument("--no-sleep-deep", dest="sleep_deep", action="store_false")
     ap.add_argument("--sleep-idle-sec", type=float, default=300.0)
     ap.add_argument("--sleep-interval-sec", type=float, default=3600.0)
     ap.add_argument("--sleep-now", action="store_true", default=False)
-    ap.add_argument("--sleep-l2-q-steps", type=int, default=800)
-    ap.add_argument("--sleep-l2-ro-steps", type=int, default=220)
     ap.add_argument("--sleep-lora-steps", type=int, default=80)
     ap.add_argument("--sleep-lora-rank", type=int, default=16)
     ap.add_argument("--sleep-lora-scale", type=float, default=0.25)
     ap.add_argument("--base-sleep-lora", type=Path, default=None)
-    ap.add_argument("--verifier-url", type=str, default="")
+    ap.add_argument("--kv-bank", type=Path, default=None)
+    ap.add_argument("--kv-bank-hot-min-hits", type=int, default=2)
+    ap.add_argument("--kv-bank-hot-max-chunks", type=int, default=64)
     ap.add_argument("--qsa-steps", type=int, default=40)
     ap.add_argument("--qsa-layers", type=str, default="")
     ap.add_argument("--once", action="store_true")

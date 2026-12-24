@@ -69,7 +69,6 @@ struct MuseSidecarCallbacks {
     std::function<int(bool in_thinking)> evaluate_decision;
     std::function<void()> capture_anchor;
     std::function<void()> restore_anchor;
-    std::function<void(const int32_t* tokens, uint32_t count)> rewind_ple_tokens;
 };
 
 enum class MuseStopReason : uint8_t {
@@ -197,7 +196,6 @@ void clear_muse_sidecar_callbacks();
 int invoke_muse_sidecar_decision(bool in_thinking) noexcept;
 void invoke_muse_sidecar_capture_anchor() noexcept;
 void invoke_muse_sidecar_restore_anchor() noexcept;
-void invoke_muse_sidecar_rewind_ple(const int32_t* tokens, uint32_t count) noexcept;
 
 bool detect_muse_prompt_has_tools(const std::vector<int32_t>& input_tokens) noexcept;
 

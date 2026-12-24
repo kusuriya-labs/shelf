@@ -291,12 +291,6 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
         cbs.restore_anchor = []() {
             shelf::muse_glimmer::global_muse_sidecar_v6().restore_anchor_snapshot();
         };
-        cbs.rewind_ple_tokens = [](const int32_t* tokens, uint32_t count) {
-            auto& ple = shelf::muse_glimmer::global_muse_franken_ple();
-            if (ple.fast_active() && tokens != nullptr && count > 0u) {
-                ple.seed_prompt_tokens(tokens, count);
-            }
-        };
         shelf::runtime::register_muse_sidecar_callbacks(std::move(cbs));
     }
 
@@ -957,69 +951,10 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 if (action == "ple_set") {
-                    if (request.contains("bridge_path") || request.contains("delta_ple_path") ||
-                        request.contains("semantic_l2_path") || request.contains("shallow_ple_path")) {
+                    if (request.contains("shallow_ple_path")) {
                         (void)runtime.release_resident_decode();
                     }
                     auto& ple = shelf::muse_glimmer::global_muse_franken_ple();
-                    const int dev_id = runtime.config().devices.empty() ? 0 : runtime.config().devices.front();
-                    if (request.contains("qwen4_dir") && request["qwen4_dir"].is_string()) {
-                        const std::string qdir = request["qwen4_dir"].get<std::string>();
-                        const std::string mdir = request.value("muse_dir", runtime.config().model_dir);
-                        if (!qdir.empty()) {
-                            const auto st = ple.load_qwen4_donor(qdir, mdir);
-                            if (!st.ok()) {
-                                emit_error_with_code(nullptr, "invalid_argument", st.message());
-                                continue;
-                            }
-                        }
-                    }
-                    if (request.contains("bridge_path") && request["bridge_path"].is_string()) {
-                        const std::string bp = request["bridge_path"].get<std::string>();
-                        if (!bp.empty()) {
-                            const auto st = ple.load_bridge_file(bp, dev_id);
-                            if (!st.ok()) {
-                                emit_error_with_code(nullptr, "invalid_argument", st.message());
-                                continue;
-                            }
-                        }
-                    }
-                    if (request.contains("delta_ple_path") && request["delta_ple_path"].is_string()) {
-                        const std::string dp = request["delta_ple_path"].get<std::string>();
-                        if (!dp.empty()) {
-                            std::vector<int> ple_devs = runtime.config().devices;
-                            if (ple_devs.empty()) ple_devs.push_back(0);
-                            bool ok_dev = true;
-                            for (int d : ple_devs) {
-                                const auto st = ple.load_delta_ple_file(dp, d);
-                                if (!st.ok()) {
-                                    emit_error_with_code(nullptr, "invalid_argument", st.message());
-                                    ok_dev = false;
-                                    break;
-                                }
-                            }
-                            if (!ok_dev) continue;
-                        }
-                    }
-                    if (request.contains("semantic_l2_path") && request["semantic_l2_path"].is_string()) {
-                        const std::string sp = request["semantic_l2_path"].get<std::string>();
-                        if (!sp.empty()) {
-                            const std::string tok_path = runtime.config().model_dir + "/tokenizer.json";
-                            (void)ple.load_muse_vocab(tok_path);
-                            std::vector<int> ple_devs = runtime.config().devices;
-                            if (ple_devs.empty()) ple_devs.push_back(0);
-                            bool ok_dev = true;
-                            for (int d : ple_devs) {
-                                const auto st = ple.load_semantic_l2_file(sp, d);
-                                if (!st.ok()) {
-                                    emit_error_with_code(nullptr, "invalid_argument", st.message());
-                                    ok_dev = false;
-                                    break;
-                                }
-                            }
-                            if (!ok_dev) continue;
-                        }
-                    }
                     if (request.contains("shallow_ple_path") && request["shallow_ple_path"].is_string()) {
                         const std::string shp = request["shallow_ple_path"].get<std::string>();
                         if (!shp.empty()) {
@@ -1038,19 +973,6 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         }
                     }
                     auto pcfg = ple.config();
-                    const std::string mode_s = request.value("mode", std::string{});
-                    if (mode_s == "off") pcfg.mode = shelf::muse_glimmer::FrankenPleMode::Off;
-                    else if (mode_s == "real") pcfg.mode = shelf::muse_glimmer::FrankenPleMode::RealHash;
-                    else if (mode_s == "shuffled") pcfg.mode = shelf::muse_glimmer::FrankenPleMode::ShuffledHash;
-                    pcfg.alpha = request.value("alpha", pcfg.alpha);
-                    pcfg.shuffle_seed = request.value("shuffle_seed", pcfg.shuffle_seed);
-                    pcfg.abstain_gated = request.value("abstain_gated", pcfg.abstain_gated);
-                    pcfg.delta_ple_enabled = request.value("delta_ple_enabled", pcfg.delta_ple_enabled);
-                    pcfg.delta_ple_alpha = request.value("delta_ple_alpha", pcfg.delta_ple_alpha);
-                    pcfg.semantic_l2_enabled = request.value("semantic_l2_enabled", pcfg.semantic_l2_enabled);
-                    pcfg.semantic_l2_alpha = request.value("semantic_l2_alpha", pcfg.semantic_l2_alpha);
-                    pcfg.semantic_l2_tau_sim = request.value("semantic_l2_tau_sim", pcfg.semantic_l2_tau_sim);
-                    pcfg.semantic_l2_tau_margin = request.value("semantic_l2_tau_margin", pcfg.semantic_l2_tau_margin);
                     pcfg.shallow_ple_enabled = request.value("shallow_ple_enabled", pcfg.shallow_ple_enabled);
                     pcfg.shallow_ple_shuffled = request.value("shallow_ple_shuffled", pcfg.shallow_ple_shuffled);
                     pcfg.shallow_ple_alpha = request.value("shallow_ple_alpha", pcfg.shallow_ple_alpha);
@@ -1058,7 +980,6 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     ple.set_config(pcfg);
                     emit_json(nlohmann::json{
                         {"event", "sidecar_v7"}, {"action", "ple_set"}, {"ok", true},
-                        {"active", ple.fast_active()},
                         {"shallow_active", ple.shallow_ple_active()}});
                     continue;
                 }
@@ -1066,30 +987,9 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     const auto ps = shelf::muse_glimmer::global_muse_franken_ple().stats();
                     emit_json(nlohmann::json{
                         {"event", "sidecar_v7"}, {"action", "ple_stats"}, {"ok", true},
-                        {"l2_injections", ps.l2_injections}, {"l2_skipped", ps.l2_skipped},
-                        {"l1_lookups", ps.l1_lookups}, {"l1_hits", ps.l1_hits},
-                        {"sem_l2_lookups", ps.sem_l2_lookups},
-                        {"sem_l2_blocked_l1", ps.sem_l2_blocked_l1},
-                        {"sem_l2_blocked_unknown_entity", ps.sem_l2_blocked_unknown_entity},
-                        {"sem_l2_dispatches", ps.sem_l2_dispatches},
-                        {"feedback_events", ps.feedback_events},
                         {"mip1_hits", ps.mip1_hits},
                         {"mip0_page_faults", ps.mip0_page_faults},
                         {"shallow_ple_injections", ps.shallow_ple_injections}});
-                    continue;
-                }
-                if (action == "ple_feedback") {
-                    const auto fb = shelf::muse_glimmer::global_muse_franken_ple().drain_feedback(-1);
-                    nlohmann::json arr = nlohmann::json::array();
-                    for (const auto& e : fb) {
-                        arr.push_back(nlohmann::json{
-                            {"key_or_entry", e.key_or_entry},
-                            {"kind", e.kind},
-                            {"pos", e.pos}});
-                    }
-                    emit_json(nlohmann::json{
-                        {"event", "sidecar_v7"}, {"action", "ple_feedback"}, {"ok", true},
-                        {"entries", arr}});
                     continue;
                 }
                 if (action == "dflash_lora_set") {
@@ -1240,19 +1140,73 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
             if (op == "kv_bank") {
                 const std::string action = request.value("action", std::string{"status"});
                 auto& bank = shelf::muse_glimmer::global_muse_kv_bank();
+                nlohmann::json extra = nlohmann::json::object();
                 if (action == "arm_capture") {
                     const std::uint32_t sp = request.value("start_page", 1u);
                     const std::uint32_t np = request.value("num_pages", 0u);
                     const bool append = request.value("append", true);
-                    bank.arm_capture(sp, np, append);
+                    const std::string tag = request.value("tag", std::string{});
+                    const bool auto_tomb_tag = request.value("auto_tombstone_tag", false);
+                    const float auto_tomb_qsa = request.value("auto_tombstone_qsa_th", 0.0f);
+                    std::vector<std::int32_t> explicit_toks;
+                    if (request.contains("token_ids") && request["token_ids"].is_array()) {
+                        explicit_toks.reserve(request["token_ids"].size());
+                        for (const auto& v : request["token_ids"]) {
+                            if (v.is_number_integer()) {
+                                explicit_toks.push_back(v.get<std::int32_t>());
+                            }
+                        }
+                    }
+                    bank.arm_capture(
+                        sp, np, append, tag, auto_tomb_tag, auto_tomb_qsa, std::move(explicit_toks));
                 } else if (action == "disarm") {
                     bank.disarm_capture();
                 } else if (action == "mount") {
-                    const auto st = runtime.mount_muse_kv_bank();
-                    if (!st.ok()) {
-                        emit_error_with_code(nullptr, "internal", st.message());
+                    if (request.contains("chunk_ids") && request["chunk_ids"].is_array()) {
+                        std::vector<std::uint64_t> cids;
+                        cids.reserve(request["chunk_ids"].size());
+                        for (const auto& v : request["chunk_ids"]) {
+                            if (v.is_number_unsigned()) {
+                                cids.push_back(v.get<std::uint64_t>());
+                            }
+                        }
+                        const auto st = runtime.mount_muse_kv_bank_chunks(cids);
+                        if (!st.ok()) {
+                            emit_error_with_code(nullptr, "internal", st.message());
+                            continue;
+                        }
+                    } else {
+                        const auto st = runtime.mount_muse_kv_bank();
+                        if (!st.ok()) {
+                            emit_error_with_code(nullptr, "internal", st.message());
+                            continue;
+                        }
+                    }
+                } else if (action == "select_mount") {
+                    std::vector<std::int32_t> qtoks;
+                    if (request.contains("query_token_ids") && request["query_token_ids"].is_array()) {
+                        qtoks.reserve(request["query_token_ids"].size());
+                        for (const auto& v : request["query_token_ids"]) {
+                            if (v.is_number_integer()) {
+                                qtoks.push_back(v.get<std::int32_t>());
+                            }
+                        }
+                    }
+                    const std::uint32_t top_k = request.value("top_k", 4u);
+                    const float min_score = request.value("min_score", 1.25f);
+                    const std::uint32_t max_pages = request.value("max_pages", 64u);
+                    const auto sel = bank.select_chunks(qtoks, top_k, min_score, max_pages);
+                    const auto mst = runtime.mount_muse_kv_bank_chunks(sel.chunk_ids);
+                    if (!mst.ok()) {
+                        emit_error_with_code(nullptr, "internal", mst.message());
                         continue;
                     }
+                    extra["selected_chunk_ids"] = sel.chunk_ids;
+                    extra["scores"] = sel.scores;
+                    extra["best_score"] = sel.best_score;
+                    extra["selected_pages"] = sel.selected_pages;
+                    extra["zero_fired"] = sel.zero_fired;
+                    extra["search_ms"] = sel.search_ms;
                 } else if (action == "unmount") {
                     const auto st = runtime.unmount_muse_kv_bank();
                     if (!st.ok()) {
@@ -1265,28 +1219,124 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         emit_error_with_code(nullptr, "internal", st.message());
                         continue;
                     }
-                } else if (action == "tombstone") {
-                    const std::uint64_t cid = request.value("chunk_id", 0ull);
-                    const bool tomb = request.value("tombstone", true);
-                    if (!bank.set_tombstone(cid, tomb)) {
-                        emit_error_with_code(nullptr, "invalid_argument", "kv_bank: unknown chunk_id");
+                } else if (action == "save") {
+                    const std::string path = request.value("path", std::string{});
+                    const auto st = bank.save_file(path);
+                    if (!st.ok()) {
+                        emit_error_with_code(nullptr, "io_error", st.message());
                         continue;
                     }
+                    extra["path"] = path;
+                } else if (action == "load") {
+                    const std::string path = request.value("path", std::string{});
+                    const auto ust = runtime.unmount_muse_kv_bank();
+                    if (!ust.ok()) {
+                        emit_error_with_code(nullptr, "internal", ust.message());
+                        continue;
+                    }
+                    const auto st = bank.load_file(path);
+                    if (!st.ok()) {
+                        emit_error_with_code(nullptr, "invalid_argument", st.message());
+                        continue;
+                    }
+                    extra["path"] = path;
+                } else if (action == "compact") {
+                    const std::uint32_t max_pages = request.value("max_pages", 0u);
+                    const auto ust = runtime.unmount_muse_kv_bank();
+                    if (!ust.ok()) {
+                        emit_error_with_code(nullptr, "internal", ust.message());
+                        continue;
+                    }
+                    const auto cres = bank.compact(max_pages);
+                    extra["removed_tombstones"] = cres.removed_tombstones;
+                    extra["evicted_lru"] = cres.evicted_lru;
+                    extra["freed_pages"] = cres.freed_pages;
+                    extra["remaining_chunks"] = cres.remaining_chunks;
+                    extra["remaining_pages"] = cres.remaining_pages;
+                } else if (action == "tombstone") {
+                    const bool tomb = request.value("tombstone", true);
+                    const std::string tag = request.value("tag", std::string{});
+                    if (!tag.empty()) {
+                        const std::uint32_t cnt = bank.set_tombstone_by_tag(tag, tomb);
+                        extra["updated"] = cnt;
+                    } else {
+                        const std::uint64_t cid = request.value("chunk_id", 0ull);
+                        if (!bank.set_tombstone(cid, tomb)) {
+                            emit_error_with_code(nullptr, "invalid_argument", "kv_bank: unknown chunk_id");
+                            continue;
+                        }
+                        extra["updated"] = 1u;
+                    }
+                } else if (action == "list") {
+                    const auto items = bank.list_chunks();
+                    nlohmann::json arr = nlohmann::json::array();
+                    for (const auto& c : items) {
+                        arr.push_back(nlohmann::json{
+                            {"chunk_id", c.chunk_id},
+                            {"timestamp_unix", c.timestamp_unix},
+                            {"hit_count", c.hit_count},
+                            {"last_hit_ts", c.last_hit_ts},
+                            {"num_pages", c.num_pages},
+                            {"token_count", c.token_count},
+                            {"tombstone", c.tombstone},
+                            {"has_qsa", c.has_qsa},
+                            {"tag", c.tag},
+                        });
+                    }
+                    extra["chunks"] = std::move(arr);
+                } else if (action == "export_hot") {
+                    const std::uint64_t min_hits = request.value("min_hits", 2ull);
+                    const std::uint32_t max_chunks = request.value("max_chunks", 64u);
+                    const std::string out_path = request.value("out_path", std::string{});
+                    const auto hot = bank.export_hot_chunks(min_hits, max_chunks);
+                    nlohmann::json arr = nlohmann::json::array();
+                    for (const auto& h : hot) {
+                        arr.push_back(nlohmann::json{
+                            {"chunk_id", h.chunk_id},
+                            {"timestamp_unix", h.timestamp_unix},
+                            {"hit_count", h.hit_count},
+                            {"last_hit_ts", h.last_hit_ts},
+                            {"num_pages", h.num_pages},
+                            {"tag", h.tag},
+                            {"token_ids", h.token_ids},
+                        });
+                    }
+                    if (!out_path.empty()) {
+                        std::ofstream ofs(out_path, std::ios::trunc);
+                        if (!ofs) {
+                            emit_error_with_code(nullptr, "io_error", "kv_bank: cannot open export_hot out_path");
+                            continue;
+                        }
+                        for (const auto& rec : arr) {
+                            ofs << rec.dump() << "\n";
+                        }
+                        extra["out_path"] = out_path;
+                    }
+                    extra["hot_count"] = arr.size();
+                    extra["hot_chunks"] = std::move(arr);
                 } else if (action != "status") {
                     emit_error(nullptr, "unknown kv_bank action");
                     continue;
                 }
                 const auto snap = bank.snapshot();
-                emit_json(nlohmann::json{
+                nlohmann::json resp = {
                     {"event", "kv_bank"}, {"action", action}, {"ok", true},
                     {"capture_armed", snap.capture_armed},
                     {"mounted", snap.mounted},
                     {"total_chunks", snap.total_chunks},
                     {"live_chunks", snap.live_chunks},
+                    {"live_pages", snap.live_pages},
                     {"mounted_pages", snap.mounted_pages},
                     {"mounted_tokens", snap.mounted_tokens},
+                    {"total_bytes", snap.total_bytes},
                     {"last_captured_chunk_id", snap.last_captured_chunk_id},
-                    {"captures_completed", snap.captures_completed}});
+                    {"captures_completed", snap.captures_completed},
+                    {"mounted_chunk_ids", snap.mounted_chunk_ids},
+                };
+                for (auto it = extra.begin(); it != extra.end(); ++it) {
+                    resp[it.key()] = std::move(it.value());
+                }
+                emit_json(std::move(resp));
                 continue;
             }
             if (op == "generate") {
@@ -1371,6 +1421,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     if (prior_sigpipe != SIG_ERR) std::signal(SIGPIPE, prior_sigpipe);
     serve->write_final_stats();
     serve.reset();
+    (void)runtime.unmount_muse_kv_bank();
     const auto usage = runtime.pool_usage();
     std::fprintf(stderr, "SERVE_POOL_USAGE kv=%u seq=%u gdn=%u\n",
                  usage.kv_used_pages, usage.sequence_used_slots, usage.gdn_used_slots);

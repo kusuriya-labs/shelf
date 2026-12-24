@@ -965,7 +965,7 @@ bool muse_glimmer_mcu_context_eligible(
     const bool has_verify = (rows > num_requests);
     const bool needs_sidecar_mcu =
         global_muse_sidecar_v6().needs_mcu_route() ||
-        global_muse_franken_ple().fast_active() ||
+        global_muse_franken_ple().shallow_ple_active() ||
         global_muse_qsa_sidecar().fast_active() ||
         global_muse_kv_bank().mount_active();
     if (!needs_sidecar_mcu &&
@@ -1177,41 +1177,6 @@ Status try_muse_glimmer_mcu(
         if (!ag.value()) return pause_if_running();
     }
 
-    struct StagedPleGuard {
-        int dev = -1;
-        bool active = false;
-        ~StagedPleGuard() {
-            if (active && dev >= 0) {
-                global_muse_franken_ple().clear_staged_step(dev);
-            }
-        }
-    } ple_guard{device, false};
-
-    bool ple_needs_tail = false;
-    if (global_muse_franken_ple().fast_active()) {
-        const auto sv6_snap = global_muse_sidecar_v6().snapshot();
-        const bool ple_abst =
-            (sv6_snap.last_action == SidecarV6AutonomousAction::FlagAbstain) ||
-            (sv6_snap.scores.abstain >= 0.85f);
-        const bool ple_has_tree =
-            (ctx.spec.tree_anc_offsets != nullptr && ctx.spec.tree_anc_positions != nullptr);
-        ple_needs_tail = global_muse_franken_ple().prepare_step_for_mcu(
-            device,
-            token_ids,
-            ctx.row_positions,
-            ctx.rope_positions,
-            ctx.actual_rows,
-            ctx.actual_outputs,
-            ctx.num_requests,
-            ple_has_tree,
-            ple_abst,
-            stream,
-            ctx.row_sequence_slots,
-            ctx.spec.tree_row_parent,
-            ctx.spec.tree_has_mask_dev);
-        ple_guard.active = global_muse_franken_ple().has_prepared_step(device);
-    }
-
     const auto& lmw = ctx.weights[st.lm_head_weight];
     const auto* final_norm =
         static_cast<const bf16_t*>(ctx.host_parameters[st.final_norm_param].device_ptr);
@@ -1224,7 +1189,6 @@ Status try_muse_glimmer_mcu(
     const bool can_run_lm =
         outputs_ok &&
         lm_tp_ok &&
-        !ple_needs_tail &&
         ctx.actual_outputs == ctx.actual_rows &&
         final_norm != nullptr &&
         lmw.format == quantization::WeightFormat::Exl3Mul24 &&
@@ -1735,9 +1699,6 @@ Status try_muse_glimmer_mcu(
     execution::record_optimized_op();
     executed = true;
     tail_completed = can_run_lm;
-    if (!tail_completed) {
-        ple_guard.active = false;
-    }
     return Status::make_ok();
 }
 

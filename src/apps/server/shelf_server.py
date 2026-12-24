@@ -1062,15 +1062,126 @@ async def handle_sidecar_v7_status(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "status": out})
 
 
-async def handle_sidecar_v7_feedback(request: web.Request) -> web.Response:
+async def handle_kv_bank_status(request: web.Request) -> web.Response:
     compute = request.app["compute"]
-    if not hasattr(compute, "sidecar_v7"):
-        return web.json_response({"ok": False, "error": "sidecar_v7 unavailable"}, status=501)
+    if not hasattr(compute, "kv_bank"):
+        return web.json_response({"ok": False, "error": "kv_bank unavailable"}, status=501)
     try:
-        res = await compute.sidecar_v7("ple_feedback")
+        st = await compute.kv_bank("status")
+        lst = await compute.kv_bank("list")
     except Exception as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=500)
-    return web.json_response({"ok": True, "entries": res.get("entries", [])})
+    return web.json_response({
+        "ok": True,
+        "path": request.app.get("kv_bank_path"),
+        "status": st,
+        "chunks": lst.get("chunks", []),
+    })
+
+
+async def handle_kv_bank_tombstone(request: web.Request) -> web.Response:
+    compute = request.app["compute"]
+    if not hasattr(compute, "kv_bank"):
+        return web.json_response({"ok": False, "error": "kv_bank unavailable"}, status=501)
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "json object required"}, status=400)
+    kw = {"tombstone": bool(body.get("tombstone", True))}
+    if "tag" in body and body["tag"]:
+        kw["tag"] = str(body["tag"])
+    elif "chunk_id" in body:
+        kw["chunk_id"] = int(body["chunk_id"])
+    else:
+        return web.json_response({"ok": False, "error": "chunk_id or tag required"}, status=400)
+    try:
+        res = await compute.kv_bank("tombstone", **kw)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    return web.json_response({"ok": True, "result": res})
+
+
+async def handle_kv_bank_compact(request: web.Request) -> web.Response:
+    compute = request.app["compute"]
+    if not hasattr(compute, "kv_bank"):
+        return web.json_response({"ok": False, "error": "kv_bank unavailable"}, status=501)
+    max_pages = 0
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and "max_pages" in body:
+            max_pages = int(body["max_pages"])
+    except Exception:
+        pass
+    try:
+        res = await compute.kv_bank("compact", max_pages=max_pages)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    return web.json_response({"ok": True, "result": res})
+
+
+async def handle_kv_bank_save(request: web.Request) -> web.Response:
+    compute = request.app["compute"]
+    if not hasattr(compute, "kv_bank"):
+        return web.json_response({"ok": False, "error": "kv_bank unavailable"}, status=501)
+    path = request.app.get("kv_bank_path")
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("path"):
+            path = str(body["path"])
+    except Exception:
+        pass
+    if not path:
+        return web.json_response({"ok": False, "error": "kv_bank path not configured"}, status=400)
+    try:
+        res = await compute.kv_bank("save", path=path)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    return web.json_response({"ok": True, "result": res})
+
+
+async def handle_kv_bank_hot(request: web.Request) -> web.Response:
+    compute = request.app["compute"]
+    if not hasattr(compute, "kv_bank"):
+        return web.json_response({"ok": False, "error": "kv_bank unavailable"}, status=501)
+    min_hits = int(request.query.get("min_hits", "2"))
+    max_chunks = int(request.query.get("max_chunks", "64"))
+    try:
+        res = await compute.kv_bank("export_hot", min_hits=min_hits, max_chunks=max_chunks)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    return web.json_response({
+        "ok": True,
+        "hot_count": res.get("hot_count", 0),
+        "hot_chunks": res.get("hot_chunks", []),
+    })
+
+
+async def handle_kv_bank_export_hot(request: web.Request) -> web.Response:
+    compute = request.app["compute"]
+    if not hasattr(compute, "kv_bank"):
+        return web.json_response({"ok": False, "error": "kv_bank unavailable"}, status=501)
+    min_hits = 2
+    max_chunks = 64
+    out_path = ""
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            min_hits = int(body.get("min_hits", min_hits))
+            max_chunks = int(body.get("max_chunks", max_chunks))
+            if body.get("out_path"):
+                out_path = str(body["out_path"])
+    except Exception:
+        pass
+    kw = {"min_hits": min_hits, "max_chunks": max_chunks}
+    if out_path:
+        kw["out_path"] = out_path
+    try:
+        res = await compute.kv_bank("export_hot", **kw)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    return web.json_response({"ok": True, "result": res})
 
 
 async def handle_sidecar_v7_sleep(request: web.Request) -> web.Response:
@@ -1117,31 +1228,10 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
             if qkw:
                 applied["qsa"] = await compute.sidecar_v7("qsa_set", **qkw)
         ple_keys = (
-            "delta_ple_path", "delta_ple_enabled", "delta_ple_alpha",
-            "semantic_l2_path", "semantic_l2_enabled", "semantic_l2_alpha",
-            "semantic_l2_tau_sim", "semantic_l2_tau_margin",
             "shallow_ple_path", "shallow_ple_enabled", "shallow_ple_shuffled", "shallow_ple_alpha",
         )
         if any(k in body for k in ple_keys):
             pkw = {}
-            if "delta_ple_path" in body and body["delta_ple_path"]:
-                pkw["delta_ple_path"] = str(body["delta_ple_path"])
-                pkw.setdefault("delta_ple_enabled", True)
-            if "delta_ple_enabled" in body:
-                pkw["delta_ple_enabled"] = bool(body["delta_ple_enabled"])
-            if "delta_ple_alpha" in body:
-                pkw["delta_ple_alpha"] = float(body["delta_ple_alpha"])
-            if "semantic_l2_path" in body and body["semantic_l2_path"]:
-                pkw["semantic_l2_path"] = str(body["semantic_l2_path"])
-                pkw.setdefault("semantic_l2_enabled", True)
-            if "semantic_l2_enabled" in body:
-                pkw["semantic_l2_enabled"] = bool(body["semantic_l2_enabled"])
-            if "semantic_l2_alpha" in body:
-                pkw["semantic_l2_alpha"] = float(body["semantic_l2_alpha"])
-            if "semantic_l2_tau_sim" in body:
-                pkw["semantic_l2_tau_sim"] = float(body["semantic_l2_tau_sim"])
-            if "semantic_l2_tau_margin" in body:
-                pkw["semantic_l2_tau_margin"] = float(body["semantic_l2_tau_margin"])
             if "shallow_ple_path" in body and body["shallow_ple_path"]:
                 pkw["shallow_ple_path"] = str(body["shallow_ple_path"])
                 pkw.setdefault("shallow_ple_enabled", True)
@@ -1152,7 +1242,7 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
             if "shallow_ple_alpha" in body:
                 pkw["shallow_ple_alpha"] = float(body["shallow_ple_alpha"])
             if pkw:
-                applied["delta_ple"] = await compute.sidecar_v7("ple_set", **pkw)
+                applied["shallow_ple"] = await compute.sidecar_v7("ple_set", **pkw)
         sv6_keys = ("weights_path", "loop_lora_path", "sleep_lora_path",
                     "loop_lora_scale", "sleep_lora_scale", "harness_guard",
                     "stop_to_answer_enabled", "stop_hard_budget_ratio",
@@ -1252,9 +1342,14 @@ def create_app(service: ChatService, compute,
     app.router.add_post("/v1/messages", handle_messages)
     app.router.add_post("/v1/systemone", handle_systemone)
     app.router.add_get("/v1/sidecar_v7/status", handle_sidecar_v7_status)
-    app.router.add_get("/v1/sidecar_v7/feedback", handle_sidecar_v7_feedback)
     app.router.add_post("/v1/sidecar_v7/sleep", handle_sidecar_v7_sleep)
     app.router.add_post("/v1/sidecar_v7/reload", handle_sidecar_v7_reload)
+    app.router.add_get("/v1/kv_bank/status", handle_kv_bank_status)
+    app.router.add_post("/v1/kv_bank/tombstone", handle_kv_bank_tombstone)
+    app.router.add_post("/v1/kv_bank/compact", handle_kv_bank_compact)
+    app.router.add_post("/v1/kv_bank/save", handle_kv_bank_save)
+    app.router.add_get("/v1/kv_bank/hot", handle_kv_bank_hot)
+    app.router.add_post("/v1/kv_bank/export_hot", handle_kv_bank_export_hot)
     app.router.add_route("*", "/{tail:.*}", handle_not_found)
 
     app.cleanup_ctx.append(compute_cleanup)
@@ -1579,18 +1674,6 @@ def build_server_parser(basic_only: bool = False):
                         help="QSA ガイド付き Sparse Prefill を有効化（既定 ON）")
     parser.add_argument("--no-sidecar-v7-qsa-sparse-prefill", dest="sidecar_v7_qsa_sparse_prefill", action="store_false",
                         help="QSA ガイド付き Sparse Prefill を無効化")
-    parser.add_argument("--sidecar-v7-ple-dir", default=None,
-                        help="Qwen4 PLE ドナーモデルディレクトリ（オプトイン知識移植）")
-    parser.add_argument("--sidecar-v7-ple-bridge", default=None,
-                        help="PLE 接続ブリッジ重みファイル（.sfple）")
-    parser.add_argument("--sidecar-v7-delta-ple", default=None,
-                        help="L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple、既定 ON・自動検出）")
-    parser.add_argument("--no-sidecar-v7-delta-ple", dest="sidecar_v7_delta_ple_enabled", action="store_false", default=True,
-                        help="L1 動的 Delta-PLE の既定自動有効化を無効化")
-    parser.add_argument("--sidecar-v7-semantic-l2", default=None,
-                        help="L2 意味記憶テーブル（.sfl2m、Mip2 LINEAR サンプラ、既定 ON・自動検出）")
-    parser.add_argument("--no-sidecar-v7-semantic-l2", dest="sidecar_v7_semantic_l2_enabled", action="store_false", default=True,
-                        help="L2 意味記憶（Mip2 LINEAR）の既定自動有効化を無効化")
     parser.add_argument("--sidecar-v7-shallow-ple", default=None,
                         help="Phase 3 浅層 Mip0/Mip1 PLE テーブル（.sfmp、既定 ON・自動検出）")
     parser.add_argument("--no-sidecar-v7-shallow-ple", dest="sidecar_v7_shallow_ple_enabled", action="store_false", default=True,
@@ -1620,7 +1703,7 @@ def build_server_parser(basic_only: bool = False):
     parser.add_argument("--sidecar-v7-train-poll-sec", type=float, default=30.0,
                         help="オンライン・睡眠継続学習ワーカーのポーリング間隔（秒、既定 30.0）")
     parser.add_argument("--sidecar-v7-sleep-idle-sec", type=float, default=300.0,
-                        help="深層睡眠学習（L2 意味記憶 .sfl2m＋後半 4 層 SwiGLU-LoRA .sflr）を自動開始するアイドル秒数（既定 300.0）")
+                        help="深層睡眠学習（後半 4 層 SwiGLU-LoRA .sflr）を自動開始するアイドル秒数（既定 300.0）")
     parser.add_argument("--sidecar-v7-sleep-interval-sec", type=float, default=3600.0,
                         help="新規概念・ルール蓄積時に深層睡眠学習を定期実行する最大間隔秒（既定 3600.0）")
     parser.add_argument("--muse-stop-to-answer", action="store_true", default=None,
@@ -1629,6 +1712,18 @@ def build_server_parser(basic_only: bool = False):
                         help="MuseGlimmer の StopToAnswer を無効化")
     parser.add_argument("--muse-rollback", action="store_true", default=False,
                         help="MuseGlimmer の Anchor 巻き戻し分岐（ROLLBACK、既定 OFF）を有効化")
+    parser.add_argument("--kv-bank", default=None,
+                        help="MuseGlimmer NoPE Global 13 層 長期 KV バンクファイル（.sfkvbank）")
+    parser.add_argument("--kv-bank-auto-capture", action="store_true", default=False,
+                        help="ユーザー発話の情報提供ターンを自動的に .sfkvbank へ記録する")
+    parser.add_argument("--kv-bank-top-k", type=int, default=4,
+                        help="KV バンク検索でマウントする最大チャンク数（既定 4）")
+    parser.add_argument("--kv-bank-min-score", type=float, default=1.25,
+                        help="KV バンクのゼロ発火ゲート閾値（既定 1.25、未満時はアンマウントでベースライン一致）")
+    parser.add_argument("--kv-bank-max-mount-pages", type=int, default=64,
+                        help="1 リクエストで VRAM へマウントする最大 KV ページ数（既定 64 = 1024 tok）")
+    parser.add_argument("--kv-bank-max-pages", type=int, default=4096,
+                        help="KV バンク自動コンパクションの上限ページ数（既定 4096 = 65536 tok）")
     return parser
 
 
@@ -1738,8 +1833,6 @@ def resolve_muse_sidecar_v7_defaults(
         "qsa_path": None,
         "qsa_sparse_prefill": False,
         "qsa_pin_recent": 0,
-        "delta_ple_path": None,
-        "semantic_l2_path": None,
         "sleep_lora_path": None,
         "shallow_ple_path": None,
         "data_dir": None,
@@ -1768,40 +1861,6 @@ def resolve_muse_sidecar_v7_defaults(
                 ("active_online.sfqsa", "muse_glimmer_qsa_v7_scaled_i8.sfqsa"),
                 ("*.sfqsa",),
                 exclude_substrings=(".bak_",),
-            )
-
-    delta_enabled = (
-        bool(getattr(opts, "sidecar_v7_delta_ple_enabled", True))
-        and not _env_flag_disabled("SHELF_SIDECAR_V7_DELTA_PLE")
-    )
-    delta_ple_path = None
-    if delta_enabled:
-        explicit_delta = getattr(opts, "sidecar_v7_delta_ple", None) or os.environ.get("SHELF_SIDECAR_V7_DELTA_PLE")
-        if explicit_delta and explicit_delta.strip().lower() not in ("1", "true", "yes", "on"):
-            delta_ple_path = explicit_delta
-        else:
-            delta_ple_path = _discover_sidecar_file(
-                search_dirs,
-                ("active_online.sfdple",),
-                ("*.sfdple",),
-                exclude_substrings=(".bak_", "candidate_"),
-            )
-
-    sem_l2_enabled = (
-        bool(getattr(opts, "sidecar_v7_semantic_l2_enabled", True))
-        and not _env_flag_disabled("SHELF_SIDECAR_V7_SEMANTIC_L2")
-    )
-    semantic_l2_path = None
-    if sem_l2_enabled:
-        explicit_sem = getattr(opts, "sidecar_v7_semantic_l2", None) or os.environ.get("SHELF_SIDECAR_V7_SEMANTIC_L2")
-        if explicit_sem and explicit_sem.strip().lower() not in ("1", "true", "yes", "on"):
-            semantic_l2_path = explicit_sem
-        else:
-            semantic_l2_path = _discover_sidecar_file(
-                search_dirs,
-                ("active_mip2_l2.sfl2m",),
-                ("*.sfl2m",),
-                exclude_substrings=(".bak_", "candidate_"),
             )
 
     sleep_lora_enabled = (
@@ -1867,8 +1926,6 @@ def resolve_muse_sidecar_v7_defaults(
         "qsa_path": qsa_path,
         "qsa_sparse_prefill": bool(getattr(opts, "sidecar_v7_qsa_sparse_prefill", True)),
         "qsa_pin_recent": int(getattr(opts, "sidecar_v7_qsa_pin_recent", 2048)),
-        "delta_ple_path": delta_ple_path,
-        "semantic_l2_path": semantic_l2_path,
         "sleep_lora_path": sleep_lora_path,
         "shallow_ple_path": shallow_ple_path,
         "data_dir": str(data_dir),
@@ -1886,16 +1943,13 @@ def estimate_muse_sidecar_vram_reserve_mb(
 ) -> int:
     qsa_path = sv7_defaults.get("qsa_path")
     has_memory_or_online = bool(
-        sv7_defaults.get("delta_ple_path")
-        or sv7_defaults.get("semantic_l2_path")
-        or sv7_defaults.get("sleep_lora_path")
+        sv7_defaults.get("sleep_lora_path")
         or sv7_defaults.get("shallow_ple_path")
         or sv7_defaults.get("online_train_enabled")
         or getattr(opts, "sidecar_v7_weights", None)
         or getattr(opts, "sidecar_v7_loop_lora", None)
         or getattr(opts, "sidecar_v7_dflash_lora", None)
         or getattr(opts, "sidecar_v7_dstreamer", None)
-        or getattr(opts, "sidecar_v7_ple_bridge", None)
     )
     if not qsa_path and not has_memory_or_online:
         return 0
@@ -2465,8 +2519,6 @@ async def _serve(opts) -> int:
             _log("Vision requested, but compute reported vision_supported=false for this configuration; disabled")
 
     resolved_qsa_path = sv7_defaults["qsa_path"]
-    resolved_delta_ple_path = sv7_defaults["delta_ple_path"]
-    resolved_semantic_l2_path = sv7_defaults["semantic_l2_path"]
     resolved_sleep_lora_path = sv7_defaults["sleep_lora_path"]
     resolved_shallow_ple_path = sv7_defaults["shallow_ple_path"]
     resolved_telemetry_dir = sv7_defaults["telemetry_dir"]
@@ -2475,9 +2527,6 @@ async def _serve(opts) -> int:
         is_muse_glimmer and (
             getattr(opts, "sidecar_v7_weights", None)
             or resolved_qsa_path
-            or getattr(opts, "sidecar_v7_ple_bridge", None)
-            or resolved_delta_ple_path
-            or resolved_semantic_l2_path
             or resolved_shallow_ple_path
             or getattr(opts, "sidecar_v7_loop_lora", None)
             or resolved_sleep_lora_path
@@ -2539,32 +2588,13 @@ async def _serve(opts) -> int:
                 f"budget={opts.sidecar_v7_qsa_budget}, fallback_th={opts.sidecar_v7_qsa_fallback_th}, "
                 f"pin_recent={sv7_defaults['qsa_pin_recent']}, sparse_prefill={sv7_defaults['qsa_sparse_prefill']})"
             )
-        if (getattr(opts, "sidecar_v7_ple_bridge", None)
-                or resolved_delta_ple_path
-                or resolved_semantic_l2_path
-                or resolved_shallow_ple_path):
-            ple_kwargs = {}
-            if getattr(opts, "sidecar_v7_ple_dir", None) and getattr(opts, "sidecar_v7_ple_bridge", None):
-                ple_kwargs["qwen4_dir"] = opts.sidecar_v7_ple_dir
-                ple_kwargs["muse_dir"] = str(opts.model_dir)
-                ple_kwargs["bridge_path"] = opts.sidecar_v7_ple_bridge
-                ple_kwargs["mode"] = "real"
-            if resolved_delta_ple_path:
-                ple_kwargs["delta_ple_path"] = resolved_delta_ple_path
-                ple_kwargs["delta_ple_enabled"] = True
-            if resolved_semantic_l2_path:
-                ple_kwargs["semantic_l2_path"] = resolved_semantic_l2_path
-                ple_kwargs["semantic_l2_enabled"] = True
-            if resolved_shallow_ple_path:
-                ple_kwargs["shallow_ple_path"] = resolved_shallow_ple_path
-                ple_kwargs["shallow_ple_enabled"] = True
-            if ple_kwargs:
-                await compute.sidecar_v7("ple_set", **ple_kwargs)
-                _log(
-                    f"MuseGlimmer PLE sidecar enabled (ple_bridge={opts.sidecar_v7_ple_bridge}, "
-                    f"delta_ple={resolved_delta_ple_path}, semantic_l2={resolved_semantic_l2_path}, "
-                    f"shallow_ple={resolved_shallow_ple_path})"
-                )
+        if resolved_shallow_ple_path:
+            await compute.sidecar_v7(
+                "ple_set",
+                shallow_ple_path=resolved_shallow_ple_path,
+                shallow_ple_enabled=True,
+            )
+            _log(f"MuseGlimmer Shallow PLE sidecar enabled (shallow_ple={resolved_shallow_ple_path})")
         if getattr(opts, "sidecar_v7_dflash_lora", None):
             await compute.sidecar_v7(
                 "dflash_lora_set",
@@ -2579,6 +2609,14 @@ async def _serve(opts) -> int:
                 enabled=True,
             )
             _log(f"MuseGlimmer In-Model DStreamer enabled (path={opts.sidecar_v7_dstreamer})")
+
+    resolved_kv_bank_path = getattr(opts, "kv_bank", None) if is_muse_glimmer else None
+    if is_muse_glimmer and resolved_kv_bank_path and Path(resolved_kv_bank_path).is_file():
+        kb_res = await compute.kv_bank("load", path=resolved_kv_bank_path)
+        _log(
+            f"MuseGlimmer KV Bank loaded (path={resolved_kv_bank_path}, "
+            f"live_chunks={kb_res.get('live_chunks', 0)}, live_pages={kb_res.get('live_pages', 0)})"
+        )
 
     large_context_tokens = 262144
     large_context_inference_budget_tokens = max(65536, opts.inference_budget_tokens)
@@ -2615,6 +2653,12 @@ async def _serve(opts) -> int:
         sidecar_v7_enabled=sidecar_v7_enabled,
         sidecar_v7_profile=getattr(opts, "sidecar_v7_profile", "observe"),
         sidecar_v7_telemetry_dir=resolved_telemetry_dir,
+        kv_bank_path=resolved_kv_bank_path,
+        kv_bank_auto_capture=bool(getattr(opts, "kv_bank_auto_capture", False)),
+        kv_bank_top_k=int(getattr(opts, "kv_bank_top_k", 4)),
+        kv_bank_min_score=float(getattr(opts, "kv_bank_min_score", 1.25)),
+        kv_bank_max_mount_pages=int(getattr(opts, "kv_bank_max_mount_pages", 64)),
+        kv_bank_max_pages=int(getattr(opts, "kv_bank_max_pages", 4096)),
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:
@@ -2793,6 +2837,7 @@ async def _serve(opts) -> int:
     app = create_app(service, compute, server_meta, api_key=opts.api_key)
     if app is not None:
         app["sidecar_v7_trainer_info"] = trainer_info
+        app["kv_bank_path"] = resolved_kv_bank_path
     runner = _http_runner(app)
     await runner.setup()
     site = web.TCPSite(runner, opts.host, opts.port)
@@ -2814,12 +2859,12 @@ async def _serve(opts) -> int:
                 "--sleep-idle-sec", str(float(getattr(opts, "sidecar_v7_sleep_idle_sec", 300.0))),
                 "--sleep-interval-sec", str(float(getattr(opts, "sidecar_v7_sleep_interval_sec", 3600.0))),
             ]
-            if resolved_delta_ple_path:
-                trainer_cmd.extend(["--base-sfdple", str(resolved_delta_ple_path)])
             if resolved_qsa_path:
                 trainer_cmd.extend(["--base-sfqsa", str(resolved_qsa_path)])
             if resolved_sleep_lora_path:
                 trainer_cmd.extend(["--base-sleep-lora", str(resolved_sleep_lora_path)])
+            if resolved_kv_bank_path:
+                trainer_cmd.extend(["--kv-bank", str(resolved_kv_bank_path)])
             try:
                 Path(resolved_telemetry_dir).mkdir(parents=True, exist_ok=True)
                 Path(sv7_defaults["work_dir"]).mkdir(parents=True, exist_ok=True)
@@ -2911,10 +2956,6 @@ async def _serve(opts) -> int:
             f"(sp={int(sv7_defaults['qsa_sparse_prefill'])},pin={sv7_defaults['qsa_pin_recent']})"
         )
         mem_parts = []
-        if resolved_delta_ple_path:
-            mem_parts.append("L1")
-        if resolved_semantic_l2_path:
-            mem_parts.append("L2-Mip2")
         if resolved_sleep_lora_path:
             mem_parts.append("L2-SwiGLU")
         if resolved_shallow_ple_path:
@@ -3007,6 +3048,12 @@ async def _serve(opts) -> int:
         except asyncio.CancelledError:
             pass
     _log("Shelf Server shutting down...")
+    if resolved_kv_bank_path and compute.is_alive():
+        try:
+            await compute.kv_bank("save", path=resolved_kv_bank_path)
+            _log(f"MuseGlimmer KV Bank saved (path={resolved_kv_bank_path})")
+        except Exception as exc:
+            _log(f"MuseGlimmer KV Bank save failed: {exc}")
     _stop_subprocess_gracefully(trainer_proc)
     await runner.cleanup()
     if vision_encoder is not None and hasattr(vision_encoder, "close"):

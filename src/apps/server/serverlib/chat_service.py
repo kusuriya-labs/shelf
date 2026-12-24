@@ -185,13 +185,26 @@ class ChatService:
                  muse_glimmer: bool | None = None,
                  sidecar_v7_enabled: bool = False,
                  sidecar_v7_profile: str = "default",
-                 sidecar_v7_telemetry_dir: str | None = None):
+                 sidecar_v7_telemetry_dir: str | None = None,
+                 kv_bank_path: str | None = None,
+                 kv_bank_auto_capture: bool = False,
+                 kv_bank_top_k: int = 4,
+                 kv_bank_min_score: float = 1.25,
+                 kv_bank_max_mount_pages: int = 64,
+                 kv_bank_max_pages: int = 4096):
         self._processor = processor
         self._muse_glimmer = (muse_codec.is_muse_glimmer_processor(processor)
                               if muse_glimmer is None else bool(muse_glimmer))
         self._sidecar_v7_enabled = bool(sidecar_v7_enabled and self._muse_glimmer)
         self._sidecar_v7_profile = str(sidecar_v7_profile)
         self._sidecar_v7_telemetry_dir = str(sidecar_v7_telemetry_dir) if sidecar_v7_telemetry_dir else None
+        self._kv_bank_path = str(kv_bank_path) if kv_bank_path else None
+        self._kv_bank_auto_capture = bool(kv_bank_auto_capture and self._muse_glimmer)
+        self._kv_bank_enabled = bool((self._kv_bank_path or self._kv_bank_auto_capture) and self._muse_glimmer)
+        self._kv_bank_top_k = max(1, int(kv_bank_top_k))
+        self._kv_bank_min_score = float(kv_bank_min_score)
+        self._kv_bank_max_mount_pages = max(1, int(kv_bank_max_mount_pages))
+        self._kv_bank_max_pages = max(0, int(kv_bank_max_pages))
         tokenizer = getattr(processor, "tokenizer", processor)
         self._tekken = tokenizer if getattr(tokenizer, "_shelf_mistral5", False) else None
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
@@ -908,6 +921,119 @@ class ChatService:
             parse_tools=bool(prepared.tools or prepared.tool_prefix or request.tool_choice in ("required", "named")),
             prefix=prepared.tool_prefix or prepared.channel_prefix, ignore_eos=request.ignore_eos)
 
+    def _extract_last_user_text(self, request: ChatRequest) -> str:
+        for msg in reversed(getattr(request, "messages", []) or []):
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                return content.strip()
+            if isinstance(content, list):
+                parts = [
+                    str(item.get("text", ""))
+                    for item in content
+                    if isinstance(item, dict) and item.get("type") == "text"
+                ]
+                return "\n".join(p for p in parts if p).strip()
+        return ""
+
+    def _encode_muse_query(self, text: str) -> list[int]:
+        if not text:
+            return []
+        tok = getattr(self._processor, "tokenizer", self._processor)
+        if tok is None or not hasattr(tok, "encode"):
+            return []
+        try:
+            enc = tok.encode(text, add_special_tokens=False)
+        except TypeError:
+            enc = tok.encode(text)
+        if hasattr(enc, "ids"):
+            return [int(x) for x in enc.ids]
+        return [int(x) for x in enc]
+
+    @staticmethod
+    def _should_auto_capture(user_text: str, user_ids: list[int]) -> bool:
+        if len(user_ids) < 16:
+            return False
+        stripped = user_text.strip()
+        if not stripped:
+            return False
+        lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            return True
+        if "?" in stripped or "？" in stripped:
+            return False
+        low = stripped.lower()
+        question_cues = (
+            "what ", "how ", "why ", "when ", "where ", "which ", "who ",
+            "explain ", "summarize ", "reply only", "ですか", "ますか", "教えて",
+            "答えて", "何番", "いくつ", "どちら",
+        )
+        if any(cue in low for cue in question_cues):
+            return False
+        return len(user_ids) >= 24 or any(ch in stripped for ch in (":", "：", "=", "=>", "→"))
+
+    async def _prepare_muse_kv_bank(self, request: ChatRequest, prepared: PreparedChat) -> bool:
+        if not getattr(self, "_kv_bank_enabled", False) or not hasattr(self._compute, "kv_bank"):
+            return False
+        user_text = self._extract_last_user_text(request)
+        user_ids = self._encode_muse_query(user_text)
+        if not user_ids:
+            return False
+        if self._kv_bank_auto_capture and self._should_auto_capture(user_text, user_ids):
+            prompt_ids = list(prepared.prompt_ids)
+            needle = user_ids[:min(8, len(user_ids))]
+            u_off = 0
+            if needle:
+                for i in range(0, max(0, len(prompt_ids) - len(needle) + 1)):
+                    if prompt_ids[i:i + len(needle)] == needle:
+                        u_off = i
+                        break
+            start_page = u_off // 16
+            end_tok = min(len(prompt_ids), u_off + len(user_ids))
+            total_prompt_pages = max(1, (len(prompt_ids) + 15) // 16)
+            end_page = min(total_prompt_pages, max(start_page + 1, (end_tok + 15) // 16))
+            num_pages = min(64, max(1, end_page - start_page))
+            try:
+                await self._compute.kv_bank("unmount")
+                await self._compute.kv_bank(
+                    "arm_capture",
+                    start_page=start_page,
+                    num_pages=num_pages,
+                    append=True,
+                    token_ids=user_ids,
+                )
+                return True
+            except ComputeError:
+                return False
+        try:
+            await self._compute.kv_bank(
+                "select_mount",
+                query_token_ids=user_ids,
+                top_k=self._kv_bank_top_k,
+                min_score=self._kv_bank_min_score,
+                max_pages=self._kv_bank_max_mount_pages,
+            )
+        except ComputeError:
+            pass
+        return False
+
+    async def _finalize_muse_kv_bank(self, captured: bool) -> None:
+        if not captured or not getattr(self, "_kv_bank_enabled", False):
+            return
+        if not hasattr(self._compute, "kv_bank"):
+            return
+        try:
+            await self._compute.kv_bank("disarm")
+            if self._kv_bank_max_pages > 0:
+                st = await self._compute.kv_bank("status")
+                if int(st.get("live_pages", 0)) > self._kv_bank_max_pages:
+                    await self._compute.kv_bank("compact", max_pages=self._kv_bank_max_pages)
+            if self._kv_bank_path:
+                await self._compute.kv_bank("save", path=self._kv_bank_path)
+        except ComputeError:
+            pass
+
     async def _complete_muse_glimmer(self, request: ChatRequest) -> AssistantResult:
         prepared = await self.prepare_async(request)
         try:
@@ -939,7 +1065,9 @@ class ChatService:
                     completion_tokens=done.completion_tokens or 0, cached_tokens=done.cached_tokens,
                     reasoning_content="".join(reasoning), reasoning_tokens=done.reasoning_tokens,
                     stop_sequence=done.stop_sequence)
+            kv_captured = await self._prepare_muse_kv_bank(request, prepared)
             done = await self._generate(prepared, request)
+            await self._finalize_muse_kv_bank(kv_captured)
             generated_ids = [int(value) for value in done.get("generated_ids", [])]
             log_tokens(generated_ids)
             parser = self._new_muse_parser(prepared, request)
@@ -1183,6 +1311,7 @@ class ChatService:
             return items
 
         generated = []
+        kv_captured = await self._prepare_muse_kv_bank(request, prepared)
         stream = self._stream_open(prepared, request)
         try:
             async for event in stream:
@@ -1197,6 +1326,8 @@ class ChatService:
                         for item in items:
                             yield item
                 elif "done" in event:
+                    await self._finalize_muse_kv_bank(kv_captured)
+                    kv_captured = False
                     done = event["done"]
                     final_ids = [int(value) for value in done.get("generated_ids", generated)]
                     if final_ids[:len(generated)] != generated:

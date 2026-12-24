@@ -9,10 +9,24 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sidecar_v7_sleep_distill import HIDDEN, hash_muse_ngram, splitmix64
-
+HIDDEN = 6656
 SFMP_MAGIC = b"SFMP0001"
+
+
+def splitmix64(x: int) -> int:
+    x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (x ^ (x >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+def hash_muse_ngram(toks: list[int]) -> int:
+    n = len(toks)
+    h = (0xCBF29CE484222325 ^ ((n * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+    for t in toks:
+        h ^= (int(t) & 0xFFFFFFFF)
+        h = splitmix64(h)
+    return 1 if h == 0 else h
 LLOYD_MAX_4BIT = np.array([
     -2.7326, -2.0690, -1.6180, -1.2562, -0.9424, -0.6568, -0.3881, -0.1284,
     0.1284, 0.3881, 0.6568, 0.9424, 1.2562, 1.6180, 2.0690, 2.7326,
@@ -186,3 +200,125 @@ class ShallowGatedConvPle(nn.Module):
         dist = (xn.unsqueeze(-1) - lut.view(1, 1, 1, 1, 16)).abs()
         idx = dist.argmin(dim=-1)
         return lut[idx] * sc
+
+
+SFKB_MAGIC = b"SFKB0001"
+_SFKB_FILE_HDR = struct.Struct("<8s2I2QI7I")
+_SFKB_CHUNK_HDR = struct.Struct("<4Q8I5B3x2I4Q4I")
+assert _SFKB_FILE_HDR.size == 64
+assert _SFKB_CHUNK_HDR.size == 128
+
+
+def load_hot_chunks_from_sfkvbank(
+    path: Path,
+    min_hits: int = 2,
+    max_chunks: int = 64,
+) -> list[dict]:
+    if not path.is_file():
+        return []
+    out: list[dict] = []
+    with path.open("rb") as f:
+        raw_hdr = f.read(_SFKB_FILE_HDR.size)
+        if len(raw_hdr) != _SFKB_FILE_HDR.size:
+            return []
+        magic, version, num_chunks, *_ = _SFKB_FILE_HDR.unpack(raw_hdr)
+        if magic != SFKB_MAGIC or version != 1:
+            return []
+        for _ in range(num_chunks):
+            ch_raw = f.read(_SFKB_CHUNK_HDR.size)
+            if len(ch_raw) != _SFKB_CHUNK_HDR.size:
+                break
+            fields = _SFKB_CHUNK_HDR.unpack(ch_raw)
+            chunk_id = int(fields[0])
+            ts_unix = int(fields[1])
+            hit_count = int(fields[2])
+            last_hit_ts = int(fields[3])
+            num_pages = int(fields[4])
+            tombstone = int(fields[15]) != 0
+            tag_len = int(fields[17])
+            tok_cnt = int(fields[18])
+            k_len = int(fields[19])
+            v_len = int(fields[20])
+            qsa_i8_len = int(fields[21])
+            qsa_sc_len = int(fields[22])
+            cent_len = int(fields[23])
+            tag = f.read(tag_len).decode("utf-8", errors="replace") if tag_len > 0 else ""
+            if tok_cnt > 0:
+                tok_raw = f.read(tok_cnt * 4)
+                toks = np.frombuffer(tok_raw, dtype="<i4").tolist()
+            else:
+                toks = []
+            skip_bytes = k_len + v_len + qsa_i8_len + (qsa_sc_len * 4) + (cent_len * 4)
+            if skip_bytes > 0:
+                f.seek(skip_bytes, 1)
+            if not tombstone and hit_count >= min_hits and toks:
+                out.append({
+                    "chunk_id": chunk_id,
+                    "timestamp_unix": ts_unix,
+                    "hit_count": hit_count,
+                    "last_hit_ts": last_hit_ts,
+                    "num_pages": num_pages,
+                    "tag": tag,
+                    "token_ids": [int(t) for t in toks],
+                })
+    out.sort(key=lambda r: (r["hit_count"], r["last_hit_ts"], r["chunk_id"]), reverse=True)
+    return out[:max_chunks] if max_chunks > 0 else out
+
+
+def load_hot_chunks_from_jsonl(
+    path: Path,
+    min_hits: int = 2,
+    max_chunks: int = 64,
+) -> list[dict]:
+    if not path.is_file():
+        return []
+    out: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        toks = rec.get("token_ids") or []
+        hits = int(rec.get("hit_count", 0))
+        if hits >= min_hits and isinstance(toks, list) and toks:
+            out.append({
+                "chunk_id": int(rec.get("chunk_id", 0)),
+                "timestamp_unix": int(rec.get("timestamp_unix", 0)),
+                "hit_count": hits,
+                "last_hit_ts": int(rec.get("last_hit_ts", 0)),
+                "num_pages": int(rec.get("num_pages", 0)),
+                "tag": str(rec.get("tag", "")),
+                "token_ids": [int(t) for t in toks],
+            })
+    out.sort(key=lambda r: (r["hit_count"], r["last_hit_ts"], r["chunk_id"]), reverse=True)
+    return out[:max_chunks] if max_chunks > 0 else out
+
+
+def build_shallow_ple_training_sequences(
+    hot_chunks: list[dict],
+    num_slots: int,
+    num_heads: int = 8,
+    shuffled: bool = False,
+) -> list[dict]:
+    seqs: list[dict] = []
+    for ch in hot_chunks:
+        toks = [int(t) for t in (ch.get("token_ids") or [])]
+        if len(toks) < 2:
+            continue
+        slots = compute_native_ple_slots(toks, num_slots=num_slots, num_heads=num_heads, shuffled=shuffled)
+        hits = max(1, int(ch.get("hit_count", 1)))
+        seqs.append({
+            "chunk_id": int(ch.get("chunk_id", 0)),
+            "tag": str(ch.get("tag", "")),
+            "hit_count": hits,
+            "hit_weight": float(math.log1p(hits)),
+            "token_ids": toks,
+            "slot_ids": slots,
+        })
+    return seqs
+

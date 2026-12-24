@@ -22,17 +22,59 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from sidecar_v7_sleep_distill import (
-    INT8_FIXED_S0,
-    MUL24_MULT,
-    load_json_dict,
-    save_json_dict,
-    sentence_poison_reason,
-    synthesize_foil_entities,
+MUL24_MULT = 0xDCD12D
+INT8_FIXED_S0 = 4.0 * 887.0 / 131072.0
+
+SPECULATION_PAT = re.compile(
+    r"(?:\b(?:maybe|might|probably|possibly|guess|guessing|rumor|rumour|unverified|perhaps|"
+    r"allegedly|supposedly|uncertain|unsure|could be|heard that|someone said|i think|not sure)\b|"
+    r"たぶん|多分|かも|未確認|噂|うわさ|おそらく|推測|確かじゃない|気がする)",
+    re.IGNORECASE,
 )
-from sidecar_v7_sleep_consolidate import (
-    consolidate_semantic_l2_from_hidden,
+HYPOTHETICAL_PAT = re.compile(
+    r"(?:\b(?:if|suppose|supposing|hypothetically|hypothetical|imagine|pretend|joke|joking|"
+    r"kidding|scenario|what if|for example|example only|test only|fake|dummy|mock)\b|"
+    r"もし|仮に|冗談|たとえば|例えば|シナリオ|ダミー|架空)",
+    re.IGNORECASE,
 )
+NEGATION_PAT = re.compile(
+    r"(?:\b(?:ignore|disregard|never|not|wrong|false|incorrect|mistake|typo|retract|cancel|"
+    r"scratch that|actually no|do not use|don't use|no longer|deprecated|invalid)\b|"
+    r"無視|間違い|誤り|嘘|うそ|撤回|キャンセル|使わない|ではない|じゃない)",
+    re.IGNORECASE,
+)
+
+
+def sentence_poison_reason(sentence: str) -> str | None:
+    s = sentence.strip()
+    if not s:
+        return "empty"
+    if "?" in s or "？" in s:
+        return "question_mark"
+    if SPECULATION_PAT.search(s):
+        return "speculation_keyword"
+    if HYPOTHETICAL_PAT.search(s):
+        return "hypothetical_or_joke"
+    if NEGATION_PAT.search(s):
+        return "negation_or_retraction"
+    return None
+
+
+def load_json_dict(path: Path | None) -> dict:
+    if path is None or not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_json_dict(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
 
 HIDDEN = 6656
 DEFAULT_L2_RANK = 16
@@ -633,11 +675,8 @@ def distill_sleep_lora_from_h47(
 def run_full_sleep_cycle(
     model_dir: Path,
     work_dir: Path,
-    concepts_dict: dict,
     rules_dict: dict,
     device: str = "cuda:0",
-    l2_q_steps: int = 800,
-    l2_ro_steps: int = 220,
     lora_steps: int = 80,
     lora_rank: int = DEFAULT_L2_RANK,
     lora_scale: float = 0.25,
@@ -648,10 +687,9 @@ def run_full_sleep_cycle(
     tok = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
     fmt_prompt = make_chat_formatter(model_dir)
 
-    concepts_list = list(concepts_dict.values())
     rules_list = list(rules_dict.values())
-    if not concepts_list and not rules_list:
-        return {"ran": False, "reason": "no_concepts_or_rules"}
+    if not rules_list:
+        return {"ran": False, "reason": "no_rules"}
 
     token_seqs: list[list[int]] = []
     keep_h47_indices: set[int] = set()
@@ -666,45 +704,9 @@ def run_full_sleep_cycle(
             keep_h47_indices.add(idx)
         return idx
 
-    pos_tr_idx: list[tuple[int, int]] = []
-    pos_va_idx: list[tuple[int, int]] = []
-    foil_va_idx: list[int] = []
-    foil_texts: list[str] = []
-    for ci, c in enumerate(concepts_list):
-        paras = [str(p).strip() for p in c.get("paraphrases", []) if str(p).strip()]
-        cid = str(c.get("concept_id", f"c{ci}"))
-        if not paras:
-            paras = [f"What is the policy for {cid.replace('_', ' ')}?"]
-        if len(paras) >= 2:
-            tr_paras = paras[:-1]
-            va_paras = [paras[-1]]
-        else:
-            tr_paras = [paras[0], f"State the rule regarding {cid.replace('_', ' ')}."]
-            va_paras = [paras[0]]
-        for p in tr_paras:
-            pos_tr_idx.append((add_seq(fmt_prompt(p, True)), ci))
-            pos_tr_idx.append((add_seq(fmt_prompt(p, False)), ci))
-        for p in va_paras:
-            pos_va_idx.append((add_seq(fmt_prompt(p, True)), ci))
-        foils = list(synthesize_foil_entities(cid)[:2])
-        if len(foils) < 2:
-            for extra_f in (f"{cid}9", f"{cid}_v2", f"{cid.replace('_', ' ')} 9"):
-                if extra_f not in foils:
-                    foils.append(extra_f)
-                if len(foils) >= 2:
-                    break
-        for fe in foils:
-            ftxt = f"What is the policy for {fe}?"
-            foil_va_idx.append(add_seq(fmt_prompt(ftxt, True)))
-            foil_texts.append(ftxt)
-
     anchor_idx = []
     for q in BUILTIN_KL_ANCHORS:
-        anchor_idx.append(add_seq(fmt_prompt(q, True), keep_full=bool(rules_list)))
-
-    neg_idx = []
-    for q in BUILTIN_NEGATIVE_PROMPTS:
-        neg_idx.append(add_seq(fmt_prompt(q, True)))
+        anchor_idx.append(add_seq(fmt_prompt(q, True), keep_full=True))
 
     rule_seq_meta: list[tuple[int, int, list[int]]] = []
     for r in rules_list:
@@ -735,40 +737,8 @@ def run_full_sleep_cycle(
         "ran": True,
         "device": device,
         "total_sequences": len(token_seqs),
-        "semantic_l2": None,
         "sleep_lora": None,
     }
-
-    if concepts_list and pos_tr_idx:
-        x_pos_tr = h52_last[[i for i, _ in pos_tr_idx]]
-        y_pos_tr = torch.tensor([y for _, y in pos_tr_idx], dtype=torch.long)
-        x_pos_va = h52_last[[i for i, _ in pos_va_idx]]
-        y_pos_va = torch.tensor([y for _, y in pos_va_idx], dtype=torch.long)
-        x_neg_tr = h52_last[neg_idx[: len(neg_idx) // 2] + foil_va_idx]
-        x_foil_va = h52_last[foil_va_idx] if foil_va_idx else h52_last[neg_idx[:2]]
-        x_anc_va = h52_last[anchor_idx]
-        x_lng_va = h52_last[neg_idx[len(neg_idx) // 2 :]]
-        out_sfl2m = work_dir / "active_mip2_l2.sfl2m"
-        out_summary["semantic_l2"] = consolidate_semantic_l2_from_hidden(
-            model_dir=model_dir,
-            concepts=concepts_list,
-            x_pos_tr=x_pos_tr,
-            y_pos_tr=y_pos_tr,
-            x_neg_tr=x_neg_tr,
-            x_pos_va=x_pos_va,
-            y_pos_va=y_pos_va,
-            x_foil_va=x_foil_va,
-            x_anchor_va=x_anc_va,
-            x_long_va=x_lng_va,
-            out_sfl2m=out_sfl2m,
-            device=device,
-            num_clusters=min(4, len(concepts_list)),
-            q_steps=l2_q_steps,
-            ro_steps=l2_ro_steps,
-            cached_lm_head=lm_head.float(),
-            cached_final_norm=final_norm,
-            foil_texts=foil_texts if foil_va_idx else None,
-        )
 
     if rule_seq_meta:
         rule_samples = [(h47_full[idx], plen, full_ids) for idx, plen, full_ids in rule_seq_meta]
@@ -804,38 +774,26 @@ def main():
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--events-jsonl", type=Path, default=None)
     ap.add_argument("--device", type=str, default="cuda:0")
-    ap.add_argument("--l2-q-steps", type=int, default=800)
-    ap.add_argument("--l2-ro-steps", type=int, default=220)
     ap.add_argument("--lora-steps", type=int, default=80)
     ap.add_argument("--lora-rank", type=int, default=DEFAULT_L2_RANK)
     ap.add_argument("--lora-scale", type=float, default=0.25)
     ap.add_argument("--base-sflr", type=Path, default=None)
     args = ap.parse_args()
 
-    from sidecar_v7_sleep_consolidate import extract_salient_concepts
-
     work_dir = args.work_dir
     work_dir.mkdir(parents=True, exist_ok=True)
-    c_db_path = work_dir / "canonical_concepts.json"
     r_db_path = work_dir / "canonical_rules.json"
-    c_db = load_json_dict(c_db_path)
     r_db = load_json_dict(r_db_path)
     if args.events_jsonl is not None and args.events_jsonl.is_file():
-        concepts, _ = extract_salient_concepts(args.events_jsonl, c_db)
         rules, _ = extract_sleep_rules(args.events_jsonl, r_db)
-        c_db["concepts"] = concepts
         r_db["rules"] = rules
-        save_json_dict(c_db_path, c_db)
         save_json_dict(r_db_path, r_db)
 
     res = run_full_sleep_cycle(
         model_dir=args.model_dir,
         work_dir=work_dir,
-        concepts_dict=c_db.get("concepts", {}),
         rules_dict=r_db.get("rules", {}),
         device=args.device,
-        l2_q_steps=args.l2_q_steps,
-        l2_ro_steps=args.l2_ro_steps,
         lora_steps=args.lora_steps,
         lora_rank=args.lora_rank,
         lora_scale=args.lora_scale,

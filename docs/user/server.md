@@ -71,24 +71,25 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 - `--vision-device auto|gpu|cpu` で GPU ViT（既定、SHLFMM02）と CPU ViT（SHLFMM01、`--vision-cpu-dtype auto|fp32|int8|bf16`）を切替えられる。`--vision` 未指定時は追加 VRAM 消費 0 B でテキスト専用推論に影響しない。
 - 画像はアスペクト比を維持しつつ 28 画素単位（`patch_size=14 × merge_size=2`、上限 `max_image_tokens=4096`）へリサイズされ、`<|image_start|>` + `N` 個の `<|patch|>` + `<|image_end|>` へ展開される。URL 検証・MIME 検証・サイズ上限・一時ファイル管理は Qwen4 と共通。動画入力（`video_url` / `input_video` / `video`）および構造化出力 grammar との併用は HTTP 400（`unsupported_parameter`）を返す。
 
-## MuseGlimmer SidecarV7 と 1:1 / 2:2 オンライン・睡眠継続学習（実証済み機能 既定 ON）
+## MuseGlimmer SidecarV7・長期 KV バンク（`.sfkvbank`）とオンライン・睡眠継続学習
 
-MuseGlimmer 1.5 では、実証済みの超長文スパース（ネイティブ QSA v2: `sparse_prefill=ON`・`pin_recent=2048`）・外付け長期記憶（L1 `SFDPLE02`・L2 Mip2 `SFL2M001`・L2 4 層 SwiGLU-LoRA・浅層 `SFMP0001`）・オンライン／睡眠継続学習ツール群が **`TP=1` / `TP=2` とも既定 ON** である。
+MuseGlimmer 1.5 では、実証済みの超長文スパース（ネイティブ QSA v2: `sparse_prefill=ON`・`pin_recent=2048`）・外付け長期記憶（L2 4 層 SwiGLU-LoRA・浅層 `SFMP0001`）・オンライン／睡眠継続学習ツール群が **`TP=1` / `TP=2` とも既定 ON** であり、加えて NoPE Global 13 層 長期 KV バンク（`.sfkvbank`）を `--kv-bank` で有効化できる。
 
-- **チェックポイント自動検出**: `<data_dir>/work/` → `<model_dir>/sidecar/` → `<model_dir>/` から対応ファイル（`.sfqsa`, `.sfdple`, `.sfl2m`, `*sleep*/*swiglu*.sflr`, `.sfmp`）を自動検出して有効化する（ファイル未配置時は待機状態で起動し、推論経路へ影響しない）。明示パス指定または `--no-sidecar-v7-qsa` / `--no-sidecar-v7-delta-ple` / `--no-sidecar-v7-semantic-l2` / `--no-sidecar-v7-sleep-lora` / `--no-sidecar-v7-shallow-ple` で個別に制御できる。
-- **オンライン・睡眠継続学習の自動起動**: 起動時に `<model_dir>/.shelf_sidecar`（書込不可時は `~/.local/share/shelf/sidecar/<model_name>`）へ軽量対話テレメトリを書き出し、推論未使用の空き GPU を検出すると `tools/sidecar_v7_online_trainer.py`（L1 差分蒸留・安全エイリアス展開・QSA 自己修復・睡眠概念統合すべて既定 ON）を自動起動する。検証ゲート通過後に `POST /v1/sidecar_v7/reload` で無再起動ホットリロードされる（状態確認は `GET /v1/sidecar_v7/status`、`--no-sidecar-v7-online-train` / `--no-sidecar-v7-telemetry` で無効化可）。
-- **実験枠（既定 OFF）**: 神経修飾（`--sidecar-v7-weights`）・層内分散 Loop-LoRA（`--sidecar-v7-loop-lora --sidecar-v7-profile experimental`）・Qwen4 ドナー PLE（`--sidecar-v7-ple-bridge`）・Stage D1/D2（`--sidecar-v7-dflash-lora` / `--sidecar-v7-dstreamer`）は明示指定時のみ有効化される。
+- **NoPE Global 13 層 長期 KV バンク（`--kv-bank`）**: `--kv-bank /path/to/memory.sfkvbank`（および自動記録時は `--kv-bank-auto-capture`）を指定すると、別セッション由来の記憶 KV を Global 13 層のみへ動的マウントし（無関係質問はゼロ発火でアンマウント）、`+1` 算術や複合推論まで 30B 本体の推論と一体で処理する。管理 API として `GET /v1/kv_bank/status`・`POST /v1/kv_bank/tombstone`・`POST /v1/kv_bank/compact`・`POST /v1/kv_bank/save`、および高ヒットチャンクを浅層 PLE 学習へ連携する `GET /v1/kv_bank/hot`・`POST /v1/kv_bank/export_hot` を提供する。
+- **チェックポイント自動検出**: `<data_dir>/work/` → `<model_dir>/sidecar/` → `<model_dir>/` から対応ファイル（`.sfqsa`, `*sleep*/*swiglu*.sflr`, `.sfmp`）を自動検出して有効化する（ファイル未配置時は待機状態で起動し、推論経路へ影響しない）。明示パス指定または `--no-sidecar-v7-qsa` / `--no-sidecar-v7-sleep-lora` / `--no-sidecar-v7-shallow-ple` で個別に制御できる。
+- **オンライン・睡眠継続学習の自動起動**: 起動時に `<model_dir>/.shelf_sidecar`（書込不可時は `~/.local/share/shelf/sidecar/<model_name>`）へ軽量対話テレメトリを書き出し、推論未使用の空き GPU を検出すると `tools/sidecar_v7_online_trainer.py`（QSA 自己修復・睡眠ルール抽出・`.sfkvbank` 高ヒットチャンク抽出・深層睡眠 SwiGLU-LoRA）を自動起動する。検証ゲート通過後に `POST /v1/sidecar_v7/reload` で無再起動ホットリロードされる（状態確認は `GET /v1/sidecar_v7/status`、`--no-sidecar-v7-online-train` / `--no-sidecar-v7-telemetry` で無効化可）。
+- **実験枠（既定 OFF）**: 神経修飾（`--sidecar-v7-weights`）・層内分散 Loop-LoRA（`--sidecar-v7-loop-lora --sidecar-v7-profile experimental`）・Stage D1/D2（`--sidecar-v7-dflash-lora` / `--sidecar-v7-dstreamer`）は明示指定時のみ有効化される。
 
 ```bash
 # 最小起動（モデル配下に sidecar/ を置けば QSA v2・長期記憶・空き GPU 継続学習が自動有効化）
 ./build/shelf-server \
     --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0,1 --tensor-parallel 2
 
-# 継続学習 GPU やサイドカーパスを明示指定する例（2:2 クラスタ）
+# 長期 KV バンク（.sfkvbank）自動記録＋継続学習 GPU を明示指定する例
 ./build/shelf-server \
-    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0,1 --tensor-parallel 2 \
-    --sidecar-v7-qsa /path/to/qsa.sfqsa --sidecar-v7-delta-ple /path/to/delta.sfdple \
-    --sidecar-v7-train-gpus 2,3
+    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0 \
+    --kv-bank /path/to/memory.sfkvbank --kv-bank-auto-capture \
+    --sidecar-v7-train-gpus 1
 ```
 
 ## API キー認証
@@ -245,12 +246,6 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--sidecar-v7-qsa-pin-recent SIDECAR_V7_QSA_PIN_RECENT` | QSA 生成ウィンドウの直近ピン留めトークン数（既定 2048、0 で最小 512） |
 | Advanced | `--sidecar-v7-qsa-sparse-prefill` | QSA ガイド付き Sparse Prefill を有効化（既定 ON） |
 | Advanced | `--no-sidecar-v7-qsa-sparse-prefill` | QSA ガイド付き Sparse Prefill を無効化 |
-| Advanced | `--sidecar-v7-ple-dir SIDECAR_V7_PLE_DIR` | Qwen4 PLE ドナーモデルディレクトリ（オプトイン知識移植） |
-| Advanced | `--sidecar-v7-ple-bridge SIDECAR_V7_PLE_BRIDGE` | PLE 接続ブリッジ重みファイル（.sfple） |
-| Advanced | `--sidecar-v7-delta-ple SIDECAR_V7_DELTA_PLE` | L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple、既定 ON・自動検出） |
-| Advanced | `--no-sidecar-v7-delta-ple` | L1 動的 Delta-PLE の既定自動有効化を無効化 |
-| Advanced | `--sidecar-v7-semantic-l2 SIDECAR_V7_SEMANTIC_L2` | L2 意味記憶テーブル（.sfl2m、Mip2 LINEAR サンプラ、既定 ON・自動検出） |
-| Advanced | `--no-sidecar-v7-semantic-l2` | L2 意味記憶（Mip2 LINEAR）の既定自動有効化を無効化 |
 | Advanced | `--sidecar-v7-shallow-ple SIDECAR_V7_SHALLOW_PLE` | Phase 3 浅層 Mip0/Mip1 PLE テーブル（.sfmp、既定 ON・自動検出） |
 | Advanced | `--no-sidecar-v7-shallow-ple` | Phase 3 浅層 PLE の既定自動有効化を無効化 |
 | Advanced | `--sidecar-v7-loop-lora SIDECAR_V7_LOOP_LORA` | Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr、--sidecar-v7-profile experimental 時のみ有効） |
@@ -265,11 +260,17 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--no-sidecar-v7-online-train` | オンライン・睡眠継続学習ワーカーの自動起動を無効化 |
 | Advanced | `--sidecar-v7-train-gpus SIDECAR_V7_TRAIN_GPUS` | オンライン・睡眠継続学習へ割り当てる GPU 番号（カンマ区切り、未指定時は推論未使用 GPU を自動選択） |
 | Advanced | `--sidecar-v7-train-poll-sec SIDECAR_V7_TRAIN_POLL_SEC` | オンライン・睡眠継続学習ワーカーのポーリング間隔（秒、既定 30.0） |
-| Advanced | `--sidecar-v7-sleep-idle-sec SIDECAR_V7_SLEEP_IDLE_SEC` | 深層睡眠学習（L2 意味記憶 .sfl2m＋後半 4 層 SwiGLU-LoRA .sflr）を自動開始するアイドル秒数（既定 300.0） |
+| Advanced | `--sidecar-v7-sleep-idle-sec SIDECAR_V7_SLEEP_IDLE_SEC` | 深層睡眠学習（後半 4 層 SwiGLU-LoRA .sflr）を自動開始するアイドル秒数（既定 300.0） |
 | Advanced | `--sidecar-v7-sleep-interval-sec SIDECAR_V7_SLEEP_INTERVAL_SEC` | 新規概念・ルール蓄積時に深層睡眠学習を定期実行する最大間隔秒（既定 3600.0） |
 | Advanced | `--muse-stop-to-answer` | MuseGlimmer の思考自動停止・回答橋渡し（StopToAnswer）を有効化 |
 | Advanced | `--no-muse-stop-to-answer` | MuseGlimmer の StopToAnswer を無効化 |
 | Advanced | `--muse-rollback` | MuseGlimmer の Anchor 巻き戻し分岐（ROLLBACK、既定 OFF）を有効化 |
+| Advanced | `--kv-bank KV_BANK` | MuseGlimmer NoPE Global 13 層 長期 KV バンクファイル（.sfkvbank） |
+| Advanced | `--kv-bank-auto-capture` | ユーザー発話の情報提供ターンを自動的に .sfkvbank へ記録する |
+| Advanced | `--kv-bank-top-k KV_BANK_TOP_K` | KV バンク検索でマウントする最大チャンク数（既定 4） |
+| Advanced | `--kv-bank-min-score KV_BANK_MIN_SCORE` | KV バンクのゼロ発火ゲート閾値（既定 1.25、未満時はアンマウントでベースライン一致） |
+| Advanced | `--kv-bank-max-mount-pages KV_BANK_MAX_MOUNT_PAGES` | 1 リクエストで VRAM へマウントする最大 KV ページ数（既定 64 = 1024 tok） |
+| Advanced | `--kv-bank-max-pages KV_BANK_MAX_PAGES` | KV バンク自動コンパクションの上限ページ数（既定 4096 = 65536 tok） |
 | Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
 <!-- /cli:server -->
 

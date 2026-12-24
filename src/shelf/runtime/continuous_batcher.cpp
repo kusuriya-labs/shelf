@@ -216,13 +216,6 @@ Status ContinuousBatcher::maybe_handle_muse_rollback(RuntimeRequest& request) {
         request.ngram.ingest_span(request.generated);
     }
     invoke_muse_sidecar_restore_anchor();
-    {
-        std::vector<int32_t> full_toks;
-        full_toks.reserve(request.input_tokens.size() + request.generated.size());
-        full_toks.insert(full_toks.end(), request.input_tokens.begin(), request.input_tokens.end());
-        full_toks.insert(full_toks.end(), request.generated.begin(), request.generated.end());
-        invoke_muse_sidecar_rewind_ple(full_toks.data(), static_cast<uint32_t>(full_toks.size()));
-    }
     request.muse_guard.apply_rollback_state(rejected, rb_reason);
     record_muse_rollback_stat(rb_reason);
     return Status::make_ok();

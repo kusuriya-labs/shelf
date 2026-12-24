@@ -1439,6 +1439,26 @@ Status ComputeSession::mount_muse_kv_bank() {
         state.local_.kv_pool(), dev, state.stream_);
 }
 
+Status ComputeSession::mount_muse_kv_bank_chunks(const std::vector<std::uint64_t>& chunk_ids) {
+    Impl& state = *impl_;
+    auto& bank = shelf::muse_glimmer::global_muse_kv_bank();
+    if (bank.mounted_matches(chunk_ids)) {
+        return Status::make_ok();
+    }
+    if (!state.local_.kv_pool_ready()) {
+        return Status::invalid_state("kv_bank: kv_pool not ready", __FILE__, __LINE__);
+    }
+    if (state.local_.executor_ready()) {
+        const Status rst = state.local_.executor().release_resident_decode();
+        if (!rst.ok()) return rst;
+    }
+    if (chunk_ids.empty()) {
+        return bank.unmount(&state.local_.kv_pool());
+    }
+    const int dev = state.config_.devices.empty() ? 0 : state.config_.devices.front();
+    return bank.mount_chunks(state.local_.kv_pool(), dev, state.stream_, chunk_ids);
+}
+
 Status ComputeSession::unmount_muse_kv_bank() {
     Impl& state = *impl_;
     if (state.local_.executor_ready()) {

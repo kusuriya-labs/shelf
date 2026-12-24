@@ -283,6 +283,7 @@ class ComputeSession {
     Status retire(uint64_t id);
     Status cancel_all();
     Status mount_muse_kv_bank();
+    Status mount_muse_kv_bank_chunks(const std::vector<std::uint64_t>& chunk_ids);
     Status unmount_muse_kv_bank();
     Status clear_muse_kv_bank();
     Status shutdown();

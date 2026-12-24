@@ -590,6 +590,23 @@ class AsyncComputeClient:
                 if event.get("event") == "sidecar_v7":
                     return event
 
+    async def kv_bank(self, action: str, timeout: float = 30.0, **kwargs) -> dict:
+        async with self._control_lock:
+            payload = {"op": "kv_bank", "action": action}
+            payload.update(kwargs)
+            await self._send(payload)
+            while True:
+                try:
+                    event = await asyncio.wait_for(self._control.get(), timeout=timeout)
+                except asyncio.TimeoutError as exc:
+                    raise ComputeProtocolError(f"kv_bank {action} timed out") from exc
+                if isinstance(event, Exception):
+                    raise event
+                if event.get("event") == "error":
+                    raise self._error_from_event(event)
+                if event.get("event") == "kv_bank":
+                    return event
+
     @property
     def last_kv_stats(self) -> Optional[ComputeKVStats]:
         return self._last_kv_stats

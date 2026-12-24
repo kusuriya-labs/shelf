@@ -14,8 +14,6 @@ import sidecar_v7_online_trainer
 def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monkeypatch):
     for env_key in (
         "SHELF_SIDECAR_V7_QSA",
-        "SHELF_SIDECAR_V7_DELTA_PLE",
-        "SHELF_SIDECAR_V7_SEMANTIC_L2",
         "SHELF_SIDECAR_V7_SLEEP_LORA",
         "SHELF_SIDECAR_V7_SHALLOW_PLE",
         "SHELF_SIDECAR_V7_TELEMETRY",
@@ -29,12 +27,10 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     sidecar_dir = model_dir / "sidecar"
     sidecar_dir.mkdir(parents=True)
     qsa_file = sidecar_dir / "muse_glimmer_qsa_v7_scaled_i8.sfqsa"
-    delta_file = sidecar_dir / "active_online.sfdple"
-    sem_file = sidecar_dir / "active_mip2_l2.sfl2m"
     sleep_file = sidecar_dir / "muse_30b_l2_swiglu_lora_4layer.sflr"
     loop_file = sidecar_dir / "muse_30b_dist_loop_lora_v7_ml_qaware.sflr"
     shallow_file = sidecar_dir / "shallow_ple.sfmp"
-    for f in (qsa_file, delta_file, sem_file, sleep_file, loop_file, shallow_file):
+    for f in (qsa_file, sleep_file, loop_file, shallow_file):
         f.write_bytes(b"stub")
 
     opts = shelf_server.parse_args(["--model-dir", str(model_dir), "--device", "0,1", "--tensor-parallel", "2"])
@@ -44,8 +40,6 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     assert resolved["qsa_path"] == str(qsa_file)
     assert resolved["qsa_sparse_prefill"] is True
     assert resolved["qsa_pin_recent"] == 2048
-    assert resolved["delta_ple_path"] == str(delta_file)
-    assert resolved["semantic_l2_path"] == str(sem_file)
     assert resolved["sleep_lora_path"] == str(sleep_file)
     assert resolved["shallow_ple_path"] == str(shallow_file)
     assert resolved["telemetry_dir"] == str(model_dir / ".shelf_sidecar/telemetry")
@@ -59,7 +53,6 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     )
     assert shelf_server.estimate_muse_sidecar_vram_reserve_mb(opts, opts_non_muse, 524288) == 0
     assert opts_non_muse["qsa_path"] is None
-    assert opts_non_muse["delta_ple_path"] is None
     assert opts_non_muse["online_train_enabled"] is False
     assert opts_non_muse["telemetry_dir"] is None
 
@@ -67,8 +60,6 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
         "--model-dir", str(model_dir),
         "--no-sidecar-v7-qsa",
         "--no-sidecar-v7-qsa-sparse-prefill",
-        "--no-sidecar-v7-delta-ple",
-        "--no-sidecar-v7-semantic-l2",
         "--no-sidecar-v7-sleep-lora",
         "--no-sidecar-v7-shallow-ple",
         "--no-sidecar-v7-online-train",
@@ -79,8 +70,6 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     )
     assert resolved_off["qsa_path"] is None
     assert resolved_off["qsa_sparse_prefill"] is False
-    assert resolved_off["delta_ple_path"] is None
-    assert resolved_off["semantic_l2_path"] is None
     assert resolved_off["sleep_lora_path"] is None
     assert resolved_off["shallow_ple_path"] is None
     assert resolved_off["telemetry_dir"] is None
@@ -93,67 +82,20 @@ def test_muse_sidecar_v7_sleep_lora_never_picks_loop_lora_and_work_dir_takes_pri
     model_dir = tmp_path / "MuseModel"
     (model_dir / "sidecar").mkdir(parents=True)
     (model_dir / "sidecar/muse_30b_dist_loop_lora_v7.sflr").write_bytes(b"loop")
-    (model_dir / "sidecar/base.sfdple").write_bytes(b"base")
+    (model_dir / "sidecar/base.sfmp").write_bytes(b"base")
     work_dir = model_dir / ".shelf_sidecar/work"
     work_dir.mkdir(parents=True)
-    active_dp = work_dir / "active_online.sfdple"
-    active_dp.write_bytes(b"active")
+    active_sh = work_dir / "active_shallow.sfmp"
+    active_sh.write_bytes(b"active")
 
     opts = shelf_server.parse_args(["--model-dir", str(model_dir), "--device", "0"])
     resolved = shelf_server.resolve_muse_sidecar_v7_defaults(
         opts, str(model_dir), is_muse_glimmer=True, available_gpu_indices=[0]
     )
     assert resolved["sleep_lora_path"] is None
-    assert resolved["delta_ple_path"] == str(active_dp)
+    assert resolved["shallow_ple_path"] == str(active_sh)
     assert resolved["online_train_enabled"] is True
     assert resolved["train_gpus"] == []
-
-
-def test_online_trainer_sleep_consolidate_default_on(tmp_path: Path):
-    tel_dir = tmp_path / "telemetry"
-    work_dir = tmp_path / "work"
-    tel_dir.mkdir()
-    ev = tel_dir / "dialog_events.jsonl"
-    ev.write_text(
-        json.dumps({
-            "concept_id": "audit_rule",
-            "answer": "policy ZERO_SPILL",
-            "paraphrases": ["What is our spill policy?"],
-            "salience": 0.9,
-            "ts": 100.0,
-        }) + "\n",
-        encoding="utf-8",
-    )
-    args = SimpleNamespace(
-        model_dir=tmp_path,
-        telemetry_dir=tel_dir,
-        work_dir=work_dir,
-        base_sfdple=None,
-        base_sfqsa=None,
-        qsa_anchor_val_dir=None,
-        delta_steps=10,
-        delta_alpha=2.5,
-        max_active_slots=1000,
-        delta_format="v2",
-        delta_num_slots=1024,
-        delta_rank=64,
-        delta_way_count=4,
-        gate_bank=None,
-        expand_aliases=True,
-        sleep_consolidate=True,
-        verifier_url="",
-        qsa_steps=10,
-        qsa_layers="",
-        server_url="",
-    )
-    summary = sidecar_v7_online_trainer.run_cycle(args, "cpu", None, {})
-    sc = summary["sleep_consolidate"]
-    assert sc["updated"] is True
-    assert sc["canonical_concepts"] == 1
-    db_path = Path(sc["canonical_db"])
-    assert db_path.is_file()
-    saved = json.loads(db_path.read_text(encoding="utf-8"))
-    assert saved["concepts"]["audit_rule"]["answer"] == "policy ZERO_SPILL"
 
 
 def test_sleep_rules_extraction_and_poison_defense(tmp_path: Path):
@@ -203,12 +145,6 @@ def test_online_trainer_deep_sleep_trigger_and_reload(tmp_path: Path, monkeypatc
     ev = tel_dir / "dialog_events.jsonl"
     ev.write_text(
         json.dumps({
-            "concept_id": "sleep_policy",
-            "answer": "policy NIGHT_CONSOLIDATE",
-            "paraphrases": ["What is the sleep policy?", "Explain the sleep policy."],
-            "salience": 0.95,
-            "ts": 200.0,
-        }) + "\n" + json.dumps({
             "rule_id": "audit_fmt",
             "examples": [["Audit kernel X.", "[AUDIT] OK"]],
             "ts": 201.0,
@@ -220,8 +156,6 @@ def test_online_trainer_deep_sleep_trigger_and_reload(tmp_path: Path, monkeypatc
     fake_reloads = []
 
     def fake_get_json(url: str, timeout: float = 10.0):
-        if url.endswith("/feedback"):
-            return {"ok": True, "entries": [{"kind": "l2_hit", "key_or_entry": 0, "pos": 12}]}
         if url.endswith("/status"):
             return {"ok": True, "status": {"idle_sec": 12.0, "inflight_requests": 0}}
         return None
@@ -233,7 +167,6 @@ def test_online_trainer_deep_sleep_trigger_and_reload(tmp_path: Path, monkeypatc
     def fake_full_sleep(**kwargs):
         return {
             "ran": True,
-            "semantic_l2": {"promoted": True, "out_sfl2m": str(work_dir / "active_mip2_l2.sfl2m")},
             "sleep_lora": {"promoted": True, "out_sflr": str(work_dir / "active_sleep_lora.sflr"), "scale": 0.25},
         }
 
@@ -245,37 +178,22 @@ def test_online_trainer_deep_sleep_trigger_and_reload(tmp_path: Path, monkeypatc
         model_dir=tmp_path,
         telemetry_dir=tel_dir,
         work_dir=work_dir,
-        base_sfdple=None,
         base_sfqsa=None,
         qsa_anchor_val_dir=None,
-        delta_steps=10,
-        delta_alpha=2.5,
-        max_active_slots=1000,
-        delta_format="v2",
-        delta_num_slots=1024,
-        delta_rank=64,
-        delta_way_count=4,
-        gate_bank=None,
-        expand_aliases=True,
-        sleep_consolidate=True,
         sleep_deep=True,
         sleep_idle_sec=300.0,
         sleep_interval_sec=3600.0,
         sleep_now=False,
-        verifier_url="",
         qsa_steps=10,
         qsa_layers="",
         server_url="http://127.0.0.1:8123",
     )
     summary = sidecar_v7_online_trainer.run_cycle(args, "cuda:1", None, {})
-    assert summary["feedback_drained"] == 1
     assert summary["deep_sleep"]["ran"] is True
     assert summary["deep_sleep"]["trigger_reason"] == "manual"
     assert not (work_dir / "sleep_now.trigger").exists()
     assert (work_dir / "sleep_state.json").is_file()
-    assert (work_dir / "feedback_history.jsonl").is_file()
     assert len(fake_reloads) == 1
-    assert fake_reloads[0][1]["semantic_l2_path"].endswith("active_mip2_l2.sfl2m")
     assert fake_reloads[0][1]["sleep_lora_path"].endswith("active_sleep_lora.sflr")
     assert fake_reloads[0][1]["sleep_lora_scale"] == 0.25
 
@@ -305,8 +223,6 @@ def test_active_sleep_lora_priority_and_sleep_http_routes(tmp_path: Path, monkey
             return {"ok": True, "action": action}
 
         async def sidecar_v7(self, action, **kw):
-            if action == "ple_feedback":
-                return {"ok": True, "entries": [{"kind": "mip2", "pos": 7}]}
             return {"ok": True, "action": action}
 
         async def shutdown(self):
@@ -332,15 +248,97 @@ def test_active_sleep_lora_priority_and_sleep_http_routes(tmp_path: Path, monkey
             assert d_st["status"]["idle_sec"] >= 0.0
             assert d_st["status"]["online_trainer"]["sleep_state"]["sleep_cycles"] == 2
 
-            r_fb = await cli.get("/v1/sidecar_v7/feedback")
-            assert r_fb.status == 200
-            d_fb = await r_fb.json()
-            assert d_fb["ok"] is True and len(d_fb["entries"]) == 1
-
             r_sl = await cli.post("/v1/sidecar_v7/sleep", json={"reason": "unit_test"})
             assert r_sl.status == 200
             d_sl = await r_sl.json()
             assert d_sl["triggered"] is True
             assert (work_dir / "sleep_now.trigger").is_file()
+
+    asyncio.run(run_http())
+
+
+def test_kv_bank_cli_http_routes_and_shallow_ple_hot_export(tmp_path: Path):
+    import asyncio
+    import struct
+    from aiohttp.test_utils import TestClient, TestServer
+    import sidecar_v7_shallow_ple_train as sh_ple
+
+    bank_file = tmp_path / "test.sfkvbank"
+    opts = shelf_server.parse_args([
+        "--model-dir", str(tmp_path),
+        "--kv-bank", str(bank_file),
+        "--kv-bank-auto-capture",
+        "--kv-bank-top-k", "3",
+        "--kv-bank-min-score", "1.5",
+        "--kv-bank-max-mount-pages", "32",
+        "--kv-bank-max-pages", "2048",
+    ])
+    assert opts.kv_bank == str(bank_file)
+    assert opts.kv_bank_auto_capture is True
+    assert opts.kv_bank_top_k == 3
+    assert opts.kv_bank_min_score == 1.5
+    assert opts.kv_bank_max_mount_pages == 32
+    assert opts.kv_bank_max_pages == 2048
+
+    toks = [101, 202, 303, 404, 505, 606]
+    tag_b = b"kurogane"
+    fhdr = sh_ple._SFKB_FILE_HDR.pack(sh_ple.SFKB_MAGIC, 1, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    chdr = sh_ple._SFKB_CHUNK_HDR.pack(
+        1, 1000, 5, 1010, 2, 16, 13, 4, 128, 64, 64, 0, 4, 4, 16, 0, 0,
+        len(tag_b), len(toks), 0, 0, 0, 0, 0, 0, 0, 0,
+    )
+    with bank_file.open("wb") as f:
+        f.write(fhdr)
+        f.write(chdr)
+        f.write(tag_b)
+        f.write(struct.pack(f"<{len(toks)}i", *toks))
+
+    hot = sh_ple.load_hot_chunks_from_sfkvbank(bank_file, min_hits=2, max_chunks=8)
+    assert len(hot) == 1
+    assert hot[0]["chunk_id"] == 1
+    assert hot[0]["hit_count"] == 5
+    assert hot[0]["tag"] == "kurogane"
+    assert hot[0]["token_ids"] == toks
+    seqs = sh_ple.build_shallow_ple_training_sequences(hot, num_slots=1024, num_heads=8)
+    assert len(seqs) == 1
+    assert seqs[0]["slot_ids"].shape == (len(toks), 8)
+
+    class FakeComputeKv:
+        async def kv_bank(self, action, **kw):
+            if action == "status":
+                return {"ok": True, "live_chunks": 1, "live_pages": 2}
+            if action == "list":
+                return {"ok": True, "chunks": [{"chunk_id": 1, "hit_count": 5}]}
+            if action == "export_hot":
+                return {"ok": True, "hot_count": 1, "hot_chunks": hot}
+            return {"ok": True, "action": action, **kw}
+
+        async def shutdown(self):
+            return None
+
+    fake_service = SimpleNamespace(model_name="muse", max_seq_len=4096, _processor=None)
+    app = shelf_server.create_app(fake_service, FakeComputeKv(), {}, systemone_service=SimpleNamespace())
+    app["kv_bank_path"] = str(bank_file)
+
+    async def run_http():
+        async with TestClient(TestServer(app)) as cli:
+            r1 = await cli.get("/v1/kv_bank/status")
+            assert r1.status == 200
+            d1 = await r1.json()
+            assert d1["ok"] is True and len(d1["chunks"]) == 1
+
+            r2 = await cli.get("/v1/kv_bank/hot?min_hits=2&max_chunks=8")
+            assert r2.status == 200
+            d2 = await r2.json()
+            assert d2["ok"] is True and d2["hot_count"] == 1
+
+            r3 = await cli.post("/v1/kv_bank/tombstone", json={"chunk_id": 1, "tombstone": True})
+            assert r3.status == 200
+            r4 = await cli.post("/v1/kv_bank/compact", json={"max_pages": 100})
+            assert r4.status == 200
+            r5 = await cli.post("/v1/kv_bank/save", json={})
+            assert r5.status == 200
+            r6 = await cli.post("/v1/kv_bank/export_hot", json={"min_hits": 2})
+            assert r6.status == 200
 
     asyncio.run(run_http())

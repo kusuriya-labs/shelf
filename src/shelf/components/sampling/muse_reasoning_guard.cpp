@@ -208,15 +208,6 @@ void invoke_muse_sidecar_restore_anchor() noexcept {
     if (fn) fn();
 }
 
-void invoke_muse_sidecar_rewind_ple(const int32_t* tokens, uint32_t count) noexcept {
-    std::function<void(const int32_t*, uint32_t)> fn;
-    {
-        std::lock_guard<std::mutex> lock(g_guard_mu);
-        fn = g_sidecar_cb.rewind_ple_tokens;
-    }
-    if (fn && tokens != nullptr && count > 0u) fn(tokens, count);
-}
-
 bool detect_muse_prompt_has_tools(const std::vector<int32_t>& input_tokens) noexcept {
     if (input_tokens.size() < 4u) return false;
     for (std::size_t i = 0u; i + 2u < input_tokens.size(); ++i) {
