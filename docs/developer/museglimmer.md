@@ -78,6 +78,8 @@
 
 `response_format` の `json_object` / `json_schema` は XGrammar を使用する。MuseGlimmer は複数チャネルを共有する単一 grammar を持てないため、構造化出力は `enable_thinking=false` と `to=user` の prompt 接頭辞に限定する。思考有効との組み合わせは `unsupported_parameter` とする。
 
+- **推論制御ガード（`StopToAnswer` / `ROLLBACK`）**: `shelf::runtime::MuseReasoningGuardConfig`（`include/shelf/components/sampling/muse_reasoning_guard.h`）により `MuseGlimmer 1.5` の `to=self<|message|>` 思考チャンネルを監視する。**`StopToAnswer` は既定 ON**（Budget Guard 単独：`stop_hard_budget_ratio=0.94`, `stop_min_answer_reserve=256`, `stop_repeat_trigger=0`, `stop_preserve_tool_choice=true`、`SHELF_MUSE_STOP_TO_ANSWER=0` または `--no-muse-stop-to-answer` で無効化可）であり、`max_new_tokens` 打ち切り直前で思考を閉じて回答またはツール呼び出し（ツール宣言 `<atem:function_calls>` 検出時は `<|eom|><|start|>assistant to`＋直後 1 ステップのみ `=self` 禁止）へ安全に橋渡しする。**`ROLLBACK`（Anchor 巻き戻し分岐）は既定 OFF**（`SHELF_MUSE_ROLLBACK=1` または `--muse-rollback` で明示オプトイン）であり、有効時は `SwaRingKvPool` 39 層＋Global 13 層 PagedKV＋DFlash-2/N-gram/Sidecar/PLE 状態を Anchor へ巻き戻し、分岐トークン禁止＋一時温度ブースト＋初期送出保留で無矛盾に別軌道へ分岐する。
+
 ## 検証（サーバー）
 
 `tests/server/test_muse_glimmer_server.py` は実テンプレート、4 段階の effort、チャネル、ATEM、任意境界のストリーミング、ToolChoice、tool result、HTTP を CPU で検証する。

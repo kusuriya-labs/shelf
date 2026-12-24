@@ -133,6 +133,9 @@ Status validate_thinking_budget(const ThinkingBudget& thinking,
 }
 
 bool thinking_soft_close_active(const RuntimeRequest& request) noexcept {
+    if (request.muse_guard.has_forced_tokens()) {
+        return true;
+    }
     return !request.thinking_closed &&
            !request.thinking.soft_close_tokens.empty() &&
            request.soft_close_index > 0u &&
@@ -155,12 +158,19 @@ int32_t thinking_next_forced_token(const ThinkingBudget& thinking,
 }
 
 int32_t thinking_next_forced_token(const RuntimeRequest& request) noexcept {
+    if (request.muse_guard.has_forced_tokens()) {
+        return request.muse_guard.peek_forced_token();
+    }
     return thinking_next_forced_token(request.thinking,
                                       request.thinking_closed,
                                       request.soft_close_index);
 }
 
 uint32_t thinking_allowance(const RuntimeRequest& request) noexcept {
+    if (request.muse_guard.has_forced_tokens() ||
+        request.muse_guard.has_active_ban_tokens()) {
+        return 0u;
+    }
     if (!thinking_budget_enabled(request) || request.thinking_closed) {
         return kDFlash2NoThinkingAllowance;
     }
@@ -171,7 +181,8 @@ uint32_t thinking_allowance(const RuntimeRequest& request) noexcept {
 }
 
 SamplingConfig active_sampling(const RuntimeRequest& request) noexcept {
-    return request.post_thinking.resolve(request.sampling);
+    const SamplingConfig base = request.post_thinking.resolve(request.sampling);
+    return request.muse_guard.apply_boost_sampling(base);
 }
 
 void note_generated_token(RuntimeRequest& request, int32_t token) noexcept {
@@ -183,6 +194,12 @@ void note_generated_token(RuntimeRequest& request, int32_t token) noexcept {
     if (ja_langmix_guard_enabled()) {
         request.langmix.ingest_token(token);
         request.sampling.langmix_guard_flags = request.langmix.active_flags();
+    }
+    if (request.muse_guard.active) {
+        const int sidecar_action = request.muse_guard.in_thinking
+            ? invoke_muse_sidecar_decision(true)
+            : kMuseSidecarActionContinue;
+        request.muse_guard.ingest_token(token, request.generated_tokens + 1u, sidecar_action);
     }
 }
 
@@ -217,12 +234,17 @@ int32_t enforce_thinking_budget(const ThinkingBudget& thinking,
 }
 
 int32_t enforce_thinking_budget(RuntimeRequest& request, int32_t token) noexcept {
-    const int32_t committed = enforce_thinking_budget(
-        request.thinking,
-        request.thinking_closed,
-        request.soft_close_index,
-        request.generated_tokens,
-        token);
+    int32_t committed = token;
+    if (request.muse_guard.has_forced_tokens()) {
+        committed = request.muse_guard.pop_forced_token();
+    } else {
+        committed = enforce_thinking_budget(
+            request.thinking,
+            request.thinking_closed,
+            request.soft_close_index,
+            request.generated_tokens,
+            token);
+    }
     note_generated_token(request, committed);
     return committed;
 }
@@ -251,6 +273,7 @@ void publish_emitted_tokens(RuntimeRequest& request, const int32_t* tokens,
     if (tokens == nullptr) return;
     for (uint32_t i = 0; i < count; ++i) {
         const int32_t token = tokens[i];
+        request.muse_guard.on_forced_token_published(token);
         if (request.thinking.tokens != 0u && !request.thinking_closed &&
             request.generated_tokens >= request.thinking.tokens &&
             request.soft_close_index < request.thinking.soft_close_tokens.size() &&

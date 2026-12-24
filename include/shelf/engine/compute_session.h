@@ -194,6 +194,7 @@ struct RequestView {
     const int32_t* pending_drafts = nullptr;
     std::size_t pending_drafts_size = 0;
     double prefill_ms = 0.0;
+    bool hold_emitted = false;
     const char* error_message = nullptr;
 };
 

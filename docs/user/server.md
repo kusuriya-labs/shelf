@@ -264,6 +264,9 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--sidecar-v7-loop-lora SIDECAR_V7_LOOP_LORA` | Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr、--sidecar-v7-profile experimental 時のみ有効） |
 | Advanced | `--sidecar-v7-sleep-lora SIDECAR_V7_SLEEP_LORA` | L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr） |
 | Advanced | `--sidecar-v7-telemetry-dir SIDECAR_V7_TELEMETRY_DIR` | オンライン継続学習用の軽量テレメトリ書出しディレクトリ（既定 OFF） |
+| Advanced | `--muse-stop-to-answer` | MuseGlimmer の思考自動停止・回答橋渡し（StopToAnswer）を有効化 |
+| Advanced | `--no-muse-stop-to-answer` | MuseGlimmer の StopToAnswer を無効化 |
+| Advanced | `--muse-rollback` | MuseGlimmer の Anchor 巻き戻し分岐（ROLLBACK、既定 OFF）を有効化 |
 | Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
 <!-- /cli:server -->
 

@@ -42,6 +42,7 @@ struct ContinuousBatcherConfig {
     shelf::scheduling::StopTokens eos_token_ids;
     KVAdmissionPolicy admission_policy = KVAdmissionPolicy::BankerSafe;
     OnlineNgramConfig ngram{};
+    bool enable_muse_reasoning_guard = false;
 };
 
 bool supports_ngram_history(const GdnStatePoolDeviceView& gdn);
@@ -272,6 +273,10 @@ class ContinuousBatcher {
     Status commit_ngram_verify(RuntimeRequest& request, const ScheduledRequest& scheduled,
                                uint32_t request_index, const int32_t* drafts, const int32_t* sampled);
 
+    const uint32_t* prepare_muse_ban_mask(const MuseReasoningGuardRequestState& guard);
+    void shutdown_muse_ban_mask() noexcept;
+    Status maybe_handle_muse_rollback(RuntimeRequest& request);
+
     KVBankerState build_kv_banker_state() const;
 
     Executor& executor_;
@@ -322,6 +327,10 @@ class ContinuousBatcher {
     OnlineNgramStats completed_ngram_stats_{};
     spec::SpecDecodeCoordinator spec_coordinator_{};
     std::unique_ptr<ITokenPrefetcher> token_prefetcher_;
+    uint32_t* muse_ban_mask_dev_ = nullptr;
+    uint32_t muse_ban_mask_words_ = 0u;
+    int muse_ban_mask_device_ = -1;
+    std::vector<uint32_t> muse_ban_mask_host_;
 
     uint64_t next_id_ = 0;
 

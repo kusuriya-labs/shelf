@@ -70,12 +70,162 @@ ContinuousBatcher::ContinuousBatcher(
       config_(config),
       stream_(stream),
       capacity_(kv_pool.num_pages()) {
-
+    if (config_.enable_muse_reasoning_guard && executor_.model.geometry.vocab_size > 0u) {
+        const uint32_t words =
+            static_cast<uint32_t>((executor_.model.geometry.vocab_size + 31u) / 32u);
+        int dev = -1;
+        if (hipGetDevice(&dev) == hipSuccess && dev >= 0) {
+            uint32_t* p = nullptr;
+            if (hipMalloc(reinterpret_cast<void**>(&p),
+                          static_cast<std::size_t>(words) * sizeof(uint32_t)) == hipSuccess) {
+                muse_ban_mask_dev_ = p;
+                muse_ban_mask_words_ = words;
+                muse_ban_mask_device_ = dev;
+                muse_ban_mask_host_.assign(words, 0xFFFFFFFFu);
+            }
+        }
+    }
 }
 
 ContinuousBatcher::~ContinuousBatcher() noexcept {
     (void)spec_coordinator_.shutdown();
     shutdown_ngram_verify();
+    shutdown_muse_ban_mask();
+}
+
+void ContinuousBatcher::shutdown_muse_ban_mask() noexcept {
+    if (muse_ban_mask_dev_ != nullptr) {
+        int prev_dev = -1;
+        const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+        if (muse_ban_mask_device_ >= 0) (void)hipSetDevice(muse_ban_mask_device_);
+        (void)hipFree(muse_ban_mask_dev_);
+        muse_ban_mask_dev_ = nullptr;
+        muse_ban_mask_words_ = 0u;
+        muse_ban_mask_device_ = -1;
+        if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+    }
+    std::vector<uint32_t>().swap(muse_ban_mask_host_);
+}
+
+const uint32_t* ContinuousBatcher::prepare_muse_ban_mask(
+    const MuseReasoningGuardRequestState& guard) {
+    if (muse_ban_mask_dev_ == nullptr || muse_ban_mask_words_ == 0u ||
+        !guard.has_active_ban_tokens()) {
+        return nullptr;
+    }
+    std::fill(muse_ban_mask_host_.begin(), muse_ban_mask_host_.end(), 0xFFFFFFFFu);
+    const uint64_t vocab = executor_.model.geometry.vocab_size;
+    for (uint32_t i = 0u; i < guard.ban_count; ++i) {
+        const int32_t tok = guard.ban_tokens[i];
+        if (tok >= 0 && static_cast<uint64_t>(tok) < vocab) {
+            const uint32_t word = static_cast<uint32_t>(tok) >> 5u;
+            const uint32_t bit = static_cast<uint32_t>(tok) & 31u;
+            muse_ban_mask_host_[word] &= ~(1u << bit);
+        }
+    }
+    const hipError_t err = hipMemcpyAsync(
+        muse_ban_mask_dev_, muse_ban_mask_host_.data(),
+        static_cast<std::size_t>(muse_ban_mask_words_) * sizeof(uint32_t),
+        hipMemcpyHostToDevice, stream_);
+    if (err != hipSuccess) return nullptr;
+    return muse_ban_mask_dev_;
+}
+
+Status ContinuousBatcher::maybe_handle_muse_rollback(RuntimeRequest& request) {
+    if (request.state != RequestState::Active || !request.muse_guard.rollback_enabled()) {
+        return Status::make_ok();
+    }
+    if (tp_batch_hook_ != nullptr) {
+        return Status::make_ok();
+    }
+    ::shelf::state::IStatePool* swa_pool =
+        executor_.state_pools.find(::shelf::state::kStateIdSwaRing);
+    if (request.muse_guard.should_capture_anchor(request.generated_tokens)) {
+        if (swa_pool != nullptr && swa_pool->checkpoint_bytes() > 0u) {
+            request.muse_guard.anchor_swa_buf.resize(
+                static_cast<std::size_t>(swa_pool->checkpoint_bytes()));
+            const Status cap_st = swa_pool->capture_checkpoint_at_boundary(
+                request.sequence.slot, swa_pool, request.sequence.slot,
+                request.sequence.position, request.muse_guard.anchor_swa_buf.data(), stream_);
+            if (!cap_st.ok()) {
+                request.muse_guard.release_buffers();
+                return cap_st;
+            }
+            (void)hipStreamSynchronize(stream_);
+        }
+        const int32_t pending = (request.dflash != nullptr && request.dflash->ready)
+            ? request.dflash->pending_token
+            : request.pending_decode_token;
+        request.muse_guard.record_anchor(
+            request.sequence.position,
+            static_cast<uint32_t>(request.generated.size()),
+            pending);
+        invoke_muse_sidecar_capture_anchor();
+        record_muse_rollback_anchor_stat();
+        return Status::make_ok();
+    }
+
+    const int sidecar_action = request.muse_guard.in_thinking
+        ? invoke_muse_sidecar_decision(true)
+        : kMuseSidecarActionContinue;
+    const MuseRollbackReason rb_reason =
+        request.muse_guard.evaluate_rollback_trigger(request.generated_tokens, sidecar_action);
+    if (rb_reason == MuseRollbackReason::None) {
+        return Status::make_ok();
+    }
+    if (request.muse_guard.anchor_generated_len >= request.generated.size() ||
+        request.muse_guard.anchor_kv_pos > request.sequence.position) {
+        record_muse_rollback_skipped_unsafe_stat();
+        return Status::make_ok();
+    }
+
+    const int32_t rejected = request.generated[request.muse_guard.anchor_generated_len];
+    request.sequence.position = request.muse_guard.anchor_kv_pos;
+    const Status trim_st =
+        spec_trim_kv_to_position(request.sequence, config_.page_tokens, stream_);
+    if (!trim_st.ok()) return trim_st;
+
+    if (swa_pool != nullptr && !request.muse_guard.anchor_swa_buf.empty()) {
+        const Status rst_st = swa_pool->restore_checkpoint_at_boundary(
+            request.sequence.slot, request.muse_guard.anchor_kv_pos,
+            request.muse_guard.anchor_swa_buf.data(), stream_);
+        if (!rst_st.ok()) return rst_st;
+    }
+
+    request.generated.resize(request.muse_guard.anchor_generated_len);
+    request.generated_tokens = request.muse_guard.anchor_generated_len;
+    if (request.dflash != nullptr && request.dflash->ready &&
+        request.dflash->decoder != nullptr) {
+        request.dflash->pending_token = request.muse_guard.anchor_pending_decode_token;
+        request.pending_decode_token = -1;
+        auto& dec = *request.dflash->decoder;
+        dec.token_history.assign(request.input_tokens.begin(), request.input_tokens.end());
+        dec.token_history.insert(dec.token_history.end(),
+                                 request.generated.begin(), request.generated.end());
+        dec.sample_index = request.generated_tokens;
+        if (dec.context != nullptr) {
+            dec.context->length = 0u;
+            dec.context->next_position = 0u;
+        }
+    } else {
+        request.pending_decode_token = request.muse_guard.anchor_pending_decode_token;
+    }
+    if (config_.ngram.enabled) {
+        request.ngram.configure(config_.ngram);
+        request.ngram.ingest_span(request.input_tokens);
+        request.ngram.ingest_span(request.generated);
+    }
+    invoke_muse_sidecar_restore_anchor();
+    {
+        std::vector<int32_t> full_toks;
+        full_toks.reserve(request.input_tokens.size() + request.generated.size());
+        full_toks.insert(full_toks.end(), request.input_tokens.begin(), request.input_tokens.end());
+        full_toks.insert(full_toks.end(), request.generated.begin(), request.generated.end());
+        invoke_muse_sidecar_rewind_ple(full_toks.data(), static_cast<uint32_t>(full_toks.size()));
+    }
+    request.muse_guard.apply_rollback_state(rejected, rb_reason);
+    record_muse_rollback_stat(rb_reason);
+    return Status::make_ok();
 }
 
 Result<uint64_t> ContinuousBatcher::submit(
@@ -174,6 +324,10 @@ Result<uint64_t> ContinuousBatcher::submit(
         request.langmix.reset_for_prompt(request.input_tokens, post_thinking.enabled
             ? post_thinking.close_token : request.thinking.close_token);
         request.sampling.langmix_guard_flags = request.langmix.active_flags();
+    }
+    if (config_.enable_muse_reasoning_guard) {
+        request.muse_guard.reset_for_prompt(
+            request.input_tokens, request.max_new_tokens, false, muse_reasoning_guard_config());
     }
 
     requests_.push_back(std::move(request));
@@ -594,6 +748,7 @@ Status ContinuousBatcher::finish_request(
     request.state = RequestState::Releasing;
     request.finish_reason = reason;
     request.pending_decode_token = -1;
+    request.muse_guard.release_buffers();
     if (request.mm_prefill != nullptr) {
         request.mm_prefill->release_all();
         request.mm_prefill.reset();
@@ -1411,6 +1566,14 @@ Result<StepResult> ContinuousBatcher::step() {
         return request;
     };
 
+    for (ScheduledRequest& scheduled : plan.scheduled_requests) {
+        if (!scheduled.sample || scheduled.token_bitmask != nullptr) continue;
+        RuntimeRequest* request = resolve(scheduled);
+        if (request != nullptr && request->muse_guard.has_active_ban_tokens()) {
+            scheduled.token_bitmask = prepare_muse_ban_mask(request->muse_guard);
+        }
+    }
+
     if (prefix_cache_ != nullptr &&
         prefix_cache_->strategy() == PrefixCacheStrategy::Radix &&
         prefix_cache_->capture_slots() > 0u) {
@@ -1666,6 +1829,17 @@ Result<StepResult> ContinuousBatcher::step() {
                     continue;
                 }
                 prefix_capture_after_step(*request);
+            }
+        }
+        if (first_error.ok()) {
+            for (const auto& scheduled : target_plan.scheduled_requests) {
+                RuntimeRequest* request = resolve(scheduled);
+                if (request == nullptr || request->state != RequestState::Active ||
+                    !request->muse_guard.rollback_enabled()) {
+                    continue;
+                }
+                const Status rb_st = maybe_handle_muse_rollback(*request);
+                if (!rb_st.ok() && first_error.ok()) first_error = rb_st;
             }
         }
         return first_error;
@@ -2424,6 +2598,9 @@ Result<StepResult> ContinuousBatcher::step() {
                     !sched.compute_logits || !sched.sample ||
                     sched.token_bitmask != nullptr || req->token_bitmask != nullptr ||
                     thinking_budget_enabled(*req) || req->post_thinking.config.enabled ||
+                    req->muse_guard.has_forced_tokens() ||
+                    req->muse_guard.has_active_ban_tokens() ||
+                    req->muse_guard.rollback_enabled() ||
                     req->generated_tokens >= req->max_new_tokens ||
                     req->sequence.position >= req->sequence.max_seq_len) {
                     all_ok = false;
@@ -3846,6 +4023,10 @@ Status ContinuousBatcher::collect_dflash2_round(std::vector<RuntimeRequest*>& ac
             slot.thinking_forced_token = thinking_next_forced_token(*request);
             slot.thinking_force_unconditional = thinking_soft_close_active(*request);
         }
+        if (request->muse_guard.has_active_ban_tokens() && slot.token_bitmask == nullptr) {
+            slot.token_bitmask = prepare_muse_ban_mask(request->muse_guard);
+            slot.num_drafts = 0u;
+        }
         slot.phase_boundary = request->post_thinking.stop_after_token();
         bool use_ngram_for_slot = false;
         if (request->structured_dflash) {
@@ -4111,6 +4292,9 @@ Status ContinuousBatcher::commit_dflash2_round_output(
             const Status st =
                 finish_request(request, request.finish_reason, stream_);
             if (!st.ok() && first_error.ok()) first_error = st;
+        } else if (request.muse_guard.rollback_enabled()) {
+            const Status rb_st = maybe_handle_muse_rollback(request);
+            if (!rb_st.ok() && first_error.ok()) first_error = rb_st;
         }
     }
     if (host_trace && !state.slots.empty()) {

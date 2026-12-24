@@ -338,7 +338,44 @@ void SidecarV6Controller::reset_episode_locked(bool keep_inertia) {
     abstain_after16_max_ = 0.0f;
     ep_rewind_count_ = 0u;
     last_rewind_step_ = 0u;
+    anchor_valid_ = false;
     last_action_ = SidecarV6AutonomousAction::Continue;
+}
+
+void SidecarV6Controller::capture_anchor_snapshot() {
+    std::lock_guard<std::mutex> lock(mu_);
+    anchor_valid_ = true;
+    anchor_neuro_ = neuro_;
+    anchor_scores_ = last_scores_;
+    anchor_u_sum_ = u_sum_;
+    anchor_prev_u_ = prev_u_;
+    anchor_u_hist_ = u_hist_;
+    anchor_u_count_ = u_count_;
+    anchor_recent_tokens_ = recent_tokens_;
+    anchor_recent_tok_count_ = recent_tok_count_;
+    anchor_conv_ring_ = conv_ring_;
+    anchor_conv_pos_ = conv_pos_;
+    anchor_abstain_sum_ = abstain_after16_sum_;
+    anchor_abstain_count_ = abstain_after16_count_;
+    anchor_abstain_max_ = abstain_after16_max_;
+}
+
+void SidecarV6Controller::restore_anchor_snapshot() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!anchor_valid_) return;
+    neuro_ = anchor_neuro_;
+    last_scores_ = anchor_scores_;
+    u_sum_ = anchor_u_sum_;
+    prev_u_ = anchor_prev_u_;
+    u_hist_ = anchor_u_hist_;
+    u_count_ = anchor_u_count_;
+    recent_tokens_ = anchor_recent_tokens_;
+    recent_tok_count_ = anchor_recent_tok_count_;
+    conv_ring_ = anchor_conv_ring_;
+    conv_pos_ = anchor_conv_pos_;
+    abstain_after16_sum_ = anchor_abstain_sum_;
+    abstain_after16_count_ = anchor_abstain_count_;
+    abstain_after16_max_ = anchor_abstain_max_;
 }
 
 void SidecarV6Controller::reset_episode(bool keep_inertia) {

@@ -9,6 +9,7 @@
 #include <shelf/models/muse_glimmer/franken_ple.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/sidecar_v6.h>
+#include <shelf/components/sampling/muse_reasoning_guard.h>
 #include <shelf/runtime/runtime_request.h>
 
 #include <nlohmann/json.hpp>
@@ -280,6 +281,27 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
         return 1;
     }
     std::unique_ptr<shelf::engine::ServeController> serve = controller_result.release();
+    if (runtime.model_info().family_name == "muse_glimmer") {
+        shelf::runtime::MuseSidecarCallbacks cbs{};
+        cbs.evaluate_decision = [](bool in_thinking) -> int {
+            auto& sv6 = shelf::muse_glimmer::global_muse_sidecar_v6();
+            if (!sv6.fast_active()) return shelf::runtime::kMuseSidecarActionContinue;
+            return static_cast<int>(sv6.evaluate_autonomous_decision(in_thinking).action);
+        };
+        cbs.capture_anchor = []() {
+            shelf::muse_glimmer::global_muse_sidecar_v6().capture_anchor_snapshot();
+        };
+        cbs.restore_anchor = []() {
+            shelf::muse_glimmer::global_muse_sidecar_v6().restore_anchor_snapshot();
+        };
+        cbs.rewind_ple_tokens = [](const int32_t* tokens, uint32_t count) {
+            auto& ple = shelf::muse_glimmer::global_muse_franken_ple();
+            if (ple.fast_active() && tokens != nullptr && count > 0u) {
+                ple.seed_prompt_tokens(tokens, count);
+            }
+        };
+        shelf::runtime::register_muse_sidecar_callbacks(std::move(cbs));
+    }
 
     const int flags = ::fcntl(STDIN_FILENO, F_GETFL);
     if (flags < 0 || ::fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) {
@@ -565,6 +587,8 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 const std::string action = request.value("action", std::string{"status"});
                 if (action == "reset") {
                     sv6.reset_all();
+                    shelf::runtime::reset_muse_reasoning_guard_config();
+                    shelf::runtime::reset_muse_reasoning_guard_stats();
                     emit_json(nlohmann::json{{"event", "sidecar_v6"}, {"action", "reset"}, {"ok", true}});
                     continue;
                 }
@@ -664,6 +688,78 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         cfg.kv_mask_span_count = cnt;
                     }
                     sv6.set_config(cfg);
+                    auto rg_cfg = shelf::runtime::muse_reasoning_guard_config();
+                    bool rg_changed = false;
+                    if (request.contains("stop_to_answer_enabled")) {
+                        rg_cfg.stop_to_answer_enabled = request["stop_to_answer_enabled"].get<bool>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("stop_hard_budget_ratio")) {
+                        rg_cfg.stop_hard_budget_ratio = request["stop_hard_budget_ratio"].get<float>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("stop_min_answer_reserve")) {
+                        rg_cfg.stop_min_answer_reserve = request["stop_min_answer_reserve"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("stop_min_t_ratio")) {
+                        rg_cfg.stop_min_t_ratio = request["stop_min_t_ratio"].get<float>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("stop_min_think_steps")) {
+                        rg_cfg.stop_min_think_steps = request["stop_min_think_steps"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("stop_repeat_trigger")) {
+                        rg_cfg.stop_repeat_trigger = request["stop_repeat_trigger"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("stop_preserve_tool_choice")) {
+                        rg_cfg.stop_preserve_tool_choice = request["stop_preserve_tool_choice"].get<bool>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_enabled")) {
+                        rg_cfg.rollback_enabled = request["rollback_enabled"].get<bool>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_anchor_step")) {
+                        rg_cfg.rollback_anchor_step = request["rollback_anchor_step"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_min_step")) {
+                        rg_cfg.rollback_min_step = request["rollback_min_step"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_max_step")) {
+                        rg_cfg.rollback_max_step = request["rollback_max_step"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_max_events")) {
+                        rg_cfg.rollback_max_events = request["rollback_max_events"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_temp_boost")) {
+                        rg_cfg.rollback_temp_boost = request["rollback_temp_boost"].get<float>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_boost_steps")) {
+                        rg_cfg.rollback_boost_steps = request["rollback_boost_steps"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_repeat_trigger")) {
+                        rg_cfg.rollback_repeat_trigger = request["rollback_repeat_trigger"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (request.contains("rollback_force_at_step")) {
+                        rg_cfg.rollback_force_at_step = request["rollback_force_at_step"].get<std::uint32_t>();
+                        rg_changed = true;
+                    }
+                    if (rg_changed) {
+                        shelf::runtime::set_muse_reasoning_guard_config(rg_cfg);
+                    }
+                    if (request.value("reset_guard_stats", false)) {
+                        shelf::runtime::reset_muse_reasoning_guard_stats();
+                    }
                     if (request.contains("init_neuromod") && request["init_neuromod"].is_object()) {
                         shelf::muse_glimmer::SidecarV6NeuromodState ns{};
                         const auto& jn = request["init_neuromod"];
@@ -706,6 +802,8 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 const auto snap = sv6.snapshot();
+                const auto rg_cfg = shelf::runtime::muse_reasoning_guard_config();
+                const auto rg_st = shelf::runtime::muse_reasoning_guard_stats();
                 emit_json(nlohmann::json{
                     {"event", "sidecar_v6"},
                     {"action", "status"},
@@ -733,6 +831,33 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"abstain_triggers", snap.abstain_triggers},
                     {"last_action", static_cast<int>(snap.last_action)},
                     {"trace_size", snap.trace_size},
+                    {"reasoning_guard", {
+                        {"stop_to_answer_enabled", rg_cfg.stop_to_answer_enabled},
+                        {"stop_hard_budget_ratio", rg_cfg.stop_hard_budget_ratio},
+                        {"stop_min_answer_reserve", rg_cfg.stop_min_answer_reserve},
+                        {"stop_min_t_ratio", rg_cfg.stop_min_t_ratio},
+                        {"stop_min_think_steps", rg_cfg.stop_min_think_steps},
+                        {"stop_repeat_trigger", rg_cfg.stop_repeat_trigger},
+                        {"stop_preserve_tool_choice", rg_cfg.stop_preserve_tool_choice},
+                        {"rollback_enabled", rg_cfg.rollback_enabled},
+                        {"rollback_anchor_step", rg_cfg.rollback_anchor_step},
+                        {"rollback_min_step", rg_cfg.rollback_min_step},
+                        {"rollback_max_step", rg_cfg.rollback_max_step},
+                        {"rollback_max_events", rg_cfg.rollback_max_events},
+                        {"rollback_temp_boost", rg_cfg.rollback_temp_boost},
+                        {"rollback_boost_steps", rg_cfg.rollback_boost_steps},
+                        {"rollback_repeat_trigger", rg_cfg.rollback_repeat_trigger},
+                        {"stop_hits", rg_st.stop_hits},
+                        {"stop_by_budget", rg_st.stop_by_budget},
+                        {"stop_by_repeat", rg_st.stop_by_repeat},
+                        {"stop_by_sidecar", rg_st.stop_by_sidecar},
+                        {"rollback_anchors", rg_st.rollback_anchors},
+                        {"rollback_hits", rg_st.rollback_hits},
+                        {"rollback_by_sidecar", rg_st.rollback_by_sidecar},
+                        {"rollback_by_repeat", rg_st.rollback_by_repeat},
+                        {"rollback_by_forced", rg_st.rollback_by_forced},
+                        {"rollback_skipped_unsafe", rg_st.rollback_skipped_unsafe},
+                    }},
                     {"neuromod", {
                         {"ne", snap.neuromod.ne},
                         {"da", snap.neuromod.da},
@@ -1062,6 +1187,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     const auto usage = runtime.pool_usage();
     std::fprintf(stderr, "SERVE_POOL_USAGE kv=%u seq=%u gdn=%u\n",
                  usage.kv_used_pages, usage.sequence_used_slots, usage.gdn_used_slots);
+    shelf::runtime::clear_muse_sidecar_callbacks();
     auto sv6_shut = shelf::muse_glimmer::global_muse_sidecar_v6().shutdown();
     auto qsa_shut = shelf::muse_glimmer::global_muse_qsa_sidecar().shutdown();
     auto ple_shut = shelf::muse_glimmer::global_muse_franken_ple().shutdown();

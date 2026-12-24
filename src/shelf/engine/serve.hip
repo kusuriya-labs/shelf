@@ -544,6 +544,7 @@ struct ServeController::Impl {
     void emit_tokens(std::vector<ServeEvent>& events, ServeGeneration& generation) {
         const RequestView request = session.request(generation.internal_request_id);
         if (!request.found) return;
+        if (request.hold_emitted && request.state != runtime::RequestState::Finished) return;
         while (generation.emitted_tokens < request.generated_size) {
             if (!generation.has_first_token) {
                 generation.first_token_at = std::chrono::steady_clock::now();

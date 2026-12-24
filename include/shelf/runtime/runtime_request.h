@@ -16,6 +16,7 @@
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
 #include <shelf/components/spec/speculative_budget.h>
 #include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/muse_reasoning_guard.h>
 #include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/core/status.h>
@@ -205,6 +206,7 @@ struct RuntimeRequest {
     bool ngram_round_active = false;
     bool ngram_stats_committed = false;
     JaLangMixRequestState langmix{};
+    MuseReasoningGuardRequestState muse_guard{};
 
     std::string error_message;
     scheduling::PostThinkingSamplingState post_thinking{};

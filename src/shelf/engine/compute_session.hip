@@ -713,6 +713,8 @@ Status ComputeSession::initialize_single_gpu_runtime() {
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
     batcher_config.eos_token_ids = rt_info.stop_tokens;
     batcher_config.ngram = state.config_.ngram;
+    batcher_config.enable_muse_reasoning_guard =
+        (models::make_model_info(state.model()).family_name == "muse_glimmer");
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
         state.local_.executor(), state.local_.sequence_pool(), state.local_.gdn_pool(),
@@ -1158,6 +1160,8 @@ Status ComputeSession::initialize_parallel_requests() {
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
     batcher_config.eos_token_ids = state.tp_coordinator_->rank(0).stop_tokens();
     batcher_config.ngram = state.config_.ngram;
+    batcher_config.enable_muse_reasoning_guard =
+        (models::make_model_info(state.model()).family_name == "muse_glimmer");
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
         state.executor(), state.slot_pool(), state.gdn_pool(), state.kv_pool(), batcher_config,
@@ -1356,6 +1360,7 @@ RequestView ComputeSession::request(uint64_t id) const {
     view.pending_drafts = request->pending_drafts.data();
     view.pending_drafts_size = request->pending_drafts.size();
     view.prefill_ms = request->prefill_ms;
+    view.hold_emitted = request->muse_guard.should_hold_emitted(request->generated_tokens);
     view.error_message = request->error_message.c_str();
     return view;
 }

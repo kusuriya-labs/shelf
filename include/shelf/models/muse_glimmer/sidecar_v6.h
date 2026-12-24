@@ -219,6 +219,8 @@ public:
     SidecarV6ControlConfig config() const;
     void set_neuromod_state(const SidecarV6NeuromodState& st);
     void reset_episode(bool keep_inertia);
+    void capture_anchor_snapshot();
+    void restore_anchor_snapshot();
     void reset_all();
     void apply_feedback(bool passed, bool oracle_error, bool user_correction);
 
@@ -282,6 +284,20 @@ private:
     std::uint32_t recent_tok_count_ = 0u;
     std::array<std::array<float, kSidecarV6HidDim>, kSidecarV6ConvK> conv_ring_{};
     std::uint32_t conv_pos_ = 0u;
+    bool anchor_valid_ = false;
+    SidecarV6NeuromodState anchor_neuro_{};
+    SidecarV6Scores anchor_scores_{};
+    std::array<float, kSidecarV6ProjDim> anchor_u_sum_{};
+    std::array<float, kSidecarV6ProjDim> anchor_prev_u_{};
+    std::array<std::array<float, kSidecarV6ProjDim>, 4u> anchor_u_hist_{};
+    std::uint32_t anchor_u_count_ = 0u;
+    std::array<std::int32_t, 64u> anchor_recent_tokens_{};
+    std::uint32_t anchor_recent_tok_count_ = 0u;
+    std::array<std::array<float, kSidecarV6HidDim>, kSidecarV6ConvK> anchor_conv_ring_{};
+    std::uint32_t anchor_conv_pos_ = 0u;
+    double anchor_abstain_sum_ = 0.0;
+    std::uint32_t anchor_abstain_count_ = 0u;
+    float anchor_abstain_max_ = 0.0f;
     std::vector<SidecarV6TraceRow> trace_;
 };
 

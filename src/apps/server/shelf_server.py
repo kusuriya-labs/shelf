@@ -1093,9 +1093,17 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
             if pkw:
                 applied["delta_ple"] = await compute.sidecar_v7("ple_set", **pkw)
         sv6_keys = ("weights_path", "loop_lora_path", "sleep_lora_path",
-                    "loop_lora_scale", "sleep_lora_scale", "harness_guard")
+                    "loop_lora_scale", "sleep_lora_scale", "harness_guard",
+                    "stop_to_answer_enabled", "stop_hard_budget_ratio",
+                    "stop_min_answer_reserve", "stop_repeat_trigger",
+                    "rollback_enabled", "rollback_anchor_step",
+                    "rollback_min_step", "rollback_max_step",
+                    "rollback_max_events", "rollback_temp_boost",
+                    "rollback_boost_steps")
         if any(k in body for k in sv6_keys):
-            skw = {"enabled": True}
+            skw = {}
+            if any(k in body for k in ("weights_path", "loop_lora_path", "sleep_lora_path")):
+                skw["enabled"] = True
             for k in sv6_keys:
                 if k in body and body[k] is not None:
                     skw[k] = body[k]
@@ -1474,6 +1482,12 @@ def build_server_parser(basic_only: bool = False):
                         help="L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr）")
     parser.add_argument("--sidecar-v7-telemetry-dir", default=None,
                         help="オンライン継続学習用の軽量テレメトリ書出しディレクトリ（既定 OFF）")
+    parser.add_argument("--muse-stop-to-answer", action="store_true", default=None,
+                        help="MuseGlimmer の思考自動停止・回答橋渡し（StopToAnswer）を有効化")
+    parser.add_argument("--no-muse-stop-to-answer", dest="muse_stop_to_answer", action="store_false",
+                        help="MuseGlimmer の StopToAnswer を無効化")
+    parser.add_argument("--muse-rollback", action="store_true", default=False,
+                        help="MuseGlimmer の Anchor 巻き戻し分岐（ROLLBACK、既定 OFF）を有効化")
     return parser
 
 
@@ -1997,6 +2011,8 @@ async def _serve(opts) -> int:
             or getattr(opts, "sidecar_v7_loop_lora", None)
             or getattr(opts, "sidecar_v7_sleep_lora", None)
             or getattr(opts, "sidecar_v7_telemetry_dir", None)
+            or getattr(opts, "muse_stop_to_answer", None) is not None
+            or getattr(opts, "muse_rollback", False)
         )
     )
     if sidecar_v7_enabled:
@@ -2004,14 +2020,24 @@ async def _serve(opts) -> int:
         sv7_experimental = (sv7_profile == "experimental")
         if (getattr(opts, "sidecar_v7_weights", None) or
                 (sv7_experimental and getattr(opts, "sidecar_v7_loop_lora", None)) or
-                getattr(opts, "sidecar_v7_sleep_lora", None)):
+                getattr(opts, "sidecar_v7_sleep_lora", None) or
+                getattr(opts, "muse_stop_to_answer", None) is not None or
+                getattr(opts, "muse_rollback", False)):
             sv6_kwargs = {
-                "enabled": True,
+                "enabled": bool(
+                    getattr(opts, "sidecar_v7_weights", None)
+                    or (sv7_experimental and getattr(opts, "sidecar_v7_loop_lora", None))
+                    or getattr(opts, "sidecar_v7_sleep_lora", None)
+                ),
                 "neuromod_auto": bool(sv7_experimental and getattr(opts, "sidecar_v7_weights", None)),
                 "dynamic_loop_auto": bool(sv7_experimental and getattr(opts, "sidecar_v7_weights", None)),
                 "autonomous_fsm": bool(getattr(opts, "sidecar_v7_weights", None)),
                 "harness_guard": (not sv7_experimental),
             }
+            if getattr(opts, "muse_stop_to_answer", None) is not None:
+                sv6_kwargs["stop_to_answer_enabled"] = bool(opts.muse_stop_to_answer)
+            if getattr(opts, "muse_rollback", False):
+                sv6_kwargs["rollback_enabled"] = True
             if getattr(opts, "sidecar_v7_weights", None):
                 sv6_kwargs["weights_path"] = opts.sidecar_v7_weights
             if sv7_experimental and getattr(opts, "sidecar_v7_loop_lora", None):

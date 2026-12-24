@@ -129,6 +129,7 @@ add_library(shelf_logit_processors STATIC
     src/shelf/components/sampling/logit_processor.cpp
     src/shelf/components/sampling/logit_bias.cpp
     src/shelf/components/sampling/ja_langmix_guard.cpp
+    src/shelf/components/sampling/muse_reasoning_guard.cpp
 )
 target_compile_features(shelf_logit_processors PRIVATE cxx_std_20)
 target_include_directories(shelf_logit_processors PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

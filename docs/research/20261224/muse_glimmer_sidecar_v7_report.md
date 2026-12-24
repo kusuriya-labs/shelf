@@ -504,3 +504,24 @@ MuseGlimmer ネイティブトークナイザ 8 ヘッド 1/2/3-gram・4-bit Llo
   - ABBA Decode 速度差: `31.31 → 30.87 tok/s`（**`-1.42%`**, `<= 3%` PASS） / Mip1 ヒット率: **`83.2%`**（`3,689` hits / `743` faults）
 - **常駐 GPU-MCU ホットリロード時 `hipFree` デッドロック修正**:
   - 常駐 GPU-MCU 稼働中の `ple_set` 再読込みで `hipFree()` が `amdttm` の `ttm_bo_delayed_delete` と競合し MES `REMOVE_QUEUE` タイムアウトを起こす不具合を発見。`ComputeSession::release_resident_decode()` の先行呼び出しと `franken_ple.hip` 同形状バッファのインプレース再利用へ修正し、**5 連続交互ホットリロード耐久（`6.35〜11.61 ms`・VRAM 差分 `+0.01 MB`・カーネル `amdgpu` エラー `0`）** を確認した。
+
+### 11.6 `StopToAnswer`（既定 ON 確定）および `ROLLBACK`（既定 OFF）の実装と 30B 実機 A/B 計測
+
+`project_sugar` の知見を踏まえ、MuseGlimmer 専用の推論制御ガード `MuseReasoningGuardConfig`（`include/shelf/components/sampling/muse_reasoning_guard.h`・`src/shelf/components/sampling/muse_reasoning_guard.cpp`）を `ContinuousBatcher` / `RuntimeRequest` / `ServeController` へ統合した。
+
+- **`StopToAnswer`（30B + DFlash-2 実機 4 条件比較、1× R9700・`rotg4:k5v4`・Greedy）**:
+
+| 条件 | AIME 2025 (`N=30, max=4096, xhigh`) | GPQA Diamond (`N=30, max=2048, high`) | 合算 (`N=60`) | 総時間 / `ans/min` | 劣化問数 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`StopToAnswer OFF`** | `17/30 (56.7%)`, 空回答 `13` | `13/30 (43.3%)`, 空回答 `17` | `30/60 (50.0%)`, 空 `30` | `1278.1s` / `1.408` | — |
+| `ON (Budget+Repeat 0.78/256/r4)` | `15/30 (50.0%)`, 空回答 `0` | `22/30 (73.3%)`, 空回答 `0` | `37/60 (61.7%)`, 空 `0` | `787.9s` / `2.818` | AIME `-2`（8-gram 反復誤発火） |
+| `ON (Budget 単独 0.85/384/r0)` | `21/30 (70.0%)`, 空回答 `0` | `23/30 (76.7%)`, 空回答 `0` | `44/60 (73.3%)`, 空 `0` | `1149.2s` / `2.297` | **`0/60`**（`+14` 救済） |
+| **`ON (Budget 単独 0.94/256/r0)`（採用既定）** | **`21/30 (70.0%, +13.3pt)`**, 空 `0` | **`25/30 (83.3%, +40.0pt)`**, 空 `0` | **`46/60 (76.7%, +26.7pt)`**, 空 `0` | **`1214.5s (-5.0%)` / `2.273 (+61.4%)`** | **`0/60`**（`+16` 救済） |
+
+- **ツール呼び出し自由の維持および易問 ABBA**:
+  - 初ターンツール宣言（`<atem:function_calls>` = `[33255, 50337, 123688]`）および履歴ツール呼び出しを検出し、ツールあり時は BPE 安全な `<|eom|><|start|>assistant to`（`[200007, 200022, 140680, 328]`）＋直後 1 ステップのみ `=self (19669)` 禁止マスクを適用。厳格予算 `max_tokens=256` 12 問で **`OFF 10/12 → ON 12/12 (100%)`**・`=self` 再突入 **`0/12`** を達成。
+  - 易問 12 問での ABBA 速度差は **`-0.31%`**（`117.99 → 117.62 tok/s`）、発火 `0`、正答 `12/12`。
+  - 以上より **`StopToAnswer`（Budget Guard 単独 `ratio=0.94, reserve=256, repeat=0`）を既定 ON** とし、`docs/developer/default_policies.md` を同期した（`SHELF_MUSE_STOP_TO_ANSWER=0` / `--no-muse-stop-to-answer` で無効化可）。
+- **`ROLLBACK`（既定 OFF・完全オプトイン）の 30B 実機検証**:
+  - `SwaRingKvPool` 39 層ホストチェックポイント（`capture_checkpoint_at_boundary` / `restore_checkpoint_at_boundary`、`hipFree` ゼロ）＋Global 13 層 PagedKV トリム＋DFlash-2 リシード＋N-gram / Sidecar / PLE 巻戻し＋分岐点トークン禁止＋ブースト温度＋`hold_emitted` 送出保留を実装。
+  - 30B 実機（AR 3 問＋DFlash-2 3 問）で `rollback_anchors=3/3`, `rollback_hits=3/3`, `rollback_skipped_unsafe=0`, 全件 **`stream_matches_done=true`**（送出無矛盾）・クラッシュ/リーク 0 を確認した。
