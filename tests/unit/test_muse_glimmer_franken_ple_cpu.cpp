@@ -614,6 +614,40 @@ int main() {
             return fail("multi-slot batch must fire for slot 0 even with concurrent slot 1");
         }
         rt.clear_staged_step(0);
+
+        rt.reset_sequence();
+        const std::int32_t turn2_prompt[21] = {
+            200022, 500, 200023, 7701, 7702, 200008,
+            200022, 140680, 328, 76976, 200023, term_tok, 200008,
+            200022, 500, 200023, 6001, 6002, 200008, 200022, 140680};
+        rt.seed_prompt_tokens(turn2_prompt, 21u, 0u);
+        const std::int32_t t2_think[6] = {328, 19669, 200023, 7701, 7702, 200007};
+        std::uint32_t p2 = 21u;
+        for (std::int32_t t : t2_think) {
+            if (rt.prepare_host_step_for_test(0, &t, 1u, p2++, 1u, 1u, nullptr, false, false, 0u)) {
+                return fail("turn 2 thinking must remain suppressed");
+            }
+        }
+        const std::int32_t t2_ans_hdr[5] = {200022, 140680, 328, 76976, 200023};
+        for (std::int32_t t : t2_ans_hdr) {
+            if (rt.prepare_host_step_for_test(0, &t, 1u, p2++, 1u, 1u, nullptr, false, false, 0u)) {
+                return fail("turn 2 must not refire already answered entity even if mentioned in thought");
+            }
+        }
+        rt.clear_staged_step(0);
+
+        rt.reset_sequence();
+        const std::int32_t tr_prompt[13] = {
+            200022, 500, 200023, 7701, 7702, 200008,
+            200022, 140680, 328, 76976, 200023, 9001, 9002};
+        rt.seed_prompt_tokens(tr_prompt, 11u, 0u);
+        const std::int32_t tr_toks[3] = {200023, 9999, term_tok};
+        const std::uint32_t tr_rope[3] = {10u, 11u, 11u};
+        const std::int32_t tr_parent[3] = {-1, 0, 0};
+        if (!rt.prepare_host_step_for_test(0, tr_toks, 3u, 10u, 3u, 1u, tr_rope, true, false, 0u, tr_parent)) {
+            return fail("tree verify with side branch must fire on valid nodes");
+        }
+        rt.clear_staged_step(0);
     }
 
     if (!rt.shutdown().ok()) return fail("shutdown failed");

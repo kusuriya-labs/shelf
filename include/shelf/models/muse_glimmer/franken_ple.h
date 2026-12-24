@@ -169,7 +169,9 @@ public:
         bool has_tree_mask,
         bool abstain_triggered,
         hipStream_t stream,
-        const std::uint32_t* dev_row_sequence_slots = nullptr);
+        const std::uint32_t* dev_row_sequence_slots = nullptr,
+        const std::int32_t* dev_tree_row_parent = nullptr,
+        const std::uint32_t* dev_tree_has_mask = nullptr);
 
     bool prepare_host_step_for_test(
         int device_id,
@@ -181,7 +183,8 @@ public:
         const std::uint32_t* h_rope_positions,
         bool has_tree_mask,
         bool abstain_triggered,
-        std::uint32_t slot = 0u);
+        std::uint32_t slot = 0u,
+        const std::int32_t* h_tree_row_parent = nullptr);
 
     bool prepare_host_batch_step_for_test(
         int device_id,
@@ -284,6 +287,10 @@ private:
         std::vector<RecentEnt> recent_ents;
         std::vector<ChannelEvent> channel_events;
         std::uint32_t seq_len = 0u;
+        std::uint32_t last_tree_pos = 0u;
+        std::uint32_t last_tree_rows = 0u;
+        std::array<std::int32_t, kMaxVerifyRows> last_tree_toks{};
+        std::array<std::int32_t, kMaxVerifyRows> last_tree_parent{};
     };
     struct DeltaDeviceState {
         bf16_t* d_delta_w_out = nullptr;
@@ -368,7 +375,9 @@ private:
         const std::int32_t* ptr_toks,
         std::uint32_t n_toks,
         std::uint32_t base_pos,
-        std::vector<RecentEnt>& out_recent) const;
+        std::vector<RecentEnt>& out_recent,
+        const std::vector<ChannelEvent>* channels = nullptr,
+        std::vector<CompletedEnt>* out_completed = nullptr) const;
     void sync_tokens_for_step_locked(
         int device_id,
         const std::int32_t* h_toks,
@@ -387,6 +396,19 @@ private:
         std::uint32_t out_row_count,
         std::uint32_t& out_eval_rows,
         const std::uint32_t* out_slots = nullptr);
+    std::uint32_t eval_delta_ple_tree_locked(
+        DeltaDeviceState& ds,
+        std::uint32_t slot,
+        const std::int32_t* h_toks,
+        const std::int32_t* h_tree_parent,
+        std::uint32_t rows,
+        std::uint32_t first_pos,
+        std::uint32_t& out_eval_rows);
+    void reconcile_last_tree_branch_locked(
+        int device_id,
+        std::uint32_t slot,
+        std::uint32_t first_pos,
+        std::int32_t cur_root_tok);
     static std::uint32_t compute_primary_chain_rows(
         const std::uint32_t* h_rope_positions,
         std::uint32_t rows,

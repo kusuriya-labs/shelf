@@ -1204,7 +1204,9 @@ Status try_muse_glimmer_mcu(
             ple_has_tree,
             ple_abst,
             stream,
-            ctx.row_sequence_slots);
+            ctx.row_sequence_slots,
+            ctx.spec.tree_row_parent,
+            ctx.spec.tree_has_mask_dev);
         ple_guard.active = global_muse_franken_ple().has_prepared_step(device);
     }
 
