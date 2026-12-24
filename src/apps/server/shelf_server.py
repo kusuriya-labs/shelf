@@ -1055,7 +1055,12 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
                 qkw["sparse_prefill"] = bool(body["sparse_prefill"])
             if qkw:
                 applied["qsa"] = await compute.sidecar_v7("qsa_set", **qkw)
-        if "delta_ple_path" in body or "delta_ple_enabled" in body or "delta_ple_alpha" in body:
+        ple_keys = (
+            "delta_ple_path", "delta_ple_enabled", "delta_ple_alpha",
+            "semantic_l2_path", "semantic_l2_enabled", "semantic_l2_alpha",
+            "semantic_l2_tau_sim", "semantic_l2_tau_margin",
+        )
+        if any(k in body for k in ple_keys):
             pkw = {}
             if "delta_ple_path" in body and body["delta_ple_path"]:
                 pkw["delta_ple_path"] = str(body["delta_ple_path"])
@@ -1064,6 +1069,17 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
                 pkw["delta_ple_enabled"] = bool(body["delta_ple_enabled"])
             if "delta_ple_alpha" in body:
                 pkw["delta_ple_alpha"] = float(body["delta_ple_alpha"])
+            if "semantic_l2_path" in body and body["semantic_l2_path"]:
+                pkw["semantic_l2_path"] = str(body["semantic_l2_path"])
+                pkw.setdefault("semantic_l2_enabled", True)
+            if "semantic_l2_enabled" in body:
+                pkw["semantic_l2_enabled"] = bool(body["semantic_l2_enabled"])
+            if "semantic_l2_alpha" in body:
+                pkw["semantic_l2_alpha"] = float(body["semantic_l2_alpha"])
+            if "semantic_l2_tau_sim" in body:
+                pkw["semantic_l2_tau_sim"] = float(body["semantic_l2_tau_sim"])
+            if "semantic_l2_tau_margin" in body:
+                pkw["semantic_l2_tau_margin"] = float(body["semantic_l2_tau_margin"])
             if pkw:
                 applied["delta_ple"] = await compute.sidecar_v7("ple_set", **pkw)
         sv6_keys = ("weights_path", "loop_lora_path", "sleep_lora_path",

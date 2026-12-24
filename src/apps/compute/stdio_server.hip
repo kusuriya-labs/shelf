@@ -851,6 +851,25 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                             if (!ok_dev) continue;
                         }
                     }
+                    if (request.contains("semantic_l2_path") && request["semantic_l2_path"].is_string()) {
+                        const std::string sp = request["semantic_l2_path"].get<std::string>();
+                        if (!sp.empty()) {
+                            const std::string tok_path = runtime.config().model_dir + "/tokenizer.json";
+                            (void)ple.load_muse_vocab(tok_path);
+                            std::vector<int> ple_devs = runtime.config().devices;
+                            if (ple_devs.empty()) ple_devs.push_back(0);
+                            bool ok_dev = true;
+                            for (int d : ple_devs) {
+                                const auto st = ple.load_semantic_l2_file(sp, d);
+                                if (!st.ok()) {
+                                    emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                    ok_dev = false;
+                                    break;
+                                }
+                            }
+                            if (!ok_dev) continue;
+                        }
+                    }
                     auto pcfg = ple.config();
                     const std::string mode_s = request.value("mode", std::string{});
                     if (mode_s == "off") pcfg.mode = shelf::muse_glimmer::FrankenPleMode::Off;
@@ -861,6 +880,10 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     pcfg.abstain_gated = request.value("abstain_gated", pcfg.abstain_gated);
                     pcfg.delta_ple_enabled = request.value("delta_ple_enabled", pcfg.delta_ple_enabled);
                     pcfg.delta_ple_alpha = request.value("delta_ple_alpha", pcfg.delta_ple_alpha);
+                    pcfg.semantic_l2_enabled = request.value("semantic_l2_enabled", pcfg.semantic_l2_enabled);
+                    pcfg.semantic_l2_alpha = request.value("semantic_l2_alpha", pcfg.semantic_l2_alpha);
+                    pcfg.semantic_l2_tau_sim = request.value("semantic_l2_tau_sim", pcfg.semantic_l2_tau_sim);
+                    pcfg.semantic_l2_tau_margin = request.value("semantic_l2_tau_margin", pcfg.semantic_l2_tau_margin);
                     ple.set_config(pcfg);
                     emit_json(nlohmann::json{
                         {"event", "sidecar_v7"}, {"action", "ple_set"}, {"ok", true},
@@ -872,7 +895,26 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     emit_json(nlohmann::json{
                         {"event", "sidecar_v7"}, {"action", "ple_stats"}, {"ok", true},
                         {"l2_injections", ps.l2_injections}, {"l2_skipped", ps.l2_skipped},
-                        {"l1_lookups", ps.l1_lookups}, {"l1_hits", ps.l1_hits}});
+                        {"l1_lookups", ps.l1_lookups}, {"l1_hits", ps.l1_hits},
+                        {"sem_l2_lookups", ps.sem_l2_lookups},
+                        {"sem_l2_blocked_l1", ps.sem_l2_blocked_l1},
+                        {"sem_l2_blocked_unknown_entity", ps.sem_l2_blocked_unknown_entity},
+                        {"sem_l2_dispatches", ps.sem_l2_dispatches},
+                        {"feedback_events", ps.feedback_events}});
+                    continue;
+                }
+                if (action == "ple_feedback") {
+                    const auto fb = shelf::muse_glimmer::global_muse_franken_ple().drain_feedback(-1);
+                    nlohmann::json arr = nlohmann::json::array();
+                    for (const auto& e : fb) {
+                        arr.push_back(nlohmann::json{
+                            {"key_or_entry", e.key_or_entry},
+                            {"kind", e.kind},
+                            {"pos", e.pos}});
+                    }
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "ple_feedback"}, {"ok", true},
+                        {"entries", arr}});
                     continue;
                 }
                 if (action == "qsa_stats" || action == "status") {

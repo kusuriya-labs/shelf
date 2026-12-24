@@ -62,6 +62,23 @@ struct SfdpleV2Header {
 };
 static_assert(sizeof(SfdpleV2Header) == 64u);
 
+struct Sfl2mHeader {
+    char magic[8];
+    std::uint32_t version;
+    std::uint32_t hidden_size;
+    std::uint32_t query_dim;
+    std::uint32_t rank;
+    std::uint32_t num_clusters;
+    std::uint32_t num_entries;
+    std::uint32_t max_steps;
+    float default_alpha;
+    float tau_sim;
+    float tau_margin;
+    std::uint32_t flags;
+    std::uint32_t reserved[3];
+};
+static_assert(sizeof(Sfl2mHeader) == 64u);
+
 struct DeltaSlotView {
     std::uint64_t key_sig = 0u;
     float val_scale = 0.0f;
@@ -401,6 +418,320 @@ void muse_delta_ple_add_kernel(
     }
 }
 
+__global__ __launch_bounds__(256u)
+void muse_l2_semantic_inject_kernel(
+    bf16_t* hidden,
+    const bf16_t* w_q,
+    const bf16_t* w_out,
+    const std::int8_t* centroids_i8,
+    const float* centroids_sc,
+    const std::uint32_t* cluster_offsets,
+    const std::int8_t* keys_i8,
+    const float* keys_sc,
+    const std::uint32_t* num_steps_arr,
+    const std::int32_t* step_toks,
+    const std::int8_t* vals_i8,
+    const float* vals_sc,
+    std::int32_t* sem_state,
+    FeedbackEntry* feedback_ring,
+    std::uint32_t* feedback_head,
+    std::uint32_t query_dim,
+    std::uint32_t rank,
+    std::uint32_t num_clusters,
+    std::uint32_t num_entries,
+    std::uint32_t max_steps,
+    float tau_sim,
+    float tau_margin,
+    float alpha,
+    std::int32_t last_tok_id,
+    std::uint32_t row_pos,
+    std::uint32_t reset_state,
+    std::uint32_t row_idx) {
+    const std::uint32_t tid = threadIdx.x;
+    if (num_entries == 0u || query_dim == 0u || query_dim > kSemL2MaxQueryDim ||
+        rank == 0u || rank > kSemL2MaxRank || max_steps == 0u || max_steps > kSemL2MaxSteps) {
+        return;
+    }
+    bf16_t* h_row = hidden + static_cast<std::size_t>(row_idx) * kFrankenHiddenDim;
+    __shared__ float s_q[kSemL2MaxQueryDim];
+    __shared__ float s_v[kSemL2MaxRank];
+    __shared__ float s_red[256];
+    __shared__ float s_best_s[256];
+    __shared__ std::int32_t s_best_e[256];
+    __shared__ float s_sec_s[256];
+    __shared__ float s_c_sim[kSemL2MaxClusters];
+    __shared__ float s_rms_h;
+    __shared__ float s_scale;
+    __shared__ std::int32_t s_chosen_e;
+    __shared__ std::uint32_t s_chosen_step;
+    __shared__ std::int32_t s_need_search;
+    __shared__ std::uint32_t s_c0;
+    __shared__ std::uint32_t s_c1;
+
+    if (tid == 0u) {
+        if (reset_state != 0u) {
+            sem_state[0] = -1;
+            sem_state[1] = 0;
+            sem_state[2] = -1;
+        }
+        s_chosen_e = -1;
+        s_chosen_step = 0u;
+        s_need_search = 0;
+        const std::int32_t act_e = sem_state[0];
+        const std::int32_t act_st = sem_state[1];
+        const std::int32_t done_e = sem_state[2];
+        if (act_e >= 0 && static_cast<std::uint32_t>(act_e) < num_entries) {
+            const std::uint32_t ns = num_steps_arr[act_e];
+            if (act_st > 0 && static_cast<std::uint32_t>(act_st) < ns) {
+                const std::int32_t exp_tok =
+                    step_toks[static_cast<std::size_t>(act_e) * max_steps + static_cast<std::uint32_t>(act_st - 1)];
+                if (exp_tok == last_tok_id) {
+                    s_chosen_e = act_e;
+                    s_chosen_step = static_cast<std::uint32_t>(act_st);
+                    if (static_cast<std::uint32_t>(act_st + 1) >= ns) {
+                        sem_state[0] = -1;
+                        sem_state[1] = 0;
+                        sem_state[2] = act_e;
+                    } else {
+                        sem_state[1] = act_st + 1;
+                    }
+                } else {
+                    sem_state[0] = -1;
+                    sem_state[1] = 0;
+                    sem_state[2] = act_e;
+                }
+            } else {
+                sem_state[0] = -1;
+                sem_state[1] = 0;
+                sem_state[2] = act_e;
+            }
+        } else if (done_e < 0) {
+            s_need_search = 1;
+        }
+    }
+    __syncthreads();
+
+    if (s_chosen_e < 0 && s_need_search == 0) {
+        return;
+    }
+
+    float h_ss = 0.0f;
+    for (std::uint32_t o = tid; o < kFrankenHiddenDim; o += 256u) {
+        const float hv = bf16_to_f32_ple(h_row[o]);
+        h_ss += hv * hv;
+    }
+    s_red[tid] = h_ss;
+    __syncthreads();
+    for (std::uint32_t off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] += s_red[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        s_rms_h = sqrtf(s_red[0] / static_cast<float>(kFrankenHiddenDim) + 1e-6f);
+    }
+    __syncthreads();
+
+    if (s_need_search != 0) {
+        const float inv_rms = 1.0f / s_rms_h;
+        if (tid < query_dim) {
+            const bf16_t* qrow = w_q + static_cast<std::size_t>(tid) * kFrankenHiddenDim;
+            float acc = 0.0f;
+            for (std::uint32_t i = 0u; i < kFrankenHiddenDim; ++i) {
+                acc += (bf16_to_f32_ple(h_row[i]) * inv_rms) * bf16_to_f32_ple(qrow[i]);
+            }
+            s_q[tid] = acc;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float q_ss = 0.0f;
+            for (std::uint32_t d = 0u; d < query_dim; ++d) q_ss += s_q[d] * s_q[d];
+            const float inv_qn = rsqrtf(q_ss + 1e-8f);
+            for (std::uint32_t d = 0u; d < query_dim; ++d) s_q[d] *= inv_qn;
+        }
+        __syncthreads();
+
+        const std::uint32_t nc = min(num_clusters, kSemL2MaxClusters);
+        if (nc > 1u) {
+            if (tid < nc) {
+                const std::int8_t* crow = centroids_i8 + static_cast<std::size_t>(tid) * query_dim;
+                const float csc = centroids_sc[tid];
+                float dot = 0.0f;
+                float css = 0.0f;
+                for (std::uint32_t d = 0u; d < query_dim; ++d) {
+                    const float cv = static_cast<float>(crow[d]) * csc;
+                    dot += s_q[d] * cv;
+                    css += cv * cv;
+                }
+                s_c_sim[tid] = (css > 1e-10f) ? (dot * rsqrtf(css + 1e-8f)) : -2.0f;
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                float b0 = -1e9f;
+                float b1 = -1e9f;
+                std::uint32_t i0 = 0u;
+                std::uint32_t i1 = 0u;
+                for (std::uint32_t c = 0u; c < nc; ++c) {
+                    const float sv = s_c_sim[c];
+                    if (sv > b0) {
+                        b1 = b0;
+                        i1 = i0;
+                        b0 = sv;
+                        i0 = c;
+                    } else if (sv > b1) {
+                        b1 = sv;
+                        i1 = c;
+                    }
+                }
+                s_c0 = i0;
+                s_c1 = i1;
+            }
+            __syncthreads();
+        } else if (tid == 0u) {
+            s_c0 = 0u;
+            s_c1 = 0u;
+        }
+        __syncthreads();
+
+        float my_b0 = -1e9f;
+        std::int32_t my_e0 = -1;
+        float my_b1 = -1e9f;
+        float my_sum = 0.0f;
+
+        const std::uint32_t probe_cnt = (nc > 1u && s_c1 != s_c0) ? 2u : 1u;
+        for (std::uint32_t pi = 0u; pi < probe_cnt; ++pi) {
+            const std::uint32_t cid = (pi == 0u) ? s_c0 : s_c1;
+            const std::uint32_t beg = cluster_offsets[cid];
+            const std::uint32_t end = cluster_offsets[cid + 1u];
+            for (std::uint32_t e = beg + tid; e < end; e += 256u) {
+                const std::int8_t* krow = keys_i8 + static_cast<std::size_t>(e) * query_dim;
+                const float ksc = keys_sc[e];
+                float dot = 0.0f;
+                float kss = 0.0f;
+                for (std::uint32_t d = 0u; d < query_dim; ++d) {
+                    const float kv = static_cast<float>(krow[d]) * ksc;
+                    dot += s_q[d] * kv;
+                    kss += kv * kv;
+                }
+                const float sim = (kss > 1e-10f) ? (dot * rsqrtf(kss + 1e-8f)) : -2.0f;
+                my_sum += sim;
+                if (sim > my_b0) {
+                    my_b1 = my_b0;
+                    my_b0 = sim;
+                    my_e0 = static_cast<std::int32_t>(e);
+                } else if (sim > my_b1) {
+                    my_b1 = sim;
+                }
+            }
+        }
+        s_best_s[tid] = my_b0;
+        s_best_e[tid] = my_e0;
+        s_sec_s[tid] = my_b1;
+        s_red[tid] = my_sum;
+        __syncthreads();
+
+        if (tid == 0u) {
+            float g_b0 = -1e9f;
+            std::int32_t g_e0 = -1;
+            float g_b1 = -1e9f;
+            float g_sum = 0.0f;
+            for (std::uint32_t t = 0u; t < 256u; ++t) {
+                g_sum += s_red[t];
+                const float bs = s_best_s[t];
+                const std::int32_t be = s_best_e[t];
+                const float ss = s_sec_s[t];
+                if (be >= 0) {
+                    if (bs > g_b0) {
+                        g_b1 = fmaxf(g_b0, ss);
+                        g_b0 = bs;
+                        g_e0 = be;
+                    } else if (bs > g_b1) {
+                        g_b1 = bs;
+                    }
+                    if (ss > g_b1 && be != g_e0) {
+                        g_b1 = ss;
+                    }
+                }
+            }
+            std::uint32_t total_probed = 0u;
+            for (std::uint32_t pi = 0u; pi < probe_cnt; ++pi) {
+                const std::uint32_t cid = (pi == 0u) ? s_c0 : s_c1;
+                total_probed += (cluster_offsets[cid + 1u] - cluster_offsets[cid]);
+            }
+            const float bg_mean = (total_probed > 1u)
+                ? ((g_sum - g_b0) / static_cast<float>(total_probed - 1u))
+                : 0.0f;
+            const float margin_bg = g_b0 - bg_mean;
+            const float margin_top2 = (total_probed > 1u) ? (g_b0 - g_b1) : 1.0f;
+            if (g_e0 >= 0 && g_b0 >= tau_sim && margin_bg >= tau_margin && margin_top2 >= 0.06f) {
+                s_chosen_e = g_e0;
+                s_chosen_step = 0u;
+                const std::uint32_t ns = num_steps_arr[g_e0];
+                if (ns > 1u) {
+                    sem_state[0] = g_e0;
+                    sem_state[1] = 1;
+                } else {
+                    sem_state[0] = -1;
+                    sem_state[1] = 0;
+                    sem_state[2] = g_e0;
+                }
+                sem_state[3] += 1;
+                if (feedback_ring != nullptr && feedback_head != nullptr) {
+                    const std::uint32_t idx = atomicAdd(feedback_head, 1u) % kFeedbackRingCap;
+                    feedback_ring[idx].key_or_entry = static_cast<std::uint64_t>(g_e0);
+                    feedback_ring[idx].kind = 1u;
+                    feedback_ring[idx].pos = row_pos;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (s_chosen_e < 0) return;
+
+    const std::size_t val_step_idx =
+        static_cast<std::size_t>(s_chosen_e) * max_steps + s_chosen_step;
+    const std::int8_t* vrow = vals_i8 + val_step_idx * rank;
+    const float vsc = vals_sc[val_step_idx];
+    for (std::uint32_t r = tid; r < rank; r += 256u) {
+        s_v[r] = static_cast<float>(vrow[r]) * vsc;
+    }
+    __syncthreads();
+
+    float d_ss = 0.0f;
+    for (std::uint32_t o = tid; o < kFrankenHiddenDim; o += 256u) {
+        const bf16_t* wrow = w_out + static_cast<std::size_t>(o) * rank;
+        float acc = 0.0f;
+        #pragma unroll 4
+        for (std::uint32_t r = 0u; r < rank; ++r) {
+            acc += bf16_to_f32_ple(wrow[r]) * s_v[r];
+        }
+        d_ss += acc * acc;
+    }
+    s_red[tid] = d_ss;
+    __syncthreads();
+    for (std::uint32_t off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] += s_red[tid + off];
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        const float rms_d = sqrtf(s_red[0] / static_cast<float>(kFrankenHiddenDim) + 1e-6f);
+        s_scale = alpha * (s_rms_h / fmaxf(rms_d, 1e-6f));
+    }
+    __syncthreads();
+
+    const float eff = s_scale;
+    for (std::uint32_t o = tid; o < kFrankenHiddenDim; o += 256u) {
+        const bf16_t* wrow = w_out + static_cast<std::size_t>(o) * rank;
+        float acc = 0.0f;
+        #pragma unroll 4
+        for (std::uint32_t r = 0u; r < rank; ++r) {
+            acc += bf16_to_f32_ple(wrow[r]) * s_v[r];
+        }
+        const float out = bf16_to_f32_ple(h_row[o]) + eff * acc;
+        h_row[o] = f32_to_bf16_ple(out);
+    }
+}
+
 }
 
 Status CausalUtf8SuffixBridge::load_tokenizers(
@@ -580,6 +911,11 @@ bool FrankenPleRuntime::delta_loaded_locked() const noexcept {
     return delta_is_v2_ ? (delta_table_bytes_ != nullptr) : !host_delta_slots_.empty();
 }
 
+bool FrankenPleRuntime::sem_l2_loaded_locked() const noexcept {
+    return sem_num_entries_ > 0u && sem_query_dim_ > 0u && sem_rank_ > 0u &&
+           !host_sem_w_q_.empty() && !host_sem_w_out_.empty();
+}
+
 void FrankenPleRuntime::close_delta_mmap_locked() noexcept {
     if (delta_mmap_ptr_ != nullptr && delta_mmap_size_ > 0u) {
         (void)::munmap(delta_mmap_ptr_, delta_mmap_size_);
@@ -589,12 +925,242 @@ void FrankenPleRuntime::close_delta_mmap_locked() noexcept {
     delta_table_bytes_ = nullptr;
 }
 
+void FrankenPleRuntime::close_sem_mmap_locked() noexcept {
+    if (sem_mmap_ptr_ != nullptr && sem_mmap_size_ > 0u) {
+        (void)::munmap(sem_mmap_ptr_, sem_mmap_size_);
+    }
+    sem_mmap_ptr_ = nullptr;
+    sem_mmap_size_ = 0u;
+}
+
 void FrankenPleRuntime::update_active_locked() {
     const bool l2_ok = (cfg_.mode != FrankenPleMode::Off && cfg_.alpha != 0.0f &&
                         donor_table_ != nullptr && bridge_.loaded() && d_w_val_ != nullptr);
     const bool l1_ok = (cfg_.delta_ple_enabled && cfg_.delta_ple_alpha != 0.0f &&
                         delta_loaded_locked());
-    active_flag_.store(l2_ok || l1_ok, std::memory_order_release);
+    const bool sem_ok = (cfg_.semantic_l2_enabled && cfg_.semantic_l2_alpha != 0.0f &&
+                         sem_l2_loaded_locked());
+    active_flag_.store(l2_ok || l1_ok || sem_ok, std::memory_order_release);
+}
+
+void FrankenPleRuntime::free_sem_l2_device_locked(DeltaDeviceState& ds, hipError_t& first) noexcept {
+    auto fp = [&](auto*& p) {
+        if (p != nullptr) {
+            const hipError_t e = hipFree(p);
+            if (first == hipSuccess && e != hipSuccess) first = e;
+            p = nullptr;
+        }
+    };
+    fp(ds.d_sem_w_q);
+    fp(ds.d_sem_w_out);
+    fp(ds.d_sem_centroids_i8);
+    fp(ds.d_sem_centroids_sc);
+    fp(ds.d_sem_cluster_offsets);
+    fp(ds.d_sem_keys_i8);
+    fp(ds.d_sem_keys_sc);
+    fp(ds.d_sem_num_steps);
+    fp(ds.d_sem_step_toks);
+    fp(ds.d_sem_vals_i8);
+    fp(ds.d_sem_vals_sc);
+    fp(ds.d_sem_state);
+    fp(ds.d_feedback_ring);
+    fp(ds.d_feedback_head);
+    ds.d_sem_w_q_elems = 0u;
+    ds.d_sem_w_out_elems = 0u;
+    ds.d_sem_entries_cap = 0u;
+    ds.d_sem_clusters_cap = 0u;
+    ds.d_sem_rank_cap = 0u;
+    ds.d_sem_qdim_cap = 0u;
+    ds.d_sem_steps_cap = 0u;
+}
+
+Status FrankenPleRuntime::ensure_sem_l2_device_locked(int device_id) {
+    if (!sem_l2_loaded_locked()) return Status::make_ok();
+    if (device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return Status::invalid_argument("franken_ple: invalid device_id", __FILE__, __LINE__);
+    }
+    auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
+    const bool ok_shape =
+        ds.d_sem_w_q != nullptr && ds.d_sem_w_out != nullptr && ds.d_sem_state != nullptr &&
+        ds.d_sem_w_q_elems == host_sem_w_q_.size() &&
+        ds.d_sem_w_out_elems == host_sem_w_out_.size() &&
+        ds.d_sem_entries_cap == sem_num_entries_ &&
+        ds.d_sem_clusters_cap == sem_num_clusters_ &&
+        ds.d_sem_rank_cap == sem_rank_ &&
+        ds.d_sem_qdim_cap == sem_query_dim_ &&
+        ds.d_sem_steps_cap == sem_max_steps_;
+    if (ok_shape) return Status::make_ok();
+
+    auto dg = gpu::ScopedDevice::create(device_id);
+    if (!dg.ok()) return dg.status();
+    hipError_t first_free = hipSuccess;
+    free_sem_l2_device_locked(ds, first_free);
+
+    const std::int32_t init_state[4] = {-1, 0, -1, 0};
+    const std::uint32_t init_head = 0u;
+    bool ok =
+        hipMalloc(&ds.d_sem_w_q, host_sem_w_q_.size() * sizeof(bf16_t)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_w_out, host_sem_w_out_.size() * sizeof(bf16_t)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_centroids_i8, host_sem_centroids_i8_.size() * sizeof(std::int8_t)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_centroids_sc, host_sem_centroids_sc_.size() * sizeof(float)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_cluster_offsets, host_sem_cluster_offsets_.size() * sizeof(std::uint32_t)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_keys_i8, host_sem_keys_i8_.size() * sizeof(std::int8_t)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_keys_sc, host_sem_keys_sc_.size() * sizeof(float)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_num_steps, host_sem_num_steps_.size() * sizeof(std::uint32_t)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_step_toks, host_sem_step_toks_.size() * sizeof(std::int32_t)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_vals_i8, host_sem_vals_i8_.size() * sizeof(std::int8_t)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_vals_sc, host_sem_vals_sc_.size() * sizeof(float)) == hipSuccess &&
+        hipMalloc(&ds.d_sem_state, 4u * sizeof(std::int32_t)) == hipSuccess &&
+        hipMalloc(&ds.d_feedback_ring, kFeedbackRingCap * sizeof(FeedbackEntry)) == hipSuccess &&
+        hipMalloc(&ds.d_feedback_head, sizeof(std::uint32_t)) == hipSuccess &&
+        hipMemcpy(ds.d_sem_w_q, host_sem_w_q_.data(), host_sem_w_q_.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_w_out, host_sem_w_out_.data(), host_sem_w_out_.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_centroids_i8, host_sem_centroids_i8_.data(), host_sem_centroids_i8_.size() * sizeof(std::int8_t), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_centroids_sc, host_sem_centroids_sc_.data(), host_sem_centroids_sc_.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_cluster_offsets, host_sem_cluster_offsets_.data(), host_sem_cluster_offsets_.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_keys_i8, host_sem_keys_i8_.data(), host_sem_keys_i8_.size() * sizeof(std::int8_t), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_keys_sc, host_sem_keys_sc_.data(), host_sem_keys_sc_.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_num_steps, host_sem_num_steps_.data(), host_sem_num_steps_.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_step_toks, host_sem_step_toks_.data(), host_sem_step_toks_.size() * sizeof(std::int32_t), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_vals_i8, host_sem_vals_i8_.data(), host_sem_vals_i8_.size() * sizeof(std::int8_t), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_vals_sc, host_sem_vals_sc_.data(), host_sem_vals_sc_.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(ds.d_sem_state, init_state, sizeof(init_state), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemset(ds.d_feedback_ring, 0, kFeedbackRingCap * sizeof(FeedbackEntry)) == hipSuccess &&
+        hipMemcpy(ds.d_feedback_head, &init_head, sizeof(init_head), hipMemcpyHostToDevice) == hipSuccess;
+    if (!ok) {
+        hipError_t tmp_e = hipSuccess;
+        free_sem_l2_device_locked(ds, tmp_e);
+        return Status::hip_error("franken_ple: semantic_l2 upload failed", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    ds.d_sem_w_q_elems = host_sem_w_q_.size();
+    ds.d_sem_w_out_elems = host_sem_w_out_.size();
+    ds.d_sem_entries_cap = sem_num_entries_;
+    ds.d_sem_clusters_cap = sem_num_clusters_;
+    ds.d_sem_rank_cap = sem_rank_;
+    ds.d_sem_qdim_cap = sem_query_dim_;
+    ds.d_sem_steps_cap = sem_max_steps_;
+    ds.sem_reset_pending = true;
+    return Status::make_ok();
+}
+
+void FrankenPleRuntime::record_host_feedback_locked(
+    std::uint64_t key_or_entry,
+    std::uint32_t kind,
+    std::uint32_t pos) {
+    stats_.feedback_events += 1u;
+    if (host_feedback_.size() >= kFeedbackRingCap) {
+        host_feedback_.erase(host_feedback_.begin());
+    }
+    host_feedback_.push_back(FeedbackEntry{key_or_entry, kind, pos});
+}
+
+bool FrankenPleRuntime::detect_unknown_identifier_locked(
+    const std::int32_t* toks,
+    std::size_t count) const noexcept {
+    if (!vocab_loaded_ || toks == nullptr || count == 0u) return false;
+    const std::size_t start = (count > 32u) ? (count - 32u) : 0u;
+    std::string txt;
+    txt.reserve(256u);
+    for (std::size_t i = start; i < count; ++i) {
+        const std::int32_t tid = toks[i];
+        if (tid < 0 || static_cast<std::size_t>(tid) + 1u >= vocab_offsets_.size()) continue;
+        if (vocab_is_special_[static_cast<std::size_t>(tid)] != 0u) {
+            txt.push_back(' ');
+            continue;
+        }
+        const std::uint32_t b = vocab_offsets_[static_cast<std::size_t>(tid)];
+        const std::uint32_t e = vocab_offsets_[static_cast<std::size_t>(tid) + 1u];
+        txt.append(reinterpret_cast<const char*>(vocab_blob_.data() + b), e - b);
+    }
+    auto is_ascii_alpha = [](unsigned char c) noexcept {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    };
+    auto is_ascii_upper = [](unsigned char c) noexcept {
+        return c >= 'A' && c <= 'Z';
+    };
+    auto is_ascii_lower = [](unsigned char c) noexcept {
+        return c >= 'a' && c <= 'z';
+    };
+    auto is_ascii_digit = [](unsigned char c) noexcept {
+        return c >= '0' && c <= '9';
+    };
+    auto is_katakana_at = [&](std::size_t idx) noexcept -> bool {
+        if (idx + 2u >= txt.size()) return false;
+        const auto b0 = static_cast<unsigned char>(txt[idx]);
+        const auto b1 = static_cast<unsigned char>(txt[idx + 1u]);
+        const auto b2 = static_cast<unsigned char>(txt[idx + 2u]);
+        if (b0 != 0xE3u) return false;
+        const std::uint32_t cp = ((b0 & 0x0Fu) << 12u) | ((b1 & 0x3Fu) << 6u) | (b2 & 0x3Fu);
+        return (cp >= 0x30A1u && cp <= 0x30FAu) || cp == 0x30FCu;
+    };
+
+    const std::size_t n = txt.size();
+    std::size_t i = 0u;
+    while (i < n) {
+        const auto c = static_cast<unsigned char>(txt[i]);
+        if (is_ascii_alpha(c)) {
+            std::size_t j = i;
+            std::uint32_t lead_alpha = 0u;
+            bool has_upper = false;
+            bool has_lower = false;
+            while (j < n && is_ascii_alpha(static_cast<unsigned char>(txt[j]))) {
+                has_upper = has_upper || is_ascii_upper(static_cast<unsigned char>(txt[j]));
+                has_lower = has_lower || is_ascii_lower(static_cast<unsigned char>(txt[j]));
+                ++lead_alpha;
+                ++j;
+            }
+            if (j < n && (txt[j] == '-' || txt[j] == '_')) {
+                std::size_t k = j + 1u;
+                bool has_dig = false;
+                while (k < n) {
+                    const auto ck = static_cast<unsigned char>(txt[k]);
+                    if (is_ascii_digit(ck)) {
+                        has_dig = true;
+                        ++k;
+                    } else if (is_ascii_alpha(ck)) {
+                        ++k;
+                    } else {
+                        break;
+                    }
+                }
+                if (has_dig && ((has_upper && has_lower && lead_alpha >= 3u) || (!has_upper && lead_alpha >= 4u))) {
+                    return true;
+                }
+                i = k;
+                continue;
+            }
+            if (j < n && is_ascii_digit(static_cast<unsigned char>(txt[j]))) {
+                std::size_t k = j;
+                while (k < n && is_ascii_digit(static_cast<unsigned char>(txt[k]))) ++k;
+                if (is_ascii_upper(static_cast<unsigned char>(txt[i])) && has_lower && lead_alpha >= 3u) {
+                    return true;
+                }
+                i = k;
+                continue;
+            }
+            i = j;
+            continue;
+        }
+        if (is_katakana_at(i)) {
+            std::size_t j = i;
+            std::uint32_t kcnt = 0u;
+            while (j < n && is_katakana_at(j)) {
+                ++kcnt;
+                j += 3u;
+            }
+            if (kcnt >= 2u && j < n) {
+                std::size_t k = j;
+                if (txt[k] == '-' || txt[k] == '_') ++k;
+                if (k < n && is_ascii_digit(static_cast<unsigned char>(txt[k]))) {
+                    return true;
+                }
+            }
+            i = j;
+            continue;
+        }
+        ++i;
+    }
+    return false;
 }
 
 Status FrankenPleRuntime::ensure_delta_device_locked(int device_id) {
@@ -643,9 +1209,14 @@ Status FrankenPleRuntime::ensure_delta_device_locked(int device_id) {
             static_cast<std::size_t>(kMaxVerifyRows) * kDeltaPleMaxAttrCands * kDeltaPleMaxGateDim * sizeof(float);
         ok = ok && (hipMalloc(&ds.d_delta_key, key_bytes) == hipSuccess);
     }
+    if (ok && ds.d_mip2_presence == nullptr) {
+        ok = ok && (hipMalloc(&ds.d_mip2_presence, kMip2PresenceWords * sizeof(std::uint32_t)) == hipSuccess);
+    }
     if (ok) {
         ok = ok && (hipMemcpy(ds.d_delta_w_out, host_delta_w_out_.data(),
                               need_w_elems * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess);
+        ok = ok && (hipMemcpy(ds.d_mip2_presence, host_mip2_presence_.data(),
+                              kMip2PresenceWords * sizeof(std::uint32_t), hipMemcpyHostToDevice) == hipSuccess);
     }
     if (ok && need_g_elems > 0u) {
         ok = ok && (hipMemcpy(ds.d_delta_w_gate, host_delta_w_gate_.data(),
@@ -818,6 +1389,15 @@ Status FrankenPleRuntime::load_delta_ple_file(const std::string& sfdple_path, in
         delta_slot_stride_ = slot_stride;
         delta_gate_tau_ = hdr.gate_tau;
         delta_is_v2_ = true;
+        host_mip2_presence_.fill(0u);
+        for (std::uint64_t si = 0u; si < hdr.num_slots; ++si) {
+            std::uint64_t ks = 0u;
+            std::memcpy(&ks, delta_table_bytes_ + static_cast<std::size_t>(si) * slot_stride, sizeof(ks));
+            if (ks != 0u) {
+                const std::uint32_t bit = static_cast<std::uint32_t>(ks % (kMip2PresenceWords * 32u));
+                host_mip2_presence_[bit >> 5u] |= (1u << (bit & 31u));
+            }
+        }
         cfg_.delta_ple_alpha = hdr.default_alpha;
         for (std::size_t d = 0u; d < kMaxDevices; ++d) {
             auto& ds = delta_devs_[d];
@@ -906,6 +1486,204 @@ Status FrankenPleRuntime::load_delta_ple_file(const std::string& sfdple_path, in
     return Status::make_ok();
 }
 
+Status FrankenPleRuntime::load_muse_vocab(const std::string& muse_tokenizer_json) {
+    std::ifstream fm(muse_tokenizer_json);
+    if (!fm) {
+        return Status::invalid_argument("franken_ple: cannot open muse tokenizer.json", __FILE__, __LINE__);
+    }
+    nlohmann::json jm;
+    try {
+        fm >> jm;
+    } catch (const std::exception&) {
+        return Status::invalid_argument("franken_ple: tokenizer json parse failed", __FILE__, __LINE__);
+    }
+    const auto inv = build_gpt2_unicode_to_byte();
+    const auto& mv = jm.at("model").at("vocab");
+    std::uint32_t max_mid = 0u;
+    for (auto it = mv.begin(); it != mv.end(); ++it) {
+        max_mid = std::max(max_mid, it.value().get<std::uint32_t>());
+    }
+    if (jm.contains("added_tokens") && jm["added_tokens"].is_array()) {
+        for (const auto& at : jm["added_tokens"]) {
+            if (at.contains("id")) max_mid = std::max(max_mid, at["id"].get<std::uint32_t>());
+        }
+    }
+    const std::size_t m_vocab = static_cast<std::size_t>(max_mid) + 1u;
+    std::vector<std::string> m_bytes(m_vocab);
+    std::vector<std::uint8_t> is_spec(m_vocab, 0u);
+    for (auto it = mv.begin(); it != mv.end(); ++it) {
+        const std::uint32_t id = it.value().get<std::uint32_t>();
+        m_bytes[id] = decode_bytelevel_token(it.key(), inv);
+    }
+    if (jm.contains("added_tokens") && jm["added_tokens"].is_array()) {
+        for (const auto& at : jm["added_tokens"]) {
+            if (!at.contains("id")) continue;
+            const std::uint32_t id = at["id"].get<std::uint32_t>();
+            if (id < m_vocab) {
+                is_spec[id] = at.value("special", true) ? 1u : 0u;
+                if (!is_spec[id] && at.contains("content") && at["content"].is_string()) {
+                    m_bytes[id] = at["content"].get<std::string>();
+                }
+            }
+        }
+    }
+    std::vector<std::uint8_t> blob;
+    std::vector<std::uint32_t> offs(m_vocab + 1u, 0u);
+    for (std::size_t i = 0u; i < m_vocab; ++i) {
+        offs[i] = static_cast<std::uint32_t>(blob.size());
+        blob.insert(blob.end(), m_bytes[i].begin(), m_bytes[i].end());
+    }
+    offs[m_vocab] = static_cast<std::uint32_t>(blob.size());
+    std::lock_guard<std::mutex> lk(mu_);
+    vocab_blob_ = std::move(blob);
+    vocab_offsets_ = std::move(offs);
+    vocab_is_special_ = std::move(is_spec);
+    vocab_loaded_ = true;
+    return Status::make_ok();
+}
+
+Status FrankenPleRuntime::load_semantic_l2_file(const std::string& sfl2m_path, int device_id) {
+    const int fd = ::open(sfl2m_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return Status::invalid_argument("franken_ple: cannot open .sfl2m file", __FILE__, __LINE__);
+    }
+    struct stat st_buf{};
+    if (::fstat(fd, &st_buf) != 0 || st_buf.st_size < static_cast<off_t>(sizeof(Sfl2mHeader))) {
+        ::close(fd);
+        return Status::invalid_argument("franken_ple: invalid .sfl2m file size", __FILE__, __LINE__);
+    }
+    const std::size_t file_size = static_cast<std::size_t>(st_buf.st_size);
+    void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        return Status::invalid_argument("franken_ple: mmap failed for SFL2M001", __FILE__, __LINE__);
+    }
+    Sfl2mHeader hdr{};
+    std::memcpy(&hdr, mapped, sizeof(hdr));
+    if (std::memcmp(hdr.magic, "SFL2M001", 8u) != 0 || hdr.version != 1u ||
+        hdr.hidden_size != kFrankenHiddenDim ||
+        hdr.query_dim == 0u || hdr.query_dim > kSemL2MaxQueryDim ||
+        hdr.rank == 0u || hdr.rank > kSemL2MaxRank ||
+        hdr.num_clusters == 0u || hdr.num_clusters > kSemL2MaxClusters ||
+        hdr.num_entries == 0u || hdr.num_entries > 65536u ||
+        hdr.max_steps == 0u || hdr.max_steps > kSemL2MaxSteps) {
+        (void)::munmap(mapped, file_size);
+        return Status::invalid_argument("franken_ple: invalid SFL2M001 header", __FILE__, __LINE__);
+    }
+
+    const std::size_t wq_elems = static_cast<std::size_t>(hdr.query_dim) * kFrankenHiddenDim;
+    const std::size_t wo_elems = static_cast<std::size_t>(kFrankenHiddenDim) * hdr.rank;
+    const std::size_t ci8_elems = static_cast<std::size_t>(hdr.num_clusters) * hdr.query_dim;
+    const std::size_t csc_elems = static_cast<std::size_t>(hdr.num_clusters);
+    const std::size_t coff_elems = static_cast<std::size_t>(hdr.num_clusters) + 1u;
+    const std::size_t ki8_elems = static_cast<std::size_t>(hdr.num_entries) * hdr.query_dim;
+    const std::size_t ksc_elems = static_cast<std::size_t>(hdr.num_entries);
+    const std::size_t nst_elems = static_cast<std::size_t>(hdr.num_entries);
+    const std::size_t stk_elems = static_cast<std::size_t>(hdr.num_entries) * hdr.max_steps;
+    const std::size_t vi8_elems = stk_elems * hdr.rank;
+    const std::size_t vsc_elems = stk_elems;
+
+    const std::size_t need_bytes =
+        sizeof(Sfl2mHeader) +
+        wq_elems * sizeof(bf16_t) +
+        wo_elems * sizeof(bf16_t) +
+        ci8_elems * sizeof(std::int8_t) +
+        csc_elems * sizeof(float) +
+        coff_elems * sizeof(std::uint32_t) +
+        ki8_elems * sizeof(std::int8_t) +
+        ksc_elems * sizeof(float) +
+        nst_elems * sizeof(std::uint32_t) +
+        stk_elems * sizeof(std::int32_t) +
+        vi8_elems * sizeof(std::int8_t) +
+        vsc_elems * sizeof(float);
+    if (file_size < need_bytes) {
+        (void)::munmap(mapped, file_size);
+        return Status::invalid_argument("franken_ple: truncated SFL2M001 payload", __FILE__, __LINE__);
+    }
+
+    const auto* cur = static_cast<const std::uint8_t*>(mapped) + sizeof(Sfl2mHeader);
+    auto take = [&](auto& vec, std::size_t count) {
+        vec.resize(count);
+        const std::size_t nb = count * sizeof(vec[0]);
+        std::memcpy(vec.data(), cur, nb);
+        cur += nb;
+    };
+
+    std::vector<bf16_t> wq, wo;
+    std::vector<std::int8_t> ci8, ki8, vi8;
+    std::vector<float> csc, ksc, vsc;
+    std::vector<std::uint32_t> coff, nst;
+    std::vector<std::int32_t> stk;
+    take(wq, wq_elems);
+    take(wo, wo_elems);
+    take(ci8, ci8_elems);
+    take(csc, csc_elems);
+    take(coff, coff_elems);
+    take(ki8, ki8_elems);
+    take(ksc, ksc_elems);
+    take(nst, nst_elems);
+    take(stk, stk_elems);
+    take(vi8, vi8_elems);
+    take(vsc, vsc_elems);
+
+    if (coff.front() != 0u || coff.back() != hdr.num_entries) {
+        (void)::munmap(mapped, file_size);
+        return Status::invalid_argument("franken_ple: invalid SFL2M001 cluster_offsets", __FILE__, __LINE__);
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    close_sem_mmap_locked();
+    sem_mmap_ptr_ = mapped;
+    sem_mmap_size_ = file_size;
+    sem_query_dim_ = hdr.query_dim;
+    sem_rank_ = hdr.rank;
+    sem_num_clusters_ = hdr.num_clusters;
+    sem_num_entries_ = hdr.num_entries;
+    sem_max_steps_ = hdr.max_steps;
+    sem_tau_sim_ = hdr.tau_sim;
+    sem_tau_margin_ = hdr.tau_margin;
+    host_sem_w_q_ = std::move(wq);
+    host_sem_w_out_ = std::move(wo);
+    host_sem_centroids_i8_ = std::move(ci8);
+    host_sem_centroids_sc_ = std::move(csc);
+    host_sem_cluster_offsets_ = std::move(coff);
+    host_sem_keys_i8_ = std::move(ki8);
+    host_sem_keys_sc_ = std::move(ksc);
+    host_sem_num_steps_ = std::move(nst);
+    host_sem_step_toks_ = std::move(stk);
+    host_sem_vals_i8_ = std::move(vi8);
+    host_sem_vals_sc_ = std::move(vsc);
+    cfg_.semantic_l2_alpha = hdr.default_alpha;
+
+    for (std::size_t d = 0u; d < kMaxDevices; ++d) {
+        auto& ds = delta_devs_[d];
+        ds.sem_reset_pending = true;
+        if (ds.d_sem_w_q != nullptr) {
+            auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
+            if (dg.ok()) {
+                hipError_t fe = hipSuccess;
+                free_sem_l2_device_locked(ds, fe);
+            }
+            Status st = ensure_sem_l2_device_locked(static_cast<int>(d));
+            if (!st.ok()) return st;
+        }
+    }
+    if (device_id >= 0 && static_cast<std::size_t>(device_id) < kMaxDevices) {
+        auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
+        if (ds.d_sem_w_q != nullptr) {
+            auto dg = gpu::ScopedDevice::create(device_id);
+            if (dg.ok()) {
+                hipError_t fe = hipSuccess;
+                free_sem_l2_device_locked(ds, fe);
+            }
+        }
+        Status st = ensure_sem_l2_device_locked(device_id);
+        if (!st.ok()) return st;
+    }
+    update_active_locked();
+    return Status::make_ok();
+}
+
 void FrankenPleRuntime::set_config(const FrankenPleConfig& cfg) {
     std::lock_guard<std::mutex> lk(mu_);
     cfg_ = cfg;
@@ -937,12 +1715,14 @@ void FrankenPleRuntime::reset_sequence() {
         ds.completed_ents.clear();
         ds.recent_ents.clear();
         ds.seq_len = 0u;
+        ds.sem_reset_pending = true;
         ds.staged_valid = false;
         ds.staged_prepared = false;
         ds.staged_hit_mask = 0u;
         ds.staged_eval_rows = 0u;
         ds.staged_total_rows = 0u;
         ds.staged_needs_l2 = false;
+        ds.staged_needs_sem_l2 = false;
     }
 }
 
@@ -1016,12 +1796,14 @@ void FrankenPleRuntime::seed_prompt_tokens(const std::int32_t* toks, std::uint32
         ds.completed_ents.clear();
         ds.recent_ents = seeded_recent;
         ds.seq_len = count;
+        ds.sem_reset_pending = true;
         ds.staged_valid = false;
         ds.staged_prepared = false;
         ds.staged_hit_mask = 0u;
         ds.staged_eval_rows = 0u;
         ds.staged_total_rows = 0u;
         ds.staged_needs_l2 = false;
+        ds.staged_needs_sem_l2 = false;
     }
 }
 
@@ -1063,6 +1845,7 @@ void FrankenPleRuntime::sync_tokens_for_step_locked(
         ds.completed_ents.clear();
         ds.recent_ents.clear();
         ds.seq_len = 0u;
+        ds.sem_reset_pending = true;
         if (device_id == device_id_ || device_id_ < 0) {
             bridge_.reset();
         }
@@ -1090,6 +1873,7 @@ void FrankenPleRuntime::sync_tokens_for_step_locked(
         ds.recent_ents.resize(rkeep);
     } else if (first_pos > ds.seq_len + 1u) {
         ds.completed_ents.clear();
+        ds.sem_reset_pending = true;
     }
     if (rows > 1u && delta_is_v2_ && delta_gate_dim_ > 0u &&
         delta_table_bytes_ != nullptr && delta_num_slots_ > 0u) {
@@ -1437,12 +2221,30 @@ bool FrankenPleRuntime::prepare_host_step_for_test(
     const bool l2_enabled = (cfg_.mode != FrankenPleMode::Off && cfg_.alpha != 0.0f &&
                              donor_table_ != nullptr && bridge_.loaded() && d_w_val_ != nullptr);
     const bool needs_l2 = l2_enabled && (!cfg_.abstain_gated || abstain_triggered);
+    const bool sem_enabled = (cfg_.semantic_l2_enabled && cfg_.semantic_l2_alpha != 0.0f &&
+                              sem_l2_loaded_locked());
+    bool needs_sem = false;
+    if (sem_enabled) {
+        stats_.sem_l2_lookups += 1u;
+        if (hit_mask != 0u) {
+            stats_.sem_l2_blocked_l1 += 1u;
+        } else {
+            const auto& hist_ref = ds.tok_history.empty() ? muse_tok_history_ : ds.tok_history;
+            if (detect_unknown_identifier_locked(hist_ref.data(), hist_ref.size())) {
+                stats_.sem_l2_blocked_unknown_entity += 1u;
+                record_host_feedback_locked(0u, 3u, ds.seq_len);
+            } else {
+                needs_sem = true;
+            }
+        }
+    }
     ds.staged_hit_mask = hit_mask;
     ds.staged_eval_rows = eval_rows;
     ds.staged_total_rows = rows;
     ds.staged_needs_l2 = needs_l2;
+    ds.staged_needs_sem_l2 = needs_sem;
     ds.staged_prepared = true;
-    ds.staged_valid = (needs_l2 || hit_mask != 0u);
+    ds.staged_valid = (needs_l2 || needs_sem || hit_mask != 0u);
     return ds.staged_valid;
 }
 
@@ -1516,6 +2318,62 @@ void FrankenPleRuntime::clear_staged_step(int device_id) noexcept {
     ds.staged_eval_rows = 0u;
     ds.staged_total_rows = 0u;
     ds.staged_needs_l2 = false;
+    ds.staged_needs_sem_l2 = false;
+}
+
+bool FrankenPleRuntime::semantic_l2_loaded() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sem_l2_loaded_locked();
+}
+
+std::uint32_t FrankenPleRuntime::semantic_l2_num_entries() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sem_num_entries_;
+}
+
+std::uint32_t FrankenPleRuntime::semantic_l2_num_clusters() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sem_num_clusters_;
+}
+
+std::uint32_t FrankenPleRuntime::semantic_l2_query_dim() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sem_query_dim_;
+}
+
+bool FrankenPleRuntime::contains_unknown_entity_for_test(
+    const std::int32_t* toks,
+    std::uint32_t count) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return detect_unknown_identifier_locked(toks, count);
+}
+
+std::vector<FeedbackEntry> FrankenPleRuntime::drain_feedback(int device_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<FeedbackEntry> out = std::move(host_feedback_);
+    host_feedback_.clear();
+    for (std::size_t d = 0u; d < kMaxDevices; ++d) {
+        if (device_id >= 0 && static_cast<int>(d) != device_id) continue;
+        auto& ds = delta_devs_[d];
+        if (ds.d_feedback_ring == nullptr || ds.d_feedback_head == nullptr) continue;
+        auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
+        if (!dg.ok()) continue;
+        std::uint32_t head = 0u;
+        if (hipMemcpy(&head, ds.d_feedback_head, sizeof(head), hipMemcpyDeviceToHost) != hipSuccess || head == 0u) {
+            continue;
+        }
+        const std::uint32_t cnt = std::min<std::uint32_t>(head, kFeedbackRingCap);
+        std::vector<FeedbackEntry> tmp(cnt);
+        if (hipMemcpy(tmp.data(), ds.d_feedback_ring, cnt * sizeof(FeedbackEntry), hipMemcpyDeviceToHost) == hipSuccess) {
+            for (const auto& fe : tmp) {
+                if (fe.kind != 0u) out.push_back(fe);
+            }
+            stats_.feedback_events += cnt;
+        }
+        const std::uint32_t zero = 0u;
+        (void)hipMemcpy(ds.d_feedback_head, &zero, sizeof(zero), hipMemcpyHostToDevice);
+    }
+    return out;
 }
 
 std::uint64_t FrankenPleRuntime::delta_num_slots() const noexcept {
@@ -1563,12 +2421,14 @@ Status FrankenPleRuntime::apply_readout_injection(
     const std::uint32_t staged_eval = ds.staged_eval_rows;
     const std::uint32_t staged_total = ds.staged_total_rows;
     const bool staged_l2 = ds.staged_needs_l2;
+    const bool staged_sem = ds.staged_needs_sem_l2;
     ds.staged_valid = false;
     ds.staged_prepared = false;
     ds.staged_hit_mask = 0u;
     ds.staged_eval_rows = 0u;
     ds.staged_total_rows = 0u;
     ds.staged_needs_l2 = false;
+    ds.staged_needs_sem_l2 = false;
     if (use_prepared && !use_staged) {
         return Status::make_ok();
     }
@@ -1627,6 +2487,7 @@ Status FrankenPleRuntime::apply_readout_injection(
         }
     }
 
+    std::uint32_t l1_hit_mask_applied = 0u;
     if (cfg_.delta_ple_enabled && cfg_.delta_ple_alpha != 0.0f && delta_loaded_locked()) {
         Status dst = ensure_delta_device_locked(device_id);
         if (!dst.ok()) return dst;
@@ -1639,6 +2500,7 @@ Status FrankenPleRuntime::apply_readout_injection(
             } else {
                 hit_mask = eval_delta_ple_locked(ds, rows, out_row_count, eval_rows);
             }
+            l1_hit_mask_applied = hit_mask;
             if (hit_mask != 0u && eval_rows > 0u) {
                 auto dg = gpu::ScopedDevice::create(device_id);
                 if (!dg.ok()) return dg.status();
@@ -1709,6 +2571,78 @@ Status FrankenPleRuntime::apply_readout_injection(
         }
     }
 
+    if (cfg_.semantic_l2_enabled && cfg_.semantic_l2_alpha != 0.0f && sem_l2_loaded_locked()) {
+        bool run_sem = false;
+        if (use_staged) {
+            run_sem = staged_sem && (l1_hit_mask_applied == 0u);
+        } else {
+            stats_.sem_l2_lookups += 1u;
+            if (l1_hit_mask_applied != 0u) {
+                stats_.sem_l2_blocked_l1 += 1u;
+            } else {
+                const auto& hist_ref = ds.tok_history.empty() ? muse_tok_history_ : ds.tok_history;
+                if (detect_unknown_identifier_locked(hist_ref.data(), hist_ref.size())) {
+                    stats_.sem_l2_blocked_unknown_entity += 1u;
+                    record_host_feedback_locked(0u, 3u, ds.seq_len);
+                } else {
+                    run_sem = true;
+                }
+            }
+        }
+        if (run_sem) {
+            Status sst = ensure_sem_l2_device_locked(device_id);
+            if (!sst.ok()) return sst;
+            if (ds.d_sem_w_q != nullptr && ds.d_sem_w_out != nullptr && ds.d_sem_state != nullptr) {
+                auto dg = gpu::ScopedDevice::create(device_id);
+                if (!dg.ok()) return dg.status();
+                const auto& hist_ref = ds.tok_history.empty() ? muse_tok_history_ : ds.tok_history;
+                const std::uint32_t sem_eval_rows =
+                    std::max<std::uint32_t>(1u, std::min<std::uint32_t>({out_row_count, rows, kMaxVerifyRows}));
+                const float eff_tau_sim = (cfg_.semantic_l2_tau_sim > 0.0f) ? cfg_.semantic_l2_tau_sim : sem_tau_sim_;
+                const float eff_tau_margin = (cfg_.semantic_l2_tau_margin > 0.0f) ? cfg_.semantic_l2_tau_margin : sem_tau_margin_;
+                for (std::uint32_t er = 0u; er < sem_eval_rows; ++er) {
+                    const std::uint32_t back = (sem_eval_rows - 1u) - er;
+                    const std::int32_t last_tok =
+                        (hist_ref.size() > back) ? hist_ref[hist_ref.size() - 1u - back] : -1;
+                    const std::uint32_t rpos = (ds.seq_len > back) ? (ds.seq_len - back) : 0u;
+                    const std::uint32_t target_row =
+                        (rows >= sem_eval_rows) ? (rows - sem_eval_rows + er) : last_row;
+                    const std::uint32_t do_reset = ds.sem_reset_pending ? 1u : 0u;
+                    ds.sem_reset_pending = false;
+                    muse_l2_semantic_inject_kernel<<<dim3(1u), dim3(256u), 0u, stream>>>(
+                        hidden_device,
+                        ds.d_sem_w_q,
+                        ds.d_sem_w_out,
+                        ds.d_sem_centroids_i8,
+                        ds.d_sem_centroids_sc,
+                        ds.d_sem_cluster_offsets,
+                        ds.d_sem_keys_i8,
+                        ds.d_sem_keys_sc,
+                        ds.d_sem_num_steps,
+                        ds.d_sem_step_toks,
+                        ds.d_sem_vals_i8,
+                        ds.d_sem_vals_sc,
+                        ds.d_sem_state,
+                        ds.d_feedback_ring,
+                        ds.d_feedback_head,
+                        sem_query_dim_,
+                        sem_rank_,
+                        sem_num_clusters_,
+                        sem_num_entries_,
+                        sem_max_steps_,
+                        eff_tau_sim,
+                        eff_tau_margin,
+                        cfg_.semantic_l2_alpha,
+                        last_tok,
+                        rpos,
+                        do_reset,
+                        target_row);
+                    stats_.sem_l2_dispatches += 1u;
+                }
+            }
+        }
+    }
+
     return Status::make_ok();
 }
 
@@ -1734,7 +2668,9 @@ Status FrankenPleRuntime::shutdown() noexcept {
     for (std::size_t d = 0u; d < kMaxDevices; ++d) {
         auto& ds = delta_devs_[d];
         if (ds.d_delta_w_out != nullptr || ds.d_delta_w_gate != nullptr ||
-            ds.d_delta_vec != nullptr || ds.d_delta_key != nullptr || ds.d_delta_meta != nullptr) {
+            ds.d_delta_vec != nullptr || ds.d_delta_key != nullptr ||
+            ds.d_delta_meta != nullptr || ds.d_mip2_presence != nullptr ||
+            ds.d_sem_w_q != nullptr || ds.d_sem_state != nullptr) {
             auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
             (void)dg;
             free_p(ds.d_delta_w_out);
@@ -1742,6 +2678,8 @@ Status FrankenPleRuntime::shutdown() noexcept {
             free_p(ds.d_delta_vec);
             free_p(ds.d_delta_key);
             free_p(ds.d_delta_meta);
+            free_p(ds.d_mip2_presence);
+            free_sem_l2_device_locked(ds, first);
         }
         ds.d_delta_w_out_elems = 0u;
         ds.d_delta_w_gate_elems = 0u;
@@ -1749,12 +2687,36 @@ Status FrankenPleRuntime::shutdown() noexcept {
         ds.completed_ents.clear();
         ds.recent_ents.clear();
         ds.seq_len = 0u;
+        ds.sem_reset_pending = true;
     }
     close_delta_mmap_locked();
+    close_sem_mmap_locked();
     donor_table_.reset();
     host_delta_slots_.clear();
     host_delta_w_out_.clear();
     host_delta_w_gate_.clear();
+    host_mip2_presence_.fill(0u);
+    host_sem_w_q_.clear();
+    host_sem_w_out_.clear();
+    host_sem_centroids_i8_.clear();
+    host_sem_centroids_sc_.clear();
+    host_sem_cluster_offsets_.clear();
+    host_sem_keys_i8_.clear();
+    host_sem_keys_sc_.clear();
+    host_sem_num_steps_.clear();
+    host_sem_step_toks_.clear();
+    host_sem_vals_i8_.clear();
+    host_sem_vals_sc_.clear();
+    host_feedback_.clear();
+    vocab_blob_.clear();
+    vocab_offsets_.clear();
+    vocab_is_special_.clear();
+    vocab_loaded_ = false;
+    sem_query_dim_ = 0u;
+    sem_rank_ = 0u;
+    sem_num_clusters_ = 0u;
+    sem_num_entries_ = 0u;
+    sem_max_steps_ = 0u;
     delta_num_slots_ = 0u;
     delta_rank_ = kDeltaPleRank;
     delta_gate_dim_ = 0u;

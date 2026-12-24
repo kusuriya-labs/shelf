@@ -154,6 +154,78 @@ bool write_synthetic_sfdple_v2(
     return static_cast<bool>(ofs);
 }
 
+struct TestSfl2mHeader {
+    char magic[8];
+    std::uint32_t version;
+    std::uint32_t hidden_size;
+    std::uint32_t query_dim;
+    std::uint32_t rank;
+    std::uint32_t num_clusters;
+    std::uint32_t num_entries;
+    std::uint32_t max_steps;
+    float default_alpha;
+    float tau_sim;
+    float tau_margin;
+    std::uint32_t flags;
+    std::uint32_t reserved[3];
+};
+static_assert(sizeof(TestSfl2mHeader) == 64u);
+
+bool write_synthetic_sfl2m(const std::string& path) {
+    constexpr std::uint32_t kHidden = shelf::muse_glimmer::kFrankenHiddenDim;
+    constexpr std::uint32_t kQDim = 128u;
+    constexpr std::uint32_t kRank = 128u;
+    constexpr std::uint32_t kClusters = 2u;
+    constexpr std::uint32_t kEntries = 4u;
+    constexpr std::uint32_t kSteps = 4u;
+    TestSfl2mHeader hdr{};
+    std::memcpy(hdr.magic, "SFL2M001", 8u);
+    hdr.version = 1u;
+    hdr.hidden_size = kHidden;
+    hdr.query_dim = kQDim;
+    hdr.rank = kRank;
+    hdr.num_clusters = kClusters;
+    hdr.num_entries = kEntries;
+    hdr.max_steps = kSteps;
+    hdr.default_alpha = 2.5f;
+    hdr.tau_sim = 0.72f;
+    hdr.tau_margin = 0.18f;
+    hdr.flags = 1u;
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    std::vector<std::uint16_t> wq(static_cast<std::size_t>(kQDim) * kHidden, 0u);
+    std::vector<std::uint16_t> wo(static_cast<std::size_t>(kHidden) * kRank, 0u);
+    std::vector<std::int8_t> ci8(static_cast<std::size_t>(kClusters) * kQDim, 1);
+    std::vector<float> csc(kClusters, 0.1f);
+    std::vector<std::uint32_t> coff{0u, 2u, 4u};
+    std::vector<std::int8_t> ki8(static_cast<std::size_t>(kEntries) * kQDim, 1);
+    std::vector<float> ksc(kEntries, 0.1f);
+    std::vector<std::uint32_t> nst(kEntries, 2u);
+    std::vector<std::int32_t> stk(static_cast<std::size_t>(kEntries) * kSteps, 42);
+    std::vector<std::int8_t> vi8(static_cast<std::size_t>(kEntries) * kSteps * kRank, 2);
+    std::vector<float> vsc(static_cast<std::size_t>(kEntries) * kSteps, 0.1f);
+    ofs.write(reinterpret_cast<const char*>(wq.data()), static_cast<std::streamsize>(wq.size() * 2u));
+    ofs.write(reinterpret_cast<const char*>(wo.data()), static_cast<std::streamsize>(wo.size() * 2u));
+    ofs.write(reinterpret_cast<const char*>(ci8.data()), static_cast<std::streamsize>(ci8.size()));
+    ofs.write(reinterpret_cast<const char*>(csc.data()), static_cast<std::streamsize>(csc.size() * sizeof(float)));
+    ofs.write(reinterpret_cast<const char*>(coff.data()), static_cast<std::streamsize>(coff.size() * sizeof(std::uint32_t)));
+    ofs.write(reinterpret_cast<const char*>(ki8.data()), static_cast<std::streamsize>(ki8.size()));
+    ofs.write(reinterpret_cast<const char*>(ksc.data()), static_cast<std::streamsize>(ksc.size() * sizeof(float)));
+    ofs.write(reinterpret_cast<const char*>(nst.data()), static_cast<std::streamsize>(nst.size() * sizeof(std::uint32_t)));
+    ofs.write(reinterpret_cast<const char*>(stk.data()), static_cast<std::streamsize>(stk.size() * sizeof(std::int32_t)));
+    ofs.write(reinterpret_cast<const char*>(vi8.data()), static_cast<std::streamsize>(vi8.size()));
+    ofs.write(reinterpret_cast<const char*>(vsc.data()), static_cast<std::streamsize>(vsc.size() * sizeof(float)));
+    return static_cast<bool>(ofs);
+}
+
+bool write_synthetic_vocab_json(const std::string& path) {
+    std::ofstream ofs(path, std::ios::trunc);
+    if (!ofs) return false;
+    ofs << R"({"model":{"vocab":{"What":1," is":2," the":3," policy":4," for":5," spills":6,"?":7," Kurogane":8,"-":9,"8":10," UTF":11," 4":12,"bit":13," ":14,"\u30af\u30ed\u30ac\u30cd":15," RDNA4":16}},"added_tokens":[]})";
+    return static_cast<bool>(ofs);
+}
+
 }
 
 int main() {
@@ -331,6 +403,66 @@ int main() {
         const std::int32_t follow_tok[1] = {444};
         if (!rt.prepare_host_step_for_test(0, follow_tok, 1u, 63u, 1u, 1u, nullptr, false, false)) {
             return fail("seed_prompt_tokens must populate recent_ents beyond 32-token window");
+        }
+        rt.clear_staged_step(0);
+    }
+
+    {
+        const std::string sem_path =
+            "/tmp/test_franken_ple_l2_" + std::to_string(static_cast<long>(getpid())) + ".sfl2m";
+        const std::string voc_path =
+            "/tmp/test_franken_ple_voc_" + std::to_string(static_cast<long>(getpid())) + ".json";
+        if (!write_synthetic_sfl2m(sem_path) || !write_synthetic_vocab_json(voc_path)) {
+            return fail("failed to write synthetic SFL2M001 or vocab");
+        }
+        auto vst = rt.load_muse_vocab(voc_path);
+        auto sst = rt.load_semantic_l2_file(sem_path, -1);
+        std::filesystem::remove(sem_path);
+        std::filesystem::remove(voc_path);
+        if (!vst.ok() || !sst.ok()) return fail("load_muse_vocab or load_semantic_l2_file failed");
+        if (!rt.semantic_l2_loaded() || rt.semantic_l2_num_entries() != 4u ||
+            rt.semantic_l2_num_clusters() != 2u || rt.semantic_l2_query_dim() != 128u) {
+            return fail("SFL2M001 metadata mismatch");
+        }
+
+        const std::int32_t foil_en[6] = {1, 2, 8, 9, 10, 7};
+        if (!rt.contains_unknown_entity_for_test(foil_en, 6u)) {
+            return fail("Guard 2 must block Kurogane-8");
+        }
+        const std::int32_t foil_ja[4] = {14, 15, 10, 7};
+        if (!rt.contains_unknown_entity_for_test(foil_ja, 4u)) {
+            return fail("Guard 2 must block katakana+digit foil");
+        }
+        const std::int32_t ok_abs[7] = {1, 2, 3, 4, 5, 6, 7};
+        if (rt.contains_unknown_entity_for_test(ok_abs, 7u)) {
+            return fail("Guard 2 must allow entity-less abstract query");
+        }
+        const std::int32_t ok_tech[6] = {1, 2, 11, 9, 10, 16};
+        if (rt.contains_unknown_entity_for_test(ok_tech, 6u)) {
+            return fail("Guard 2 must allow UTF-8 and RDNA4 technical terms");
+        }
+
+        auto pcfg = rt.config();
+        pcfg.delta_ple_enabled = false;
+        pcfg.semantic_l2_enabled = true;
+        pcfg.semantic_l2_alpha = 2.5f;
+        rt.set_config(pcfg);
+        rt.reset_sequence();
+        rt.reset_stats();
+        if (rt.prepare_host_step_for_test(0, foil_en, 6u, 0u, 1u, 1u, nullptr, false, false)) {
+            return fail("Guard 2 must suppress L2 staging on unknown entity foil");
+        }
+        const auto st_after_foil = rt.stats();
+        if (st_after_foil.sem_l2_blocked_unknown_entity != 1u) {
+            return fail("Guard 2 must increment sem_l2_blocked_unknown_entity");
+        }
+        const auto fb = rt.drain_feedback(-1);
+        if (fb.empty() || fb[0].kind != 3u) {
+            return fail("Guard 2 block must record feedback ring entry");
+        }
+        rt.reset_sequence();
+        if (!rt.prepare_host_step_for_test(0, ok_abs, 7u, 0u, 1u, 1u, nullptr, false, false)) {
+            return fail("Entity-less abstract query must stage L2 semantic dispatch");
         }
         rt.clear_staged_step(0);
     }

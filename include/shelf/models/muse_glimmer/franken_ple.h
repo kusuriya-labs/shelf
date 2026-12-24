@@ -25,6 +25,12 @@ inline constexpr std::uint32_t kDeltaPleMaxGateDim = 64u;
 inline constexpr std::uint32_t kDeltaPleMaxAttrCands = 4u;
 inline constexpr std::uint32_t kDeltaPleRecentEntCap = 16u;
 inline constexpr std::uint32_t kDeltaPleMaxSlots = 65536u;
+inline constexpr std::uint32_t kSemL2MaxQueryDim = 128u;
+inline constexpr std::uint32_t kSemL2MaxRank = 256u;
+inline constexpr std::uint32_t kSemL2MaxSteps = 8u;
+inline constexpr std::uint32_t kSemL2MaxClusters = 256u;
+inline constexpr std::uint32_t kFeedbackRingCap = 1024u;
+inline constexpr std::uint32_t kMip2PresenceWords = 2048u;
 
 enum class FrankenPleMode : std::uint8_t {
     Off = 0u,
@@ -39,6 +45,10 @@ struct FrankenPleConfig {
     bool abstain_gated = false;
     bool delta_ple_enabled = false;
     float delta_ple_alpha = 1.0f;
+    bool semantic_l2_enabled = false;
+    float semantic_l2_alpha = 2.5f;
+    float semantic_l2_tau_sim = 0.0f;
+    float semantic_l2_tau_margin = 0.0f;
 };
 
 struct FrankenPleStats {
@@ -46,6 +56,17 @@ struct FrankenPleStats {
     std::uint64_t l2_skipped = 0u;
     std::uint64_t l1_lookups = 0u;
     std::uint64_t l1_hits = 0u;
+    std::uint64_t sem_l2_lookups = 0u;
+    std::uint64_t sem_l2_blocked_l1 = 0u;
+    std::uint64_t sem_l2_blocked_unknown_entity = 0u;
+    std::uint64_t sem_l2_dispatches = 0u;
+    std::uint64_t feedback_events = 0u;
+};
+
+struct alignas(8) FeedbackEntry {
+    std::uint64_t key_or_entry = 0u;
+    std::uint32_t kind = 0u;
+    std::uint32_t pos = 0u;
 };
 
 struct alignas(8) DeltaPleSlot {
@@ -88,6 +109,8 @@ public:
                             const std::string& muse_model_dir);
     Status load_bridge_file(const std::string& sfple_path, int device_id);
     Status load_delta_ple_file(const std::string& sfdple_path, int device_id);
+    Status load_muse_vocab(const std::string& muse_tokenizer_json);
+    Status load_semantic_l2_file(const std::string& sfl2m_path, int device_id);
 
     void set_config(const FrankenPleConfig& cfg);
     FrankenPleConfig config() const;
@@ -133,6 +156,12 @@ public:
     std::uint32_t delta_gate_dim() const noexcept;
     std::uint32_t delta_way_count() const noexcept;
     bool delta_is_mmap() const noexcept;
+    bool semantic_l2_loaded() const noexcept;
+    std::uint32_t semantic_l2_num_entries() const noexcept;
+    std::uint32_t semantic_l2_num_clusters() const noexcept;
+    std::uint32_t semantic_l2_query_dim() const noexcept;
+    bool contains_unknown_entity_for_test(const std::int32_t* toks, std::uint32_t count) const;
+    std::vector<FeedbackEntry> drain_feedback(int device_id = -1);
 
     static std::uint32_t primary_chain_rows(
         const std::uint32_t* h_rope_positions,
@@ -173,6 +202,30 @@ private:
         float* d_delta_vec = nullptr;
         float* d_delta_key = nullptr;
         std::uint32_t* d_delta_meta = nullptr;
+        std::uint32_t* d_mip2_presence = nullptr;
+        bf16_t* d_sem_w_q = nullptr;
+        std::size_t d_sem_w_q_elems = 0u;
+        bf16_t* d_sem_w_out = nullptr;
+        std::size_t d_sem_w_out_elems = 0u;
+        std::int8_t* d_sem_centroids_i8 = nullptr;
+        float* d_sem_centroids_sc = nullptr;
+        std::uint32_t* d_sem_cluster_offsets = nullptr;
+        std::int8_t* d_sem_keys_i8 = nullptr;
+        float* d_sem_keys_sc = nullptr;
+        std::uint32_t* d_sem_num_steps = nullptr;
+        std::int32_t* d_sem_step_toks = nullptr;
+        std::int8_t* d_sem_vals_i8 = nullptr;
+        float* d_sem_vals_sc = nullptr;
+        std::size_t d_sem_entries_cap = 0u;
+        std::size_t d_sem_clusters_cap = 0u;
+        std::uint32_t d_sem_rank_cap = 0u;
+        std::uint32_t d_sem_qdim_cap = 0u;
+        std::uint32_t d_sem_steps_cap = 0u;
+        std::int32_t* d_sem_state = nullptr;
+        FeedbackEntry* d_feedback_ring = nullptr;
+        std::uint32_t* d_feedback_head = nullptr;
+        bool sem_reset_pending = true;
+        bool staged_needs_sem_l2 = false;
         std::vector<std::int32_t> tok_history;
         std::vector<CompletedEnt> completed_ents;
         std::vector<RecentEnt> recent_ents;
@@ -190,8 +243,14 @@ private:
 
     void update_active_locked();
     void close_delta_mmap_locked() noexcept;
+    void close_sem_mmap_locked() noexcept;
     Status ensure_delta_device_locked(int device_id);
+    Status ensure_sem_l2_device_locked(int device_id);
+    void free_sem_l2_device_locked(DeltaDeviceState& ds, hipError_t& first) noexcept;
     bool delta_loaded_locked() const noexcept;
+    bool sem_l2_loaded_locked() const noexcept;
+    bool detect_unknown_identifier_locked(const std::int32_t* toks, std::size_t count) const noexcept;
+    void record_host_feedback_locked(std::uint64_t key_or_entry, std::uint32_t kind, std::uint32_t pos);
     void sync_tokens_for_step_locked(
         int device_id,
         const std::int32_t* h_toks,
@@ -219,6 +278,10 @@ private:
 
     std::vector<std::int32_t> muse_tok_history_;
     std::vector<CompletedEnt> delta_completed_ents_;
+    std::vector<std::uint8_t> vocab_blob_;
+    std::vector<std::uint32_t> vocab_offsets_;
+    std::vector<std::uint8_t> vocab_is_special_;
+    bool vocab_loaded_ = false;
 
     int device_id_ = -1;
     std::uint32_t inject_layer_ = 52u;
@@ -234,6 +297,7 @@ private:
     std::vector<DeltaPleSlot> host_delta_slots_;
     std::vector<bf16_t> host_delta_w_out_;
     std::vector<bf16_t> host_delta_w_gate_;
+    std::array<std::uint32_t, kMip2PresenceWords> host_mip2_presence_{};
     void* delta_mmap_ptr_ = nullptr;
     std::size_t delta_mmap_size_ = 0u;
     const std::uint8_t* delta_table_bytes_ = nullptr;
@@ -244,6 +308,29 @@ private:
     std::uint32_t delta_slot_stride_ = 0u;
     float delta_gate_tau_ = 0.45f;
     bool delta_is_v2_ = false;
+
+    void* sem_mmap_ptr_ = nullptr;
+    std::size_t sem_mmap_size_ = 0u;
+    std::uint32_t sem_query_dim_ = 0u;
+    std::uint32_t sem_rank_ = 0u;
+    std::uint32_t sem_num_clusters_ = 0u;
+    std::uint32_t sem_num_entries_ = 0u;
+    std::uint32_t sem_max_steps_ = 0u;
+    float sem_tau_sim_ = 0.72f;
+    float sem_tau_margin_ = 0.18f;
+    std::vector<bf16_t> host_sem_w_q_;
+    std::vector<bf16_t> host_sem_w_out_;
+    std::vector<std::int8_t> host_sem_centroids_i8_;
+    std::vector<float> host_sem_centroids_sc_;
+    std::vector<std::uint32_t> host_sem_cluster_offsets_;
+    std::vector<std::int8_t> host_sem_keys_i8_;
+    std::vector<float> host_sem_keys_sc_;
+    std::vector<std::uint32_t> host_sem_num_steps_;
+    std::vector<std::int32_t> host_sem_step_toks_;
+    std::vector<std::int8_t> host_sem_vals_i8_;
+    std::vector<float> host_sem_vals_sc_;
+    std::vector<FeedbackEntry> host_feedback_;
+
     std::array<DeltaDeviceState, kMaxDevices> delta_devs_{};
 };
 
