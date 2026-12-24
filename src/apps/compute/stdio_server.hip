@@ -240,12 +240,6 @@ bool parse_generate(shelf::engine::ServeController& serve,
         }
     }
 
-    if (shelf::muse_glimmer::global_muse_franken_ple().fast_active() &&
-        !serve.has_inflight() && !serve.has_mtp_active() && !spec.input_ids.empty()) {
-        shelf::muse_glimmer::global_muse_franken_ple().seed_prompt_tokens(
-            spec.input_ids.data(), static_cast<std::uint32_t>(spec.input_ids.size()));
-    }
-
     MtpPrefillCancel prefill_cancel;
     prefill_cancel.input = &input;
     prefill_cancel.external_id = external_request_id;
@@ -916,6 +910,24 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     cfg.min_sparse_tokens = request.value("min_sparse_tokens", cfg.min_sparse_tokens);
                     cfg.fallback_mass_th = request.value("fallback_mass_th", cfg.fallback_mass_th);
                     qsa.set_config(cfg);
+                    if (qsa.fast_active()) {
+                        std::vector<int> qsa_devs = runtime.config().devices;
+                        if (qsa_devs.empty()) qsa_devs.push_back(0);
+                        const std::uint32_t prealloc_seq =
+                            std::max<std::uint32_t>(1u, runtime.config().max_concurrent_requests);
+                        const std::uint32_t prealloc_len =
+                            std::max<std::uint32_t>(4096u, runtime.config().max_seq_len);
+                        bool prealloc_ok = true;
+                        for (int d : qsa_devs) {
+                            const auto pst = qsa.ensure_device_ready(d, prealloc_seq, prealloc_len);
+                            if (!pst.ok()) {
+                                emit_error_with_code(nullptr, "internal", pst.message());
+                                prealloc_ok = false;
+                                break;
+                            }
+                        }
+                        if (!prealloc_ok) continue;
+                    }
                     emit_json(nlohmann::json{
                         {"event", "sidecar_v7"}, {"action", "qsa_set"}, {"ok", true},
                         {"active", qsa.fast_active()}, {"loaded", qsa.weights_loaded()}});

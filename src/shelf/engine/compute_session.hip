@@ -332,6 +332,11 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         p2p.vocab_size = probe.value().geometry.vocab_size;
         extra_auto_margin = runtime::auto_arena_p2p_margin_bytes(p2p);
     }
+    if (auto_arena && state.config_.sidecar_vram_reserve_bytes > 0u) {
+        extra_auto_margin += state.config_.sidecar_vram_reserve_bytes;
+        fprintf(stderr, "ARENA sidecar reserve: %s\n",
+                gpu::format_gib(state.config_.sidecar_vram_reserve_bytes).c_str());
+    }
     auto memory_result = gpu::GpuMemoryManager::create(
         memory_devices, memory_capacity, extra_auto_margin);
     if (!memory_result.ok()) return memory_result.status();

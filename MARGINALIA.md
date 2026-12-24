@@ -167,3 +167,9 @@ curl -s -X POST http://127.0.0.1:8123/v1/sidecar_v7/reload \
     "delta_ple_enabled": true
   }' | jq
 ```
+
+---
+
+## 6. OpenCode からの接続・テスト手順
+
+OpenCode（`v2.6.4`）を `shelf-server` へ接続して基本疎通・オンライン学習・無再起動リロード・Foil／毒データ防御・上書き更新・QSA v2 を順に検証する手順は [MARGINALIA_OPENCODE_TEST.md](MARGINALIA_OPENCODE_TEST.md) を参照。

@@ -168,6 +168,7 @@ struct ComputeConfig {
     bool kv_tier_cleanup_l3_on_drop = false;
     std::shared_ptr<runtime::KvTierAdapter> shared_kv_tier;
     std::size_t working_set_reserve_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+    std::size_t sidecar_vram_reserve_bytes = 0u;
     std::optional<runtime::EffectiveRopeProfile> rope_profile;
     bool ja_langmix_guard = false;
     std::string logit_bias_file;

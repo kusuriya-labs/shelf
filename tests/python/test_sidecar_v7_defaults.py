@@ -51,10 +51,13 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     assert resolved["telemetry_dir"] == str(model_dir / ".shelf_sidecar/telemetry")
     assert resolved["online_train_enabled"] is True
     assert resolved["train_gpus"] == [2, 3]
+    reserve_mb = shelf_server.estimate_muse_sidecar_vram_reserve_mb(opts, resolved, 524288)
+    assert reserve_mb >= 1200
 
     opts_non_muse = shelf_server.resolve_muse_sidecar_v7_defaults(
         opts, str(model_dir), is_muse_glimmer=False, available_gpu_indices=[0, 1, 2, 3]
     )
+    assert shelf_server.estimate_muse_sidecar_vram_reserve_mb(opts, opts_non_muse, 524288) == 0
     assert opts_non_muse["qsa_path"] is None
     assert opts_non_muse["delta_ple_path"] is None
     assert opts_non_muse["online_train_enabled"] is False

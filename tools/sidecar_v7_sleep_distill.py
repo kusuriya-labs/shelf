@@ -1181,6 +1181,20 @@ def incremental_sleep_distill(
                 n_mb += 1
             final_loss = loss_sum / max(1, n_mb)
 
+    with torch.no_grad():
+        eval_losses = []
+        for b0 in range(0, num_p, eff_bs):
+            b1 = min(num_p, b0 + eff_bs)
+            v_sel = new_v_params[pair_idx_t[b0:b1]]
+            v_means = (v_sel * pair_mask_t[b0:b1]).sum(dim=1) / pair_cnt_t[b0:b1]
+            delta_h = F.linear(v_means, w_out)
+            rms = torch.rsqrt(delta_h.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+            h_norm = delta_h * rms * final_norm
+            logits = F.linear(h_norm, lm_head) * 0.19611613513818404
+            logits = 20.0 * torch.tanh(logits / 20.0)
+            eval_losses.append(F.cross_entropy(logits, t_next_t[b0:b1], reduction="sum"))
+        final_loss = float(torch.stack(eval_losses).sum().item()) / max(1, num_p)
+
     sc_col = "val_scale" if is_v2 else "scale"
     if old_v_params is not None:
         old_np = old_v_params.detach().cpu().numpy()

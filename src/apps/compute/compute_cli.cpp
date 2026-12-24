@@ -111,6 +111,7 @@ void compute_usage(const char* prog, bool all) {
         {"--no-vision", "disable vision and override --vision / SHELF_VISION", CliHelpTier::Advanced},
         {"--vision-device auto|gpu|cpu", "Vision execution device (default auto; SHELF_VISION_DEVICE=cpu)", CliHelpTier::Advanced},
         {"--working-set-reserve-gib N", "arena headroom reserved for the working set (default 0)", CliHelpTier::Advanced},
+        {"--sidecar-vram-reserve-mb N", "VRAM headroom reserved outside auto arena for sidecar modules in MiB (default 0)", CliHelpTier::Advanced},
         {"--prefix-cache-max-entries MODE", "stored host checkpoints: auto | 1..65535 (default auto)", CliHelpTier::Advanced},
         {"--prefix-cache-policy MODE", "geometric | keep-all | tip-only (default geometric)", CliHelpTier::Advanced},
         {"--prefix-cache-save-interval N", "periodic checkpoint spacing; 0 disables it (default 4096)", CliHelpTier::Advanced},
@@ -180,6 +181,7 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
     auto& prefix_cache_policy = opt.prefix_cache_policy;
     auto& prefix_cache_save_interval = opt.prefix_cache_save_interval;
     auto& working_set_reserve_gib = opt.working_set_reserve_gib;
+    auto& sidecar_vram_reserve_mb = opt.sidecar_vram_reserve_mb;
     auto& rope_factor = opt.rope_factor;
     unsigned long top_k = 0;
 
@@ -373,6 +375,11 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         } else if (std::strcmp(argv[i], "--working-set-reserve-gib") == 0 && i + 1 < argc) {
             if (!parse_uint(argv[++i], working_set_reserve_gib)) {
                 fprintf(stderr, "bad --working-set-reserve-gib\n");
+                return kComputeParseError;
+            }
+        } else if (std::strcmp(argv[i], "--sidecar-vram-reserve-mb") == 0 && i + 1 < argc) {
+            if (!parse_uint(argv[++i], sidecar_vram_reserve_mb)) {
+                fprintf(stderr, "bad --sidecar-vram-reserve-mb\n");
                 return kComputeParseError;
             }
         } else if (std::strcmp(argv[i], "--prefix-cache-max-entries") == 0 &&

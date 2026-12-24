@@ -84,6 +84,7 @@ struct ComputeOptions {
     unsigned long prefix_cache_save_interval = 4096;
     std::string kv_tier_dir;
     unsigned long working_set_reserve_gib = 0;
+    unsigned long sidecar_vram_reserve_mb = 0;
     std::string rope_factor = "auto";
     bool ja_langmix_guard = false;
     std::string logit_bias_file;

@@ -155,6 +155,7 @@ prefill の chunk 境界や prefix cache の有無、chunked GDN での浮動小
 | Advanced | `--no-vision` | disable vision and override --vision / SHELF_VISION |
 | Advanced | `--vision-device auto\|gpu\|cpu` | Vision execution device (default auto; SHELF_VISION_DEVICE=cpu) |
 | Advanced | `--working-set-reserve-gib N` | arena headroom reserved for the working set (default 0) |
+| Advanced | `--sidecar-vram-reserve-mb N` | VRAM headroom reserved outside auto arena for sidecar modules in MiB (default 0) |
 | Advanced | `--prefix-cache-max-entries MODE` | stored host checkpoints: auto \| 1..65535 (default auto) |
 | Advanced | `--prefix-cache-policy MODE` | geometric \| keep-all \| tip-only (default geometric) |
 | Advanced | `--prefix-cache-save-interval N` | periodic checkpoint spacing; 0 disables it (default 4096) |

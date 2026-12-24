@@ -549,6 +549,73 @@ int main() {
         if (rt.shallow_ple_active()) return fail("shallow_ple_active must be false when disabled");
     }
 
+    {
+        const std::string ch_path =
+            "/tmp/test_franken_ple_channel_" + std::to_string(static_cast<long>(getpid())) + ".sfdple";
+        const std::int32_t ent[2] = {7701, 7702};
+        const std::int32_t term_tok = 9709;
+        if (!write_synthetic_sfdple(ch_path, ent, term_tok)) {
+            return fail("failed to write channel test sfdple");
+        }
+        auto lst = rt.load_delta_ple_file(ch_path, -1);
+        std::filesystem::remove(ch_path);
+        if (!lst.ok()) return fail("channel test load_delta_ple_file failed");
+
+        auto pcfg = rt.config();
+        pcfg.delta_ple_enabled = true;
+        pcfg.delta_ple_alpha = 2.0f;
+        pcfg.semantic_l2_enabled = false;
+        rt.set_config(pcfg);
+        rt.reset_sequence();
+
+        const std::int32_t prompt[8] = {200022, 500, 200023, 7701, 7702, 200008, 200022, 140680};
+        if (rt.prepare_host_step_for_test(0, prompt, 8u, 0u, 1u, 1u, nullptr, false, false)) {
+            return fail("L1 must be suppressed during assistant channel header");
+        }
+        std::vector<std::int32_t> think_toks = {328, 19669, 200023};
+        for (int i = 0; i < 45; ++i) think_toks.push_back(3000 + i);
+        std::uint32_t pos = 8u;
+        for (std::int32_t t : think_toks) {
+            if (rt.prepare_host_step_for_test(0, &t, 1u, pos++, 1u, 1u, nullptr, false, false)) {
+                return fail("L1 must be suppressed during to=self thinking channel");
+            }
+        }
+        const std::int32_t switch_hdr[5] = {200007, 200022, 140680, 328, 76976};
+        for (std::int32_t t : switch_hdr) {
+            if (rt.prepare_host_step_for_test(0, &t, 1u, pos++, 1u, 1u, nullptr, false, false)) {
+                return fail("L1 must remain suppressed before to=user <|message|>");
+            }
+        }
+        const std::int32_t msg_tok = 200023;
+        if (!rt.prepare_host_step_for_test(0, &msg_tok, 1u, pos++, 1u, 1u, nullptr, false, false)) {
+            return fail("L1 must fire right after to=user <|message|> using current turn recent_ents");
+        }
+        rt.clear_staged_step(0);
+
+        rt.reset_sequence();
+        const std::int32_t s0_prompt[8] = {200022, 500, 200023, 7701, 7702, 200008, 200022, 140680};
+        const std::int32_t s1_prompt[8] = {200022, 500, 200023, 8801, 8802, 200008, 200022, 140680};
+        rt.seed_prompt_tokens(s0_prompt, 8u, 0u);
+        rt.seed_prompt_tokens(s1_prompt, 8u, 1u);
+        const std::int32_t b_think[2] = {328, 328};
+        const std::uint32_t b_slots[2] = {0u, 1u};
+        const std::uint32_t b_pos1[2] = {8u, 8u};
+        if (rt.prepare_host_batch_step_for_test(0, b_think, b_slots, b_pos1, 2u, b_slots, 2u, false)) {
+            return fail("multi-slot batch must stay suppressed during header/think");
+        }
+        const std::int32_t b_user[2] = {76976, 76976};
+        const std::uint32_t b_pos2[2] = {9u, 9u};
+        if (rt.prepare_host_batch_step_for_test(0, b_user, b_slots, b_pos2, 2u, b_slots, 2u, false)) {
+            return fail("multi-slot batch must stay suppressed before <|message|>");
+        }
+        const std::int32_t b_msg[2] = {200023, 200023};
+        const std::uint32_t b_pos3[2] = {10u, 10u};
+        if (!rt.prepare_host_batch_step_for_test(0, b_msg, b_slots, b_pos3, 2u, b_slots, 2u, false)) {
+            return fail("multi-slot batch must fire for slot 0 even with concurrent slot 1");
+        }
+        rt.clear_staged_step(0);
+    }
+
     if (!rt.shutdown().ok()) return fail("shutdown failed");
     std::printf("test_muse_glimmer_franken_ple_cpu: OK\n");
     return 0;

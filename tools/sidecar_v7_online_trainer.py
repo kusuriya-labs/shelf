@@ -382,11 +382,36 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         log_file = tel_dir / "dialog_events.jsonl"
         if not log_file.exists():
             return {"updated": False, "reason": "no_dialog_events"}
+        st = log_file.stat()
+        sig = (int(st.st_size), int(st.st_mtime_ns))
+        if lm_cache.get("last_delta_sig") == sig:
+            return {"updated": False, "reason": "no_new_events"}
         recs, rej = extract_fact_records_from_jsonl(log_file)
         if not recs:
+            lm_cache["last_delta_sig"] = sig
             return {
                 "updated": False,
                 "reason": "no_approved_facts",
+                "rejected_facts": len(rej),
+                "rejected_details": rej[:20],
+            }
+        fact_fp = tuple(
+            sorted(
+                (
+                    str(r.get("entity", "")),
+                    str(r.get("attr", "")),
+                    str(r.get("value", "")),
+                    bool(r.get("explicit_update", False)),
+                    str(r.get("source_hash", "")),
+                )
+                for r in recs
+            )
+        )
+        if lm_cache.get("last_fact_fp") == fact_fp:
+            lm_cache["last_delta_sig"] = sig
+            return {
+                "updated": False,
+                "reason": "no_fact_changes",
                 "rejected_facts": len(rej),
                 "rejected_details": rej[:20],
             }
@@ -419,6 +444,8 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
             verifier_url=args.verifier_url,
         )
         if res.get("no_approved_updates"):
+            lm_cache["last_delta_sig"] = sig
+            lm_cache["last_fact_fp"] = fact_fp
             res["shadow_gate_ok"] = True
             res["updated"] = False
             res["reason"] = "quarantined_or_no_updates"
@@ -426,7 +453,9 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         gate_ok, failed_checks = evaluate_delta_shadow_gate(res)
         res["shadow_gate_ok"] = gate_ok
         res["shadow_gate_failed"] = failed_checks
+        lm_cache["last_delta_sig"] = sig
         if gate_ok:
+            lm_cache["last_fact_fp"] = fact_fp
             if active_dp.exists():
                 shutil.copy2(active_dp, work_dir / f"delta_ple.bak_{int(time.time())}.sfdple")
             cand_dp.replace(active_dp)

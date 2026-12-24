@@ -408,6 +408,9 @@ def build_compute_argv(opts) -> list[str]:
         "--prefix-cache-policy", opts.prefix_cache_policy,
         "--prefix-cache-save-interval", str(opts.prefix_cache_save_interval),
     ]
+    sidecar_reserve_mb = int(getattr(opts, "_sidecar_vram_reserve_mb", 0) or 0)
+    if sidecar_reserve_mb > 0:
+        argv += ["--sidecar-vram-reserve-mb", str(sidecar_reserve_mb)]
     if opts.kv_vram_tokens is not None:
         argv += ["--kv-vram-tokens", str(opts.kv_vram_tokens)]
     if getattr(opts, "kv_tier_dir", None):
@@ -1809,6 +1812,45 @@ def resolve_muse_sidecar_v7_defaults(
     }
 
 
+def estimate_muse_sidecar_vram_reserve_mb(
+    opts,
+    sv7_defaults: dict,
+    target_max_seq_len: int,
+) -> int:
+    qsa_path = sv7_defaults.get("qsa_path")
+    has_memory_or_online = bool(
+        sv7_defaults.get("delta_ple_path")
+        or sv7_defaults.get("semantic_l2_path")
+        or sv7_defaults.get("sleep_lora_path")
+        or sv7_defaults.get("shallow_ple_path")
+        or sv7_defaults.get("online_train_enabled")
+        or getattr(opts, "sidecar_v7_weights", None)
+        or getattr(opts, "sidecar_v7_loop_lora", None)
+        or getattr(opts, "sidecar_v7_dflash_lora", None)
+        or getattr(opts, "sidecar_v7_dstreamer", None)
+        or getattr(opts, "sidecar_v7_ple_bridge", None)
+    )
+    if not qsa_path and not has_memory_or_online:
+        return 0
+    total_bytes = 0
+    if qsa_path:
+        max_conc = max(1, int(getattr(opts, "max_concurrent_requests", 4) or 4))
+        seq_len = max(4096, int(target_max_seq_len or 131072))
+        req_blocks = min(524288, max(1024, (seq_len + 3) // 4))
+        k_cache_bytes = max_conc * 13 * req_blocks * 132
+        prefill_rows = max(
+            2048,
+            int(getattr(opts, "prefill_chunk", None) or getattr(opts, "max_num_batched_tokens", 2048) or 2048),
+        )
+        prefill_norm_bytes = prefill_rows * 6656 * 2
+        sparse_pf_bytes = (128 if seq_len > 131072 else 64) * 1024 * 1024 if sv7_defaults.get("qsa_sparse_prefill", True) else 0
+        total_bytes += (64 * 1024 * 1024) + k_cache_bytes + prefill_norm_bytes + sparse_pf_bytes + (128 * 1024 * 1024)
+    if has_memory_or_online:
+        total_bytes += 128 * 1024 * 1024
+    mb = (total_bytes + (1024 * 1024) - 1) // (1024 * 1024)
+    return ((mb + 63) // 64) * 64
+
+
 def _resolve_sidecar_trainer_script() -> Path | None:
     candidates = [
         _HERE.parents[2] / "tools/sidecar_v7_online_trainer.py",
@@ -2240,6 +2282,17 @@ async def _serve(opts) -> int:
         if cached is not None and codec.supports_parallel_prepare(prompt_processor):
             setattr(prompt_processor, attr, cached)
 
+    sv7_defaults = resolve_muse_sidecar_v7_defaults(
+        opts,
+        str(opts.model_dir),
+        is_muse_glimmer=is_muse_glimmer,
+    )
+    opts._sidecar_vram_reserve_mb = (
+        estimate_muse_sidecar_vram_reserve_mb(opts, sv7_defaults, initial_max_seq_len)
+        if is_muse_glimmer
+        else 0
+    )
+
     compute = _build_compute_client(opts, is_hy4=is_hy4)
     await compute.start()
 
@@ -2344,11 +2397,6 @@ async def _serve(opts) -> int:
         else:
             _log("Vision requested, but compute reported vision_supported=false for this configuration; disabled")
 
-    sv7_defaults = resolve_muse_sidecar_v7_defaults(
-        opts,
-        str(opts.model_dir),
-        is_muse_glimmer=is_muse_glimmer,
-    )
     resolved_qsa_path = sv7_defaults["qsa_path"]
     resolved_delta_ple_path = sv7_defaults["delta_ple_path"]
     resolved_semantic_l2_path = sv7_defaults["semantic_l2_path"]

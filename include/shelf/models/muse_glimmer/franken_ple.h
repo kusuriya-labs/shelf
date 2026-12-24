@@ -144,12 +144,19 @@ public:
     void reset_stats();
     void reset_sequence();
     void push_token(std::int32_t muse_token_id);
-    void seed_prompt_tokens(const std::int32_t* toks, std::uint32_t count);
+    void seed_prompt_tokens(const std::int32_t* toks, std::uint32_t count, std::uint32_t slot = 0u);
     void sync_tokens_for_step(
         int device_id,
         const std::int32_t* h_toks,
         std::uint32_t rows,
-        std::uint32_t first_pos);
+        std::uint32_t first_pos,
+        std::uint32_t slot = 0u);
+    void sync_tokens_for_batch(
+        int device_id,
+        const std::int32_t* h_toks,
+        const std::uint32_t* h_slots,
+        const std::uint32_t* h_positions,
+        std::uint32_t rows);
 
     bool prepare_step_for_mcu(
         int device_id,
@@ -161,7 +168,8 @@ public:
         std::uint32_t num_requests,
         bool has_tree_mask,
         bool abstain_triggered,
-        hipStream_t stream);
+        hipStream_t stream,
+        const std::uint32_t* dev_row_sequence_slots = nullptr);
 
     bool prepare_host_step_for_test(
         int device_id,
@@ -172,6 +180,17 @@ public:
         std::uint32_t num_requests,
         const std::uint32_t* h_rope_positions,
         bool has_tree_mask,
+        bool abstain_triggered,
+        std::uint32_t slot = 0u);
+
+    bool prepare_host_batch_step_for_test(
+        int device_id,
+        const std::int32_t* h_toks,
+        const std::uint32_t* h_slots,
+        const std::uint32_t* h_positions,
+        std::uint32_t rows,
+        const std::uint32_t* h_out_slots,
+        std::uint32_t out_row_count,
         bool abstain_triggered);
 
     bool has_staged_step(int device_id) const noexcept;
@@ -233,12 +252,15 @@ public:
         bool abstain_triggered,
         int device_id,
         hipStream_t stream,
-        std::uint32_t out_row_count = 1u);
+        std::uint32_t out_row_count = 1u,
+        const std::uint32_t* out_slots = nullptr,
+        std::uint32_t num_requests = 1u);
 
     Status shutdown() noexcept;
 
 private:
     static constexpr std::size_t kMaxDevices = 8u;
+    static constexpr std::size_t kMaxSeqSlots = 64u;
     static constexpr std::uint32_t kMaxVerifyRows = 32u;
 
     struct CompletedEnt {
@@ -248,6 +270,20 @@ private:
     struct RecentEnt {
         std::uint64_t sig = 0u;
         std::uint32_t pos = 0u;
+    };
+    struct ChannelEvent {
+        std::uint32_t pos = 0u;
+        std::uint8_t state = 0u;
+        std::uint8_t saw_assistant = 0u;
+        std::uint8_t saw_eq_user = 0u;
+        std::uint8_t is_user_turn = 0u;
+    };
+    struct SeqState {
+        std::vector<std::int32_t> tok_history;
+        std::vector<CompletedEnt> completed_ents;
+        std::vector<RecentEnt> recent_ents;
+        std::vector<ChannelEvent> channel_events;
+        std::uint32_t seq_len = 0u;
     };
     struct DeltaDeviceState {
         bf16_t* d_delta_w_out = nullptr;
@@ -296,10 +332,8 @@ private:
         std::vector<bf16_t> h_shallow_e_conv;
         bool sem_reset_pending = true;
         bool staged_needs_sem_l2 = false;
-        std::vector<std::int32_t> tok_history;
-        std::vector<CompletedEnt> completed_ents;
-        std::vector<RecentEnt> recent_ents;
-        std::uint32_t seq_len = 0u;
+        std::array<SeqState, kMaxSeqSlots> seq_states;
+        std::uint32_t active_slot = 0u;
         std::vector<float> h_delta_stage;
         std::vector<float> h_delta_key_stage;
         std::array<std::uint32_t, static_cast<std::size_t>(kMaxVerifyRows) * 2u> h_delta_meta{};
@@ -330,16 +364,29 @@ private:
         std::uint32_t first_pos);
     bool detect_unknown_identifier_locked(const std::int32_t* toks, std::size_t count) const noexcept;
     void record_host_feedback_locked(std::uint64_t key_or_entry, std::uint32_t kind, std::uint32_t pos);
+    void scan_recent_ents_locked(
+        const std::int32_t* ptr_toks,
+        std::uint32_t n_toks,
+        std::uint32_t base_pos,
+        std::vector<RecentEnt>& out_recent) const;
     void sync_tokens_for_step_locked(
         int device_id,
         const std::int32_t* h_toks,
         std::uint32_t rows,
-        std::uint32_t first_pos);
+        std::uint32_t first_pos,
+        std::uint32_t slot);
+    void sync_tokens_for_batch_locked(
+        int device_id,
+        const std::int32_t* h_toks,
+        const std::uint32_t* h_slots,
+        const std::uint32_t* h_positions,
+        std::uint32_t rows);
     std::uint32_t eval_delta_ple_locked(
         DeltaDeviceState& ds,
         std::uint32_t rows,
         std::uint32_t out_row_count,
-        std::uint32_t& out_eval_rows);
+        std::uint32_t& out_eval_rows,
+        const std::uint32_t* out_slots = nullptr);
     static std::uint32_t compute_primary_chain_rows(
         const std::uint32_t* h_rope_positions,
         std::uint32_t rows,

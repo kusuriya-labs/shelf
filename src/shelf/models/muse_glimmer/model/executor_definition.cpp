@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/dstreamer.h>
+#include <shelf/models/muse_glimmer/franken_ple.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
@@ -157,6 +158,15 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.stop_tokens = config.stop_tokens;
     auto state_ref = std::static_pointer_cast<DirectModelState>(resolved.direct_forward.state);
     definition.post_create = [state_ref = std::move(state_ref)](::shelf::runtime::Executor& ex) -> Status {
+        ex.external_prefix_restore = [](::shelf::state::SequenceSlotId slot,
+                                        std::span<const int32_t> tokens) -> Status {
+            auto& ple = global_muse_franken_ple();
+            if (ple.fast_active() && !tokens.empty()) {
+                ple.seed_prompt_tokens(
+                    tokens.data(), static_cast<std::uint32_t>(tokens.size()), slot);
+            }
+            return Status::make_ok();
+        };
         if (state_ref) {
             ex.custom_decode_cache = state_ref.get();
             if (!ex.is_tp_active()) {

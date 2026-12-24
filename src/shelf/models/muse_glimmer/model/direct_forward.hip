@@ -1031,27 +1031,59 @@ Status run_muse_glimmer_direct_tail(
         (stream != nullptr && hipStreamIsCapturing(stream, &ple_cap) == hipSuccess &&
          ple_cap != hipStreamCaptureStatusNone);
     const bool ple_active =
-        !ple_capturing && ctx.num_requests <= 1u && global_muse_franken_ple().fast_active();
+        !ple_capturing && global_muse_franken_ple().fast_active();
+    std::vector<std::uint32_t> ple_out_slots;
     if (ple_active && ctx.actual_rows > 0u && ctx.row_positions != nullptr &&
         ctx.external_input_count >= 1u && ctx.external_inputs[0] != nullptr) {
         (void)hipGetDevice(&ple_dev_id);
         if (!global_muse_franken_ple().has_prepared_step(ple_dev_id)) {
             const auto* tok_ids = static_cast<const std::int32_t*>(ctx.external_inputs[0]);
             std::vector<std::int32_t> h_toks(ctx.actual_rows, 0);
-            std::uint32_t first_pos = 1u;
+            std::vector<std::uint32_t> h_pos(ctx.actual_rows, 0u);
+            std::vector<std::uint32_t> h_slots(ctx.actual_rows, 0u);
+            const bool has_slots = (ctx.row_sequence_slots != nullptr);
             const bool has_tree =
-                (ctx.spec.tree_anc_offsets != nullptr && ctx.spec.tree_anc_positions != nullptr &&
+                (ctx.num_requests <= 1u &&
+                 ctx.spec.tree_anc_offsets != nullptr && ctx.spec.tree_anc_positions != nullptr &&
                  ctx.rope_positions != nullptr && ctx.actual_rows > 1u);
             std::vector<std::uint32_t> h_rope;
             if (has_tree) h_rope.resize(ctx.actual_rows, 0u);
+            const bool copy_out_rows =
+                (mo > 0u && ctx.num_requests > 1u &&
+                 ctx.batch_context != nullptr && ctx.batch_context->output_rows != nullptr);
+            std::vector<std::uint32_t> h_out_rows;
+            if (copy_out_rows) h_out_rows.resize(mo, 0u);
             if (hipMemcpyAsync(h_toks.data(), tok_ids, ctx.actual_rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
-                hipMemcpyAsync(&first_pos, ctx.row_positions, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                hipMemcpyAsync(h_pos.data(), ctx.row_positions, ctx.actual_rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                (!has_slots || hipMemcpyAsync(h_slots.data(), ctx.row_sequence_slots, ctx.actual_rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess) &&
                 (!has_tree || hipMemcpyAsync(h_rope.data(), ctx.rope_positions, ctx.actual_rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess) &&
+                (!copy_out_rows || hipMemcpyAsync(h_out_rows.data(), ctx.batch_context->output_rows, mo * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess) &&
                 hipStreamSynchronize(stream) == hipSuccess) {
-                const std::uint32_t sync_rows = has_tree
-                    ? FrankenPleRuntime::primary_chain_rows(h_rope.data(), ctx.actual_rows, true)
-                    : ctx.actual_rows;
-                global_muse_franken_ple().sync_tokens_for_step(ple_dev_id, h_toks.data(), sync_rows, first_pos);
+                if (has_tree) {
+                    const std::uint32_t sync_rows =
+                        FrankenPleRuntime::primary_chain_rows(h_rope.data(), ctx.actual_rows, true);
+                    global_muse_franken_ple().sync_tokens_for_step(
+                        ple_dev_id, h_toks.data(), sync_rows, h_pos[0], h_slots[0]);
+                } else if (ctx.num_requests <= 1u) {
+                    global_muse_franken_ple().sync_tokens_for_step(
+                        ple_dev_id, h_toks.data(), ctx.actual_rows, h_pos[0], h_slots[0]);
+                } else {
+                    global_muse_franken_ple().sync_tokens_for_batch(
+                        ple_dev_id, h_toks.data(), h_slots.data(), h_pos.data(), ctx.actual_rows);
+                }
+                if (mo > 0u) {
+                    ple_out_slots.resize(mo, h_slots[0]);
+                    if (copy_out_rows) {
+                        for (std::uint32_t oi = 0u; oi < mo; ++oi) {
+                            const std::uint32_t ri = h_out_rows[oi];
+                            ple_out_slots[oi] = (ri < ctx.actual_rows) ? h_slots[ri] : h_slots[0];
+                        }
+                    } else if (ctx.num_requests > 1u && mo <= ctx.actual_rows) {
+                        for (std::uint32_t oi = 0u; oi < mo; ++oi) {
+                            ple_out_slots[oi] = h_slots[ctx.actual_rows - mo + oi];
+                        }
+                    }
+                }
             }
         }
     }
@@ -1077,7 +1109,9 @@ Status run_muse_glimmer_direct_tail(
         const bool abst = (snap.last_action == SidecarV6AutonomousAction::FlagAbstain) ||
                           (snap.scores.abstain >= 0.85f);
         s = global_muse_franken_ple().apply_readout_injection(
-            selected, mo, abst, ple_dev_id, stream, mo);
+            selected, mo, abst, ple_dev_id, stream, mo,
+            ple_out_slots.empty() ? nullptr : ple_out_slots.data(),
+            ctx.num_requests);
         if (!s.ok()) return s;
     }
     s = direct_rmsnorm(

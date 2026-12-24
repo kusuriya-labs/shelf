@@ -185,6 +185,8 @@ private:
         std::uint32_t* d_sel_page_counts = nullptr;
         std::uint32_t* d_fallback_flags = nullptr;
         std::uint64_t* d_stats = nullptr;
+        bool k_cache_host_pinned = false;
+        bool prefill_norm_host_pinned = false;
     };
     static constexpr std::size_t kMaxDevices = 8u;
     void free_device_state_locked(int dev_id, DeviceState& ds) noexcept;

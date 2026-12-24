@@ -258,6 +258,15 @@ int main(int argc, char** argv) {
         : shelf::state::default_kv_l2_cache_config();
     config.working_set_reserve_bytes =
         static_cast<std::size_t>(opt.working_set_reserve_gib) * 1024ull * 1024ull * 1024ull;
+    unsigned long sidecar_reserve_mb = opt.sidecar_vram_reserve_mb;
+    if (sidecar_reserve_mb == 0u) {
+        if (const char* env = std::getenv("SHELF_SIDECAR_VRAM_RESERVE_MB")) {
+            const unsigned long parsed = std::strtoul(env, nullptr, 10);
+            if (parsed > 0u) sidecar_reserve_mb = parsed;
+        }
+    }
+    config.sidecar_vram_reserve_bytes =
+        static_cast<std::size_t>(sidecar_reserve_mb) * 1024ull * 1024ull;
     config.ja_langmix_guard = opt.ja_langmix_guard;
     config.logit_bias_file = opt.logit_bias_file;
     if (resolved.has_rope_profile) config.rope_profile = resolved.rope_profile;

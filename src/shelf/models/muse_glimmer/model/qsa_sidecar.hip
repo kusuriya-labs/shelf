@@ -845,14 +845,25 @@ void MuseQsaSidecarRuntime::free_device_state_locked(int dev_id, DeviceState& ds
         auto g = gpu::ScopedDevice::create(dev_id);
         (void)g;
         auto fp = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
+        auto fph = [](auto*& p, bool pinned) {
+            if (p) {
+                (void)(pinned ? hipHostFree(p) : hipFree(p));
+                p = nullptr;
+            }
+        };
         fp(ds.d_w_q); fp(ds.d_w_q_scale); fp(ds.d_w_k); fp(ds.d_w_k_scale);
         fp(ds.d_q_ln); fp(ds.d_k_ln); fp(ds.d_head_scale); fp(ds.d_head_bias);
-        fp(ds.d_k_cache_i8); fp(ds.d_k_cache_scale); fp(ds.d_k_partial);
+        fph(ds.d_k_cache_i8, ds.k_cache_host_pinned);
+        fph(ds.d_k_cache_scale, ds.k_cache_host_pinned);
+        fp(ds.d_k_partial);
         fp(ds.d_q_scratch); fp(ds.d_score_scratch); fp(ds.d_cta_sum_scratch);
         fp(ds.d_sel_pages); fp(ds.d_sel_page_counts); fp(ds.d_fallback_flags); fp(ds.d_stats);
-        fp(ds.d_prefill_norm); fp(ds.d_pf_tile_q); fp(ds.d_pf_tile_scores);
+        fph(ds.d_prefill_norm, ds.prefill_norm_host_pinned);
+        fp(ds.d_pf_tile_q); fp(ds.d_pf_tile_scores);
         fp(ds.d_pf_chunk_scores); fp(ds.d_pf_chunk_pages); fp(ds.d_pf_active_k); fp(ds.d_pf_tile_bits);
     }
+    ds.k_cache_host_pinned = false;
+    ds.prefill_norm_host_pinned = false;
     ds.alloc_max_seq = 0u;
     ds.alloc_max_blocks = 0u;
     ds.alloc_prefill_rows = 0u;
@@ -886,7 +897,11 @@ Status MuseQsaSidecarRuntime::ensure_device_ready(
         return hipMalloc(ptr, bytes) == hipSuccess;
     };
     const std::size_t k_blocks_total = static_cast<std::size_t>(req_seq) * kMuseQsaGlobalLayers * req_blocks;
-    const bool ok =
+    const std::size_t k_cache_i8_bytes = k_blocks_total * kMuseQsaHeadDim;
+    const std::size_t k_cache_scale_bytes = k_blocks_total * sizeof(float);
+    const std::size_t k_cache_total_bytes = k_cache_i8_bytes + k_cache_scale_bytes;
+
+    const bool core_ok =
         alloc_ok(reinterpret_cast<void**>(&ds.d_w_q), host_w_q_i8_.size()) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_w_q_scale), host_w_q_scale_.size() * sizeof(float)) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_w_k), host_w_k_i8_.size()) &&
@@ -895,8 +910,6 @@ Status MuseQsaSidecarRuntime::ensure_device_ready(
         alloc_ok(reinterpret_cast<void**>(&ds.d_k_ln), host_k_ln_.size() * sizeof(float)) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_head_scale), host_head_scale_.size() * sizeof(float)) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_head_bias), host_head_bias_.size() * sizeof(float)) &&
-        alloc_ok(reinterpret_cast<void**>(&ds.d_k_cache_i8), k_blocks_total * kMuseQsaHeadDim) &&
-        alloc_ok(reinterpret_cast<void**>(&ds.d_k_cache_scale), k_blocks_total * sizeof(float)) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_k_partial), static_cast<std::size_t>(req_seq) * kMuseQsaGlobalLayers * kMuseQsaHeadDim * sizeof(float)) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_q_scratch), static_cast<std::size_t>(kMuseQsaQHeads + 1u) * kMuseQsaHeadDim * sizeof(float)) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_score_scratch), static_cast<std::size_t>(req_blocks) * sizeof(float)) &&
@@ -904,12 +917,46 @@ Status MuseQsaSidecarRuntime::ensure_device_ready(
         alloc_ok(reinterpret_cast<void**>(&ds.d_sel_pages), static_cast<std::size_t>(kMuseQsaGlobalLayers) * kMuseQsaMaxSelPages * sizeof(std::uint32_t)) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_sel_page_counts), kMuseQsaGlobalLayers * sizeof(std::uint32_t)) &&
         alloc_ok(reinterpret_cast<void**>(&ds.d_fallback_flags), kMuseQsaGlobalLayers * sizeof(std::uint32_t)) &&
-        alloc_ok(reinterpret_cast<void**>(&ds.d_stats), 4u * sizeof(std::uint64_t)) &&
-        alloc_ok(reinterpret_cast<void**>(&ds.d_prefill_norm), static_cast<std::size_t>(4096u) * kMuseQsaHiddenSize * sizeof(bf16_t));
+        alloc_ok(reinterpret_cast<void**>(&ds.d_stats), 4u * sizeof(std::uint64_t));
 
-    if (!ok) {
+    if (!core_ok) {
+        const hipError_t err = hipGetLastError();
         free_device_state_locked(device_id, ds);
-        return Status::hip_error("qsa_sidecar: device alloc failed", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+        return Status::hip_error("qsa_sidecar: device alloc failed", hipGetErrorString(err), __FILE__, __LINE__);
+    }
+
+    std::size_t free_vram = 0u;
+    std::size_t total_vram = 0u;
+    const std::size_t kHeadroomBytes = static_cast<std::size_t>(64u) * 1024u * 1024u;
+    bool try_vram_kcache = false;
+    if (hipMemGetInfo(&free_vram, &total_vram) == hipSuccess) {
+        try_vram_kcache = (free_vram > k_cache_total_bytes + kHeadroomBytes);
+    }
+
+    bool kcache_ok = false;
+    if (try_vram_kcache) {
+        kcache_ok =
+            alloc_ok(reinterpret_cast<void**>(&ds.d_k_cache_i8), k_cache_i8_bytes) &&
+            alloc_ok(reinterpret_cast<void**>(&ds.d_k_cache_scale), k_cache_scale_bytes);
+        if (!kcache_ok) {
+            (void)hipGetLastError();
+            if (ds.d_k_cache_i8) { (void)hipFree(ds.d_k_cache_i8); ds.d_k_cache_i8 = nullptr; }
+            if (ds.d_k_cache_scale) { (void)hipFree(ds.d_k_cache_scale); ds.d_k_cache_scale = nullptr; }
+        } else {
+            ds.k_cache_host_pinned = false;
+        }
+    }
+    if (!kcache_ok) {
+        kcache_ok =
+            (hipHostMalloc(reinterpret_cast<void**>(&ds.d_k_cache_i8), k_cache_i8_bytes, hipHostMallocMapped) == hipSuccess) &&
+            (hipHostMalloc(reinterpret_cast<void**>(&ds.d_k_cache_scale), k_cache_scale_bytes, hipHostMallocMapped) == hipSuccess);
+        ds.k_cache_host_pinned = true;
+    }
+
+    if (!kcache_ok) {
+        const hipError_t err = hipGetLastError();
+        free_device_state_locked(device_id, ds);
+        return Status::hip_error("qsa_sidecar: device alloc failed", hipGetErrorString(err), __FILE__, __LINE__);
     }
 
     const bool cp_ok =
@@ -927,13 +974,14 @@ Status MuseQsaSidecarRuntime::ensure_device_ready(
         hipMemset(ds.d_stats, 0, 4u * sizeof(std::uint64_t)) == hipSuccess;
 
     if (!cp_ok) {
+        const hipError_t err = hipGetLastError();
         free_device_state_locked(device_id, ds);
-        return Status::hip_error("qsa_sidecar: device upload failed", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+        return Status::hip_error("qsa_sidecar: device upload failed", hipGetErrorString(err), __FILE__, __LINE__);
     }
 
     ds.alloc_max_seq = req_seq;
     ds.alloc_max_blocks = req_blocks;
-    ds.alloc_prefill_rows = 4096u;
+    ds.alloc_prefill_rows = 0u;
     return Status::make_ok();
 }
 
@@ -1088,15 +1136,22 @@ Status MuseQsaSidecarRuntime::update_prefill_k_cache(
         auto& ds = devs_[static_cast<std::size_t>(dev_id)];
         if (rows > ds.alloc_prefill_rows || ds.d_prefill_norm == nullptr) {
             if (ds.d_prefill_norm != nullptr) {
-                (void)hipFree(ds.d_prefill_norm);
+                (void)(ds.prefill_norm_host_pinned ? hipHostFree(ds.d_prefill_norm) : hipFree(ds.d_prefill_norm));
                 ds.d_prefill_norm = nullptr;
+                ds.prefill_norm_host_pinned = false;
                 ds.alloc_prefill_rows = 0u;
             }
-            const std::uint32_t new_cap = std::max(rows, 4096u);
-            const hipError_t aerr = hipMalloc(
-                &ds.d_prefill_norm, static_cast<std::size_t>(new_cap) * kMuseQsaHiddenSize * sizeof(bf16_t));
+            const std::uint32_t new_cap = std::max(rows, 2048u);
+            const std::size_t bytes = static_cast<std::size_t>(new_cap) * kMuseQsaHiddenSize * sizeof(bf16_t);
+            hipError_t aerr = hipMalloc(&ds.d_prefill_norm, bytes);
             if (aerr != hipSuccess) {
-                return Status::hip_error("qsa_sidecar prefill norm alloc", hipGetErrorString(aerr), __FILE__, __LINE__);
+                (void)hipGetLastError();
+                ds.d_prefill_norm = nullptr;
+                aerr = hipHostMalloc(reinterpret_cast<void**>(&ds.d_prefill_norm), bytes, hipHostMallocMapped);
+                if (aerr != hipSuccess) {
+                    return Status::hip_error("qsa_sidecar prefill norm alloc", hipGetErrorString(aerr), __FILE__, __LINE__);
+                }
+                ds.prefill_norm_host_pinned = true;
             }
             ds.alloc_prefill_rows = new_cap;
         }
@@ -1224,11 +1279,12 @@ Status MuseQsaSidecarRuntime::try_sparse_prefill(
                 hipMalloc(&ds.d_pf_active_k, sizeof(std::uint32_t)) == hipSuccess &&
                 hipMalloc(&ds.d_pf_tile_bits, static_cast<std::size_t>(need_tiles) * max_words * sizeof(std::uint32_t)) == hipSuccess;
             if (!aok) {
+                (void)hipGetLastError();
                 fp(ds.d_pf_tile_q); fp(ds.d_pf_tile_scores); fp(ds.d_pf_chunk_scores);
                 fp(ds.d_pf_chunk_pages); fp(ds.d_pf_active_k); fp(ds.d_pf_tile_bits);
                 ds.alloc_pf_tiles = 0u;
                 ds.alloc_pf_pages = 0u;
-                return Status::hip_error("qsa_sidecar sparse prefill alloc", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+                return Status::make_ok();
             }
             ds.alloc_pf_tiles = need_tiles;
             ds.alloc_pf_pages = need_pages;
