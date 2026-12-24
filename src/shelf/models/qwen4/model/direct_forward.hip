@@ -2256,8 +2256,13 @@ Result<Qwen4DirectBuildResult> build_qwen4_direct_forward(
     out.hooks.plan_spec.head_screen_weight_slot = state->w_lm_head;
     out.hooks.plan_spec.qsa_window_size = has_qsa ? state->qsa_blocks : 0u;
     out.hooks.plan_spec.qsa_block_size = has_qsa ? state->qsa_compress_ratio : 0u;
-    out.hooks.plan_spec.tp_max_combine_bytes =
+    const std::size_t hidden_combine =
         static_cast<std::size_t>(std::max(options.max_batch_rows, 16u)) * hidden * sizeof(bf16_t);
+    const std::size_t vocab_combine = state->vocab_parallel_lm_head
+        ? static_cast<std::size_t>(std::max<uint32_t>(1u, options.max_output_rows)) *
+              state->out_vocab * sizeof(float)
+        : 0u;
+    out.hooks.plan_spec.tp_max_combine_bytes = std::max(hidden_combine, vocab_combine);
     out.hooks.plan_spec.tp_has_vocab_argmax = state->vocab_parallel_lm_head;
     out.hooks.state = std::move(state);
     return out;

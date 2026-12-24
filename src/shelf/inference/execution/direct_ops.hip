@@ -1372,6 +1372,29 @@ Result<bool> DirectTpSession::combine_vocab_logits_or_argmax(
         }
         return true;
     }
+    const std::size_t row_bytes = static_cast<std::size_t>(vocab) * sizeof(float);
+    const std::size_t cap = barrier->graph_inbox_capacity();
+    if (!ctx.capturing_graph && cap != 0u) {
+        const std::size_t chunk_cap = row_bytes != 0u ? (cap / row_bytes) : 0u;
+        if (chunk_cap == 0u) {
+            return Status::unsupported(
+                "tp inbox is smaller than one vocab logits row", __FILE__, __LINE__);
+        }
+        if (rows > chunk_cap) {
+            const uint32_t max_chunk_rows =
+                static_cast<uint32_t>(std::min<std::size_t>(chunk_cap, rows));
+            uint32_t offset = 0u;
+            while (offset < rows) {
+                const uint32_t take = std::min(max_chunk_rows, rows - offset);
+                Status st = combine_hidden_sum(
+                    logits + static_cast<std::size_t>(offset) * vocab,
+                    take, vocab, vocab, ValueDType::F32, stream);
+                if (!st.ok()) return st;
+                offset += take;
+            }
+            return false;
+        }
+    }
     Status st = combine_hidden_sum(logits, rows, vocab, vocab, ValueDType::F32, stream);
     if (!st.ok()) return st;
     return false;

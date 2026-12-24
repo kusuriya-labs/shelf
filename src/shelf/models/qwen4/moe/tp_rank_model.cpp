@@ -216,6 +216,8 @@ public:
         const bool mtp_split = model_.weights().mtp_split;
         direct_options.tp_size = mtp_split ? context_.tp_size : 1u;
         direct_options.tp_rank = mtp_split ? context_.tp_rank : 0u;
+        direct_options.lm_head_tp_size = mtp_split ? context_.lm_head_tp_size : 1u;
+        direct_options.lm_head_tp_rank = mtp_split ? context_.lm_head_tp_rank : 0u;
         direct_options.rope_attention_factor = options.rope_profile.attention_factor;
         direct_options.max_batch_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
         direct_options.max_output_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
@@ -313,6 +315,9 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
         cfg, config.tp_size, config.tp_rank, false);
     if (!context_result.ok()) return context_result.status();
     auto context = context_result.release();
+    // Qwen4MoeModel::load_from_safetensors keeps lm_head replicated (shard_lm_head = false).
+    context.lm_head_tp_size = 1u;
+    context.lm_head_tp_rank = 0u;
     context.global_num_experts = static_cast<std::uint32_t>(cfg.ffn.num_experts);
     context.local_shared_expert_intermediate_size =
         static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size);

@@ -1,9 +1,11 @@
 #include <shelf/models/qwen4/model/weights.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/qwen4/exp/executor_definition.h>
 #include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/tp/tensor_parallel_context.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -260,6 +262,181 @@ int main() {
             return 1;
         }
         compare_plans(plan_a.value(), plan_b.value(), "qwen4moe");
+    }
+
+    {
+        q4::Qwen4TextConfig tp_cfg = make_config();
+        tp_cfg.vocab_size = 248320u;
+        tp_cfg.hidden_size = 2048u;
+        tp_cfg.hc_count = 4u;
+        tp_cfg.hc_lowrank = 64u;
+        const std::uint32_t tp_width = tp_cfg.hc_count * tp_cfg.hidden_size;
+        const std::uint32_t local_vocab = tp_cfg.vocab_size / 2u;
+
+        auto make_tp_hyper = [&]() {
+            q4::Qwen4HyperConnectionWeights w;
+            w.input_mix_down = matrix(tp_cfg.hc_lowrank, tp_width);
+            w.input_mix_up = matrix(tp_width, tp_cfg.hc_lowrank);
+            w.block_inject = matrix(tp_cfg.hc_count, tp_width);
+            return w;
+        };
+
+        auto make_tp_weights = [&]() {
+            q4::moe::Qwen4MoeRankWeights w;
+            w.embed_tokens = matrix(tp_cfg.vocab_size, tp_cfg.hidden_size);
+            w.lm_head = matrix(local_vocab, tp_cfg.hidden_size);
+            w.lm_head.partition = shelf::weights::TensorPartitionDesc{
+                0,
+                0u,
+                2u,
+                {static_cast<std::int64_t>(tp_cfg.vocab_size),
+                 static_cast<std::int64_t>(tp_cfg.hidden_size)},
+                {shelf::weights::TensorPartitionRange{0u, local_vocab}}};
+            w.mixer = make_tp_hyper();
+            w.layers.resize(tp_cfg.num_hidden_layers);
+            w.ffn.resize(tp_cfg.num_hidden_layers);
+            for (std::uint32_t li = 0u; li < tp_cfg.num_hidden_layers; ++li) {
+                auto& layer = w.layers[li];
+                auto& ffn = w.ffn[li];
+                layer.attn_hyper_connection = make_tp_hyper();
+                layer.mlp_hyper_connection = make_tp_hyper();
+                layer.attention.is_gdn = li == 0u;
+                if (layer.attention.is_gdn) {
+                    layer.attention.in_proj_qkv = matrix(kGdnConv / 2u, tp_cfg.hidden_size);
+                    layer.attention.in_proj_z = matrix(kGdnValue / 2u, tp_cfg.hidden_size);
+                    layer.attention.in_proj_b = matrix(kGdnValueHeads / 2u, tp_cfg.hidden_size);
+                    layer.attention.in_proj_a = matrix(kGdnValueHeads / 2u, tp_cfg.hidden_size);
+                    layer.attention.out_proj = matrix(tp_cfg.hidden_size, kGdnValue / 2u);
+                } else {
+                    layer.attention.q_proj = matrix(kQFeatures, tp_cfg.hidden_size);
+                    layer.attention.k_proj = matrix(kKvFeatures, tp_cfg.hidden_size);
+                    layer.attention.v_proj = matrix(kKvFeatures, tp_cfg.hidden_size);
+                    layer.attention.o_proj = matrix(tp_cfg.hidden_size, kQFeatures / 2u);
+                    layer.attention.index_qk_proj =
+                        matrix((kIndexHeads + 1u) * kIndexDim, tp_cfg.hidden_size);
+                }
+                ffn.router = matrix(kExperts, tp_cfg.hidden_size);
+                ffn.shared_gate = matrix(1u, tp_cfg.hidden_size);
+                ffn.shared_gate_proj = matrix(kShared / 2u, tp_cfg.hidden_size);
+                ffn.shared_up_proj = matrix(kShared / 2u, tp_cfg.hidden_size);
+                ffn.shared_down_proj = matrix(tp_cfg.hidden_size, kShared / 2u);
+                ffn.gate_experts = experts(kIntermediate / 2u, tp_cfg.hidden_size);
+                ffn.up_experts = experts(kIntermediate / 2u, tp_cfg.hidden_size);
+                ffn.down_experts = experts(tp_cfg.hidden_size, kIntermediate / 2u);
+                ffn.num_experts = kExperts;
+                ffn.gate_experts_host = empty_host(kIntermediate / 2u, tp_cfg.hidden_size);
+                ffn.up_experts_host = empty_host(kIntermediate / 2u, tp_cfg.hidden_size);
+                ffn.down_experts_host = empty_host(tp_cfg.hidden_size, kIntermediate / 2u);
+            }
+            w.mtp.present = true;
+            w.mtp_split = true;
+            w.mtp.fc_hidden = matrix(tp_width, tp_width);
+            w.mtp.fc_embedding = matrix(tp_width, tp_cfg.hidden_size);
+            w.mtp.mixer = make_tp_hyper();
+            w.mtp.layer.attn_hyper_connection = make_tp_hyper();
+            w.mtp.layer.mlp_hyper_connection = make_tp_hyper();
+            w.mtp.layer.attention.is_gdn = false;
+            w.mtp.layer.attention.q_proj = matrix(kQFeatures, tp_cfg.hidden_size);
+            w.mtp.layer.attention.k_proj = matrix(kKvFeatures, tp_cfg.hidden_size);
+            w.mtp.layer.attention.v_proj = matrix(kKvFeatures, tp_cfg.hidden_size);
+            w.mtp.layer.attention.o_proj = matrix(tp_cfg.hidden_size, kQFeatures / 2u);
+            w.mtp_ffn = w.ffn[1];
+            return w;
+        };
+
+        rt::TensorParallelContext tp2;
+        tp2.tp_size = 2u;
+        tp2.tp_rank = 0u;
+        tp2.lm_head_tp_size = 2u;
+        tp2.lm_head_tp_rank = 0u;
+        tp2.vocab_parallel_lm_head = true;
+        tp2.local_vocab_size = local_vocab;
+        tp2.local_attention_heads = kQHeads / 2u;
+        tp2.local_key_value_heads = kKvHeads;
+        tp2.local_gdn_key_heads = kGdnKeyHeads / 2u;
+        tp2.local_gdn_value_heads = kGdnValueHeads / 2u;
+        tp2.local_moe_intermediate_size = kIntermediate / 2u;
+        tp2.local_shared_expert_intermediate_size = kShared / 2u;
+        tp2.global_num_experts = kExperts;
+
+        auto moe_adopted = shelf::qwen4::moe::Qwen4MoeModel::adopt(make_tp_weights(), tp_cfg);
+        check(moe_adopted.ok(), "qwen4moe tp2 adopt");
+        if (moe_adopted.ok()) {
+            rt::ExecutorConfig mtp_cfg = make_exec_config();
+            mtp_cfg.tp = &tp2;
+            mtp_cfg.max_batch_rows = 2048u;
+            mtp_cfg.max_scheduled_requests = 16u;
+            mtp_cfg.max_scheduled_output_rows = 48u;
+            auto def = shelf::qwen4::moe::build_model_definition(moe_adopted.value(), mtp_cfg);
+            check(def.ok(), "qwen4moe tp2 mtp definition");
+            if (def.ok()) {
+                const auto& spec = def.value().config.direct_forward.plan_spec;
+                const std::size_t want_vocab =
+                    static_cast<std::size_t>(48u) * tp_cfg.vocab_size * sizeof(float);
+                const std::size_t hidden_bytes =
+                    static_cast<std::size_t>(2048u) * tp_cfg.hidden_size * sizeof(shelf::bf16_t);
+                check(want_vocab > hidden_bytes, "qwen4moe tp2 vocab exceeds hidden");
+                check(spec.tp_has_vocab_argmax, "qwen4moe tp2 vocab argmax flag");
+                check(spec.tp_max_combine_bytes == want_vocab,
+                      "qwen4moe tp2 inbox covers vocab combine");
+            }
+
+            rt::ExecutorConfig ar_cfg = make_exec_config();
+            ar_cfg.tp = &tp2;
+            ar_cfg.max_batch_rows = 2048u;
+            ar_cfg.max_scheduled_requests = 32u;
+            ar_cfg.max_scheduled_output_rows = 0u;
+            auto ar_def = shelf::qwen4::moe::build_model_definition(moe_adopted.value(), ar_cfg);
+            check(ar_def.ok(), "qwen4moe tp2 ar32 definition");
+            if (ar_def.ok()) {
+                const std::size_t want_vocab =
+                    static_cast<std::size_t>(32u) * tp_cfg.vocab_size * sizeof(float);
+                check(ar_def.value().config.direct_forward.plan_spec.tp_max_combine_bytes ==
+                          want_vocab,
+                      "qwen4moe tp2 ar32 fallback output rows cover vocab combine");
+            }
+
+            q4::Qwen4DirectOptions mtp_direct_opts;
+            mtp_direct_opts.max_context_tokens = 128u;
+            mtp_direct_opts.tp_size = 2u;
+            mtp_direct_opts.tp_rank = 0u;
+            mtp_direct_opts.lm_head_tp_size = 2u;
+            mtp_direct_opts.lm_head_tp_rank = 0u;
+            mtp_direct_opts.max_batch_rows = 2048u;
+            mtp_direct_opts.max_output_rows = 2048u;
+            auto mtp_built = q4::build_qwen4_mtp_direct_forward(
+                tp_cfg, moe_adopted.value().weights(), mtp_direct_opts);
+            check(mtp_built.ok(), "qwen4 mtp tp2 direct build");
+            if (mtp_built.ok()) {
+                const auto& mspec = mtp_built.value().hooks.plan_spec;
+                const std::size_t want_hidden =
+                    static_cast<std::size_t>(2048u) * tp_cfg.hidden_size * sizeof(shelf::bf16_t);
+                check(mspec.tp_max_combine_bytes == want_hidden,
+                      "qwen4 mtp tp2 keeps hidden combine without prefill vocab blowup");
+                check(mspec.tp_has_vocab_argmax, "qwen4 mtp tp2 reports vocab argmax");
+                check(mspec.logits_width == tp_cfg.vocab_size, "qwen4 mtp tp2 reports vocab width");
+            }
+        }
+
+        auto exp_adopted = shelf::qwen4::exp::Qwen4ExpModel::adopt(make_tp_weights(), tp_cfg);
+        check(exp_adopted.ok(), "qwen4exp tp2 adopt");
+        if (exp_adopted.ok()) {
+            rt::ExecutorConfig exp_cfg = make_exec_config();
+            exp_cfg.tp = &tp2;
+            exp_cfg.max_batch_rows = 2048u;
+            exp_cfg.max_scheduled_requests = 16u;
+            exp_cfg.max_scheduled_output_rows = 16u;
+            auto def = shelf::qwen4::exp::build_qwen4exp_model_definition(
+                exp_adopted.value(), exp_cfg);
+            check(def.ok(), "qwen4exp tp2 definition");
+            if (def.ok()) {
+                const std::size_t want_vocab =
+                    static_cast<std::size_t>(16u) * tp_cfg.vocab_size * sizeof(float);
+                check(def.value().config.direct_forward.plan_spec.tp_max_combine_bytes ==
+                          want_vocab,
+                      "qwen4exp tp2 inbox covers vocab combine");
+            }
+        }
     }
 
     std::printf("test_qwen4_definition_contract: %s\n",

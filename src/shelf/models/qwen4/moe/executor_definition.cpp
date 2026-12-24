@@ -43,8 +43,9 @@ Result<runtime::ModelDefinition> build_model_definition(
     direct_opts.expose_wide_hidden = config.emit_normed_token_hidden;
     direct_opts.enable_cvec = true;
     direct_opts.max_batch_rows = config.max_batch_rows != 0u ? config.max_batch_rows : 16u;
-    direct_opts.max_output_rows =
-        config.max_scheduled_output_rows != 0u ? config.max_scheduled_output_rows : 16u;
+    direct_opts.max_output_rows = config.max_scheduled_output_rows != 0u
+        ? config.max_scheduled_output_rows
+        : std::max(config.max_scheduled_requests, 16u);
     auto direct = qwen4::build_qwen4_direct_forward(cfg, model.weights(), direct_opts);
     if (!direct.ok()) return direct.status();
 

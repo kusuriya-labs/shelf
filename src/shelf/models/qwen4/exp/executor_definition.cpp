@@ -48,8 +48,9 @@ Result<::shelf::runtime::ModelDefinition> build_qwen4exp_model_definition(
     direct_opts.enable_cvec =
         !qwen4::qwen4_flashnext_megakernel_capable(cfg, model.weights());
     direct_opts.max_batch_rows = config.max_batch_rows != 0u ? config.max_batch_rows : 16u;
-    direct_opts.max_output_rows =
-        config.max_scheduled_output_rows != 0u ? config.max_scheduled_output_rows : 16u;
+    direct_opts.max_output_rows = config.max_scheduled_output_rows != 0u
+        ? config.max_scheduled_output_rows
+        : std::max(config.max_scheduled_requests, 16u);
     auto direct = build_qwen4_direct_forward(cfg, model.weights(), direct_opts);
     if (!direct.ok()) return direct.status();
 

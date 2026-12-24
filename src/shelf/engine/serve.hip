@@ -1215,6 +1215,8 @@ struct ServeController::Impl {
         batch.num_verify_requests = 0u;
         batch.num_prefill_requests = batch.num_requests;
         batch.speculative_verify = false;
+        batch.sampled_ids_only =
+            state.config_.sampled_ids_only && !state.config_.require_exact_logits;
 
         auto* tp = state.tp_coordinator_;
         std::vector<bf16_t> ple_buf;

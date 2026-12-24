@@ -114,10 +114,22 @@ public:
 };
 
 std::size_t tp_inbox_bytes(const Executor& executor, uint32_t& argmax_rows) {
-    if (executor.config.direct_forward.plan_spec.tp_has_vocab_argmax && tp_argmax_enabled()) {
-        argmax_rows = std::max(argmax_rows, executor.config.max_scheduled_output_rows);
+    const auto& spec = executor.config.direct_forward.plan_spec;
+    std::size_t bytes = spec.tp_max_combine_bytes;
+    if (spec.tp_has_vocab_argmax) {
+        const uint32_t out_rows = executor.config.max_scheduled_output_rows != 0u
+            ? executor.config.max_scheduled_output_rows
+            : std::max<uint32_t>(1u, executor.config.max_scheduled_requests);
+        if (tp_argmax_enabled()) {
+            argmax_rows = std::max(argmax_rows, out_rows);
+        }
+        if (spec.logits_width != 0u) {
+            const std::size_t vocab_bytes =
+                static_cast<std::size_t>(out_rows) * spec.logits_width * sizeof(float);
+            bytes = std::max(bytes, vocab_bytes);
+        }
     }
-    return executor.config.direct_forward.plan_spec.tp_max_combine_bytes;
+    return bytes;
 }
 
 }
