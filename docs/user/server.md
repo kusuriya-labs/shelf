@@ -263,6 +263,8 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--sidecar-v7-semantic-l2 SIDECAR_V7_SEMANTIC_L2` | L2 意味記憶テーブル（.sfl2m、Mip2 LINEAR サンプラ） |
 | Advanced | `--sidecar-v7-loop-lora SIDECAR_V7_LOOP_LORA` | Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr、--sidecar-v7-profile experimental 時のみ有効） |
 | Advanced | `--sidecar-v7-sleep-lora SIDECAR_V7_SLEEP_LORA` | L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr） |
+| Advanced | `--sidecar-v7-dflash-lora SIDECAR_V7_DFLASH_LORA` | DFlash-2 オンライン追従 SwiGLU-LoRA 重みファイル（.sfdl、既定 OFF） |
+| Advanced | `--sidecar-v7-dstreamer SIDECAR_V7_DSTREAMER` | MuseGlimmer モデル内蔵 DStreamer 重みファイル（.sfds、既定 OFF） |
 | Advanced | `--sidecar-v7-telemetry-dir SIDECAR_V7_TELEMETRY_DIR` | オンライン継続学習用の軽量テレメトリ書出しディレクトリ（既定 OFF） |
 | Advanced | `--muse-stop-to-answer` | MuseGlimmer の思考自動停止・回答橋渡し（StopToAnswer）を有効化 |
 | Advanced | `--no-muse-stop-to-answer` | MuseGlimmer の StopToAnswer を無効化 |

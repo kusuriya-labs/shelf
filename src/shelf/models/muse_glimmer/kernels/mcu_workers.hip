@@ -2970,7 +2970,7 @@ void shelf_muse_mcu_post_ff_tap_next_pre_attn(const MuseMcuLayerNodeArgs* na) {
             }
             __syncthreads();
         }
-        if ((na->flags & kMuseMcuNodeFlagReadOnlyKv) == 0u &&
+        if (((na->flags & kMuseMcuNodeFlagReadOnlyKv) == 0u || d.dstreamer_active != 0u) &&
             d.sleep_lora_a != nullptr && d.sleep_lora_b != nullptr &&
             d.sleep_lora_scale != 0.0f && d.sleep_lora_rank > 0u &&
             d.sleep_lora_slots >= 8u && d.layer_count >= 4u &&
@@ -3026,6 +3026,22 @@ void shelf_muse_mcu_post_ff_tap_next_pre_attn(const MuseMcuLayerNodeArgs* na) {
                 if (sel_dst != nullptr) sel_dst[i] = bv;
             }
             __syncthreads();
+        }
+        if (d.dstreamer_anchor_hidden != nullptr && d.dstreamer_active == 0u &&
+            (na->flags & kMuseMcuNodeFlagReadOnlyKv) == 0u &&
+            lidx + 1u == d.layer_count) {
+            const std::uint32_t slot = (d.slots != nullptr) ? d.slots[m] : 0u;
+            const bool first_row_for_slot =
+                (m == 0u) || (d.slots == nullptr) || (d.slots[m - 1u] != slot);
+            if (slot < 64u && first_row_for_slot) {
+                bf16_t* dst =
+                    d.dstreamer_anchor_hidden + static_cast<std::size_t>(slot) * kMuseMcuHidden;
+                for (std::uint32_t i4 = t; i4 < kMuseMcuHidden / 4u; i4 += 512u) {
+                    const std::uint32_t i = i4 * 4u;
+                    *reinterpret_cast<uint2*>(dst + i) =
+                        *reinterpret_cast<const uint2*>(s_norm + i);
+                }
+            }
         }
         if (d.tap_telemetry_enabled != 0u && d.ctrl != nullptr && m == 0u &&
             (lidx == 25u || lidx == 49u)) {
@@ -4526,6 +4542,135 @@ void shelf_muse_mcu_shallow_ple_inject(const MuseMcuLayerNodeArgs* na) {
                 for (std::uint32_t p = 0u; p < 4u; ++p) {
                     quant_group_from_f32_warp(x0, x1, x2, x3, nl.suh[p], &w.codes[p][g][0][0][0][0], &w.scales[p][g][m], g, m, lane);
                 }
+            }
+        }
+    }
+    ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
+}
+
+__global__ __launch_bounds__(512)
+void shelf_muse_mcu_dstreamer_prep(const MuseMcuLayerNodeArgs* na) {
+    ::shelf::runtime::gpu_mcu::mcu_chain_wait_1d<true>();
+    const MuseMcuDynamicArgs& d = *na->dyn;
+    MuseMcuWorkspace& w = *d.workspace;
+    const std::uint32_t m = blockIdx.x;
+    const std::uint32_t lidx = na->layer_idx;
+    if (m < d.rows && lidx < d.layer_count) {
+        const std::uint32_t t = threadIdx.x;
+        const std::uint32_t wave = t >> 5u;
+        const std::uint32_t lane = t & 31u;
+        __shared__ alignas(16) bf16_t s_emb[kMuseMcuHidden];
+        __shared__ float partial[16];
+        __shared__ float s_cond[kMuseMcuMaxLoraRank];
+
+        if (m == 0u && t < kMuseMcuMaxLayers) {
+            w.kv_centroid_done[t] = 0u;
+        }
+        const std::int32_t raw_tok = (m == 0u && d.token_ids != nullptr)
+            ? d.token_ids[0]
+            : d.dstreamer_mask_token_id;
+        const std::int64_t rel =
+            static_cast<std::int64_t>(raw_tok) - static_cast<std::int64_t>(d.embed_vocab_offset);
+        const bool tok_ok = (rel >= 0 && static_cast<std::uint64_t>(rel) < static_cast<std::uint64_t>(d.embed_vocab));
+        if (!tok_ok) {
+            for (std::uint32_t i4 = t; i4 < kMuseMcuHidden / 4u; i4 += 512u) {
+                *reinterpret_cast<uint2*>(s_emb + i4 * 4u) = make_uint2(0u, 0u);
+            }
+        } else if (d.embed_bf16 != nullptr) {
+            const bf16_t* erow = d.embed_bf16 + static_cast<std::size_t>(rel) * kMuseMcuHidden;
+            for (std::uint32_t i4 = t; i4 < kMuseMcuHidden / 4u; i4 += 512u) {
+                *reinterpret_cast<uint2*>(s_emb + i4 * 4u) = *reinterpret_cast<const uint2*>(erow + i4 * 4u);
+            }
+        } else if (d.embed_i8_codes != nullptr && d.embed_i8_scales != nullptr) {
+            const std::int8_t* crow = d.embed_i8_codes + static_cast<std::size_t>(rel) * kMuseMcuHidden;
+            const std::uint16_t* srow = d.embed_i8_scales + static_cast<std::size_t>(rel) * (kMuseMcuHidden >> 5u);
+            for (std::uint32_t i4 = t; i4 < kMuseMcuHidden / 4u; i4 += 512u) {
+                const std::uint32_t i = i4 * 4u;
+                const std::uint32_t cw = *reinterpret_cast<const std::uint32_t*>(crow + i);
+                const float sc = f16_bits_to_f32(srow[i >> 5u]);
+                const std::int8_t b0 = static_cast<std::int8_t>(cw & 0xFFu);
+                const std::int8_t b1 = static_cast<std::int8_t>((cw >> 8u) & 0xFFu);
+                const std::int8_t b2 = static_cast<std::int8_t>((cw >> 16u) & 0xFFu);
+                const std::int8_t b3 = static_cast<std::int8_t>((cw >> 24u) & 0xFFu);
+                *reinterpret_cast<uint2*>(s_emb + i) = make_uint2(
+                    static_cast<std::uint32_t>(to_bf16(static_cast<float>(b0) * sc).data) |
+                        (static_cast<std::uint32_t>(to_bf16(static_cast<float>(b1) * sc).data) << 16u),
+                    static_cast<std::uint32_t>(to_bf16(static_cast<float>(b2) * sc).data) |
+                        (static_cast<std::uint32_t>(to_bf16(static_cast<float>(b3) * sc).data) << 16u));
+            }
+        }
+        __syncthreads();
+        const float inv_emb = inverse_rms_hidden_cta<512u>(s_emb, d.rms_norm_eps, partial);
+        for (std::uint32_t i4 = t; i4 < kMuseMcuHidden / 4u; i4 += 512u) {
+            const std::uint32_t i = i4 * 4u;
+            const uint2 eraw = *reinterpret_cast<const uint2*>(s_emb + i);
+            *reinterpret_cast<uint2*>(s_emb + i) = make_uint2(
+                static_cast<std::uint32_t>(to_bf16(bf16_bits_to_f32(static_cast<std::uint16_t>(eraw.x & 0xFFFFu)) * inv_emb).data) |
+                    (static_cast<std::uint32_t>(to_bf16(bf16_bits_to_f32(static_cast<std::uint16_t>(eraw.x >> 16u)) * inv_emb).data) << 16u),
+                static_cast<std::uint32_t>(to_bf16(bf16_bits_to_f32(static_cast<std::uint16_t>(eraw.y & 0xFFFFu)) * inv_emb).data) |
+                    (static_cast<std::uint32_t>(to_bf16(bf16_bits_to_f32(static_cast<std::uint16_t>(eraw.y >> 16u)) * inv_emb).data) << 16u));
+        }
+        __syncthreads();
+
+        if (m >= 1u) {
+            const std::uint32_t crank =
+                (d.dstreamer_cond_a != nullptr && d.dstreamer_cond_b != nullptr &&
+                 d.dstreamer_anchor_hidden != nullptr && d.dstreamer_cond_rank > 0u)
+                    ? min(d.dstreamer_cond_rank, kMuseMcuMaxLoraRank)
+                    : 0u;
+            for (std::uint32_t r = 0u; r < crank; ++r) {
+                const bf16_t* row_a = d.dstreamer_cond_a + static_cast<std::size_t>(r) * kMuseMcuHidden;
+                float acc = 0.0f;
+                for (std::uint32_t i = t; i < kMuseMcuHidden; i += 512u) {
+                    acc += bf16_to_f32(d.dstreamer_anchor_hidden[i]) * bf16_to_f32(row_a[i]);
+                }
+                const float ws = device::wave32_sum(acc);
+                if (lane == 0u) partial[wave] = ws;
+                __syncthreads();
+                if (t == 0u) {
+                    float tot = 0.0f;
+                    #pragma unroll
+                    for (std::uint32_t wi = 0u; wi < 16u; ++wi) tot += partial[wi];
+                    s_cond[r] = (tot / (1.0f + __expf(-tot))) * d.dstreamer_alpha;
+                }
+                __syncthreads();
+            }
+            const bf16_t* pe = (d.dstreamer_pos_emb != nullptr)
+                ? (d.dstreamer_pos_emb + static_cast<std::size_t>(m - 1u) * kMuseMcuHidden)
+                : nullptr;
+            for (std::uint32_t i = t; i < kMuseMcuHidden; i += 512u) {
+                float v = bf16_to_f32(s_emb[i]);
+                if (pe != nullptr) v += bf16_to_f32(pe[i]);
+                for (std::uint32_t r = 0u; r < crank; ++r) {
+                    const bf16_t* row_b = d.dstreamer_cond_b + static_cast<std::size_t>(r) * kMuseMcuHidden;
+                    v += s_cond[r] * bf16_to_f32(row_b[i]);
+                }
+                const bf16_t bv = to_bf16(v);
+                s_emb[i] = bv;
+                w.hidden[m][i] = bv;
+            }
+        } else {
+            for (std::uint32_t i4 = t; i4 < kMuseMcuHidden / 4u; i4 += 512u) {
+                const std::uint32_t i = i4 * 4u;
+                *reinterpret_cast<uint2*>(w.hidden[0] + i) = *reinterpret_cast<const uint2*>(s_emb + i);
+            }
+        }
+        __syncthreads();
+
+        const MuseGlimmerLayerDesc& l = d.layers[lidx];
+        const float inv = inverse_rms_hidden_cta<512u>(s_emb, d.rms_norm_eps, partial);
+        constexpr std::uint32_t kGroups = kMuseMcuHidden / 128u;
+        for (std::uint32_t g = wave; g < kGroups; g += 16u) {
+            const std::uint32_t base = g * 128u + lane * 4u;
+            const uint2 hraw = *reinterpret_cast<const uint2*>(s_emb + base);
+            const uint2 wraw = *reinterpret_cast<const uint2*>(l.input_layernorm + base);
+            const float x0 = bf16_to_f32(to_bf16((bf16_bits_to_f32(static_cast<std::uint16_t>(hraw.x & 0xFFFFu)) * inv) * (1.0f + bf16_bits_to_f32(static_cast<std::uint16_t>(wraw.x & 0xFFFFu)))));
+            const float x1 = bf16_to_f32(to_bf16((bf16_bits_to_f32(static_cast<std::uint16_t>(hraw.x >> 16u)) * inv) * (1.0f + bf16_bits_to_f32(static_cast<std::uint16_t>(wraw.x >> 16u)))));
+            const float x2 = bf16_to_f32(to_bf16((bf16_bits_to_f32(static_cast<std::uint16_t>(hraw.y & 0xFFFFu)) * inv) * (1.0f + bf16_bits_to_f32(static_cast<std::uint16_t>(wraw.y & 0xFFFFu)))));
+            const float x3 = bf16_to_f32(to_bf16((bf16_bits_to_f32(static_cast<std::uint16_t>(hraw.y >> 16u)) * inv) * (1.0f + bf16_bits_to_f32(static_cast<std::uint16_t>(wraw.y >> 16u)))));
+            #pragma unroll
+            for (std::uint32_t p = 0u; p < 4u; ++p) {
+                quant_group_from_f32_warp(x0, x1, x2, x3, l.suh[p], &w.codes[p][g][0][0][0][0], &w.scales[p][g][m], g, m, lane);
             }
         }
     }

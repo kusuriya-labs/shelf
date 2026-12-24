@@ -2240,7 +2240,11 @@ Result<StepResult> ContinuousBatcher::step() {
     }
 
     std::vector<ExecuteBatchOptions> verify_options;
-    if (config_.ngram.enabled && !dflash2_available()) {
+    const bool in_model_draft_on =
+        static_cast<bool>(executor_.in_model_draft_active) &&
+        executor_.in_model_draft_active() &&
+        static_cast<bool>(executor_.in_model_draft_proposer);
+    if ((config_.ngram.enabled || in_model_draft_on) && !dflash2_available()) {
         const Status st = plan_ngram_round(plan, active_requests, kv_state);
         if (!st.ok()) return st;
         if (plan.batch.num_verify_requests != 0u) {
@@ -2557,6 +2561,7 @@ Result<StepResult> ContinuousBatcher::step() {
             ((!executor_.is_tp_active() && tp_batch_hook_ == nullptr) || tp2_burst_candidate) &&
             !dflash2_available() &&
             !config_.ngram.enabled &&
+            !in_model_draft_on &&
             prefix_cache_ == nullptr &&
             !::shelf::runtime::logit_bias_enabled() &&
             !ja_langmix_guard_enabled() &&
@@ -4423,17 +4428,37 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
                                          KVBankerState& kv) {
     const uint32_t count = plan.batch.num_requests;
     ngram_tree_ = {};
-    const uint32_t configured_k = config_.ngram.num_drafts != 0u ? config_.ngram.num_drafts : 15u;
-    if (count >= kNgramDecodeOnlyBatchSize || plan.batch.num_decode_requests != count ||
+    const bool ngram_on = config_.ngram.enabled;
+    const bool dstreamer_on =
+        static_cast<bool>(executor_.in_model_draft_active) &&
+        executor_.in_model_draft_active() &&
+        static_cast<bool>(executor_.in_model_draft_proposer);
+    const uint32_t ngram_k = config_.ngram.num_drafts != 0u ? config_.ngram.num_drafts : 15u;
+    const uint32_t ds_k =
+        (dstreamer_on && executor_.in_model_draft_count)
+            ? std::clamp<uint32_t>(executor_.in_model_draft_count(), 1u, OnlineNgramProposal::kMaxDraftTokens)
+            : 7u;
+    const uint32_t configured_k =
+        ngram_on ? (dstreamer_on ? std::max(ngram_k, ds_k) : ngram_k) : ds_k;
+    const uint32_t max_batch = dstreamer_on ? 16u : (kNgramDecodeOnlyBatchSize - 1u);
+    if (count == 0u || count > max_batch || plan.batch.num_decode_requests != count ||
         active.size() != count ||
         executor_.config.external_hidden_input || executor_.uses_qsa_state ||
         executor_.uses_ple_conv_state || configured_k > OnlineNgramProposal::kMaxDraftTokens) {
         return Status::make_ok();
     }
-    const uint32_t history_capacity = standalone_ngram_max_rows(
-        executor_.config.max_scheduled_requests, configured_k);
-    const uint32_t budget = std::min({standalone_ngram_max_rows(count, configured_k),
-        history_capacity, config_.max_num_batched_tokens, executor_.config.max_scheduled_output_rows});
+    const uint32_t out_cap = executor_.config.max_scheduled_output_rows != 0u
+        ? executor_.config.max_scheduled_output_rows
+        : executor_.config.max_scheduled_requests;
+    uint32_t budget = std::min({
+        dstreamer_on ? (count * (configured_k + 1u)) : standalone_ngram_max_rows(count, configured_k),
+        config_.max_num_batched_tokens,
+        out_cap});
+    if (gdn_pool_.num_gdn_states() > 0u) {
+        const uint32_t history_capacity = standalone_ngram_max_rows(
+            executor_.config.max_scheduled_requests, configured_k);
+        budget = std::min(budget, history_capacity);
+    }
     if (budget <= count) return Status::make_ok();
 
     const auto least_generated = std::min_element(active.begin(), active.end(),
@@ -4442,6 +4467,7 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
         });
     const uint32_t minimum = (*least_generated)->generated_tokens;
     uint32_t extra = budget - count;
+    std::vector<int32_t> ds_drafts;
     for (uint32_t i = 0; i < count; ++i) {
         RuntimeRequest& req = *active[i];
         const uint32_t position = req.sequence.position;
@@ -4449,22 +4475,55 @@ Status ContinuousBatcher::plan_ngram_round(SchedulePlan& plan,
             req.max_new_tokens - req.generated_tokens, thinking_allowance(req)});
         uint32_t k = room > 1u ? std::min({configured_k, extra, room - 1u}) : 0u;
         req.pending_ngram_proposal.hit = false;
+        req.pending_dstreamer_draft = false;
+        req.pending_dstreamer_draft_ms = 0.0;
         if (k == 0u || req.token_bitmask != nullptr || req.dflash != nullptr ||
+            req.muse_guard.has_forced_tokens() || req.muse_guard.has_active_ban_tokens() ||
             (count >= 3u && req.generated_tokens - minimum > configured_k)) continue;
         const auto blocks = kv.processes[i].allocated_pages;
         const auto requested = additional_kv_pages(position, blocks, k + 1u, config_.page_tokens);
         if (requested != 0u && !can_grant_pages(kv, i, requested)) continue;
         const SamplingConfig effective_sampling = active_sampling(req);
-        auto prop = req.ngram.propose_standalone(k, effective_sampling.temperature != 0.0f);
-        if (!prop.hit) continue;
-        // 12 トークン以上の一致は最新の鎖がほぼ当たるため、深さの浅い木で受理長を削らない。
-        if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u && effective_sampling.temperature == 0.0f &&
-            tp_batch_hook_ == nullptr && gdn_pool_.device_view().recurrent_base != nullptr &&
-            executor_.config.allow_chunked_recurrent_tree_verify) {
-            ngram_tree_ = req.ngram.build_tree(req.pending_decode_token, position, 10u, prop);
-            if (!ngram_tree_.tokens.empty())
-                prop.count = static_cast<uint32_t>(ngram_tree_.tokens.size() - 1u);
+        OnlineNgramProposal prop{};
+        if (ngram_on) {
+            const uint32_t nk = std::min(k, ngram_k);
+            prop = req.ngram.propose_standalone(nk, effective_sampling.temperature != 0.0f);
         }
+        if (prop.hit) {
+            if (count == 1u && !req.sequence.in_rotg4_sink() && k >= 9u && prop.match_len < 12u &&
+                effective_sampling.temperature == 0.0f &&
+                tp_batch_hook_ == nullptr && gdn_pool_.device_view().recurrent_base != nullptr &&
+                executor_.config.allow_chunked_recurrent_tree_verify) {
+                ngram_tree_ = req.ngram.build_tree(req.pending_decode_token, position, 10u, prop);
+                if (!ngram_tree_.tokens.empty())
+                    prop.count = static_cast<uint32_t>(ngram_tree_.tokens.size() - 1u);
+            }
+        } else if (dstreamer_on && req.generated_tokens >= 1u && position >= 1u &&
+                   req.pending_decode_token >= 0) {
+            const uint32_t remaining_reqs = count - i;
+            const uint32_t fair_k = (count > 1u) ? std::max<uint32_t>(1u, extra / remaining_reqs) : k;
+            const uint32_t req_ds_k = std::min({k, ds_k, fair_k});
+            if (req_ds_k > 0u) {
+                ds_drafts.clear();
+                double ds_ms = 0.0;
+                const Status dst = executor_.in_model_draft_proposer(
+                    executor_, req.sequence.slot, position, req.pending_decode_token,
+                    req_ds_k, stream_, ds_drafts, ds_ms);
+                if (!dst.ok()) return dst;
+                if (!ds_drafts.empty()) {
+                    const uint32_t take = std::min<uint32_t>(
+                        static_cast<uint32_t>(ds_drafts.size()),
+                        std::min<uint32_t>(req_ds_k, OnlineNgramProposal::kMaxDraftTokens));
+                    prop.hit = true;
+                    prop.count = take;
+                    prop.match_len = 0u;
+                    std::copy_n(ds_drafts.begin(), take, prop.tokens.begin());
+                    req.pending_dstreamer_draft = true;
+                    req.pending_dstreamer_draft_ms = ds_ms;
+                }
+            }
+        }
+        if (!prop.hit) continue;
         extra -= prop.count;
         const auto pages = additional_kv_pages(position,
             kv.processes[i].allocated_pages, prop.count + 1u, config_.page_tokens);
@@ -4563,10 +4622,20 @@ Status ContinuousBatcher::commit_ngram_verify(RuntimeRequest& req, const Schedul
         st = spec_trim_kv_to_position(req.sequence, config_.page_tokens, stream_);
         if (!st.ok()) return st;
     }
-    req.ngram.record_outcome(accepted);
+    if (req.pending_dstreamer_draft) {
+        if (executor_.in_model_draft_record_stats) {
+            executor_.in_model_draft_record_stats(k, accepted, req.pending_dstreamer_draft_ms, 0.0);
+        }
+        req.pending_dstreamer_draft = false;
+        req.pending_dstreamer_draft_ms = 0.0;
+    } else if (config_.ngram.enabled) {
+        req.ngram.record_outcome(accepted);
+    }
     for (int32_t token : verify.emitted_tokens) {
         const auto action = commit_sampled_token(req, token, config_.eos_token_ids);
-        req.ngram.ingest_timed(req.generated.back());
+        if (config_.ngram.enabled) {
+            req.ngram.ingest_timed(req.generated.back());
+        }
         if (action == CommitAction::Finished) {
             return finish_request(req, req.finish_reason, stream_);
         }

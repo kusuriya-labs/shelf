@@ -6,10 +6,12 @@
 #include "stdio_wire.h"
 
 #include <shelf/engine/serve.h>
+#include <shelf/models/muse_glimmer/dstreamer.h>
 #include <shelf/models/muse_glimmer/franken_ple.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/sidecar_v6.h>
 #include <shelf/components/sampling/muse_reasoning_guard.h>
+#include <shelf/runtime/dflash2/dflash2_online_lora.h>
 #include <shelf/runtime/runtime_request.h>
 
 #include <nlohmann/json.hpp>
@@ -1077,6 +1079,126 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         {"entries", arr}});
                     continue;
                 }
+                if (action == "dflash_lora_set") {
+                    auto& olora = shelf::runtime::dflash2::global_dflash2_online_lora();
+                    if (request.contains("path") && request["path"].is_string()) {
+                        const std::string p = request["path"].get<std::string>();
+                        if (!p.empty()) {
+                            (void)runtime.release_resident_decode();
+                            std::vector<int> devs = runtime.config().devices;
+                            if (devs.empty()) devs.push_back(0);
+                            const auto st = olora.load_file(p, devs);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    auto cfg = olora.config();
+                    cfg.enabled = request.value("enabled", cfg.enabled);
+                    cfg.alpha = request.value("alpha", cfg.alpha);
+                    cfg.capture_backbone = request.value("capture_backbone", cfg.capture_backbone);
+                    olora.set_config(cfg);
+                    if (request.value("reset_stats", false)) {
+                        olora.reset_stats();
+                    }
+                    const auto st = olora.stats();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "dflash_lora_set"}, {"ok", true},
+                        {"loaded", st.loaded}, {"active", st.active},
+                        {"hidden_size", st.hidden_size}, {"rank", st.rank},
+                        {"alpha", st.alpha}, {"generation", st.generation}});
+                    continue;
+                }
+                if (action == "dflash_lora_stats") {
+                    const auto st = shelf::runtime::dflash2::global_dflash2_online_lora().stats();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "dflash_lora_stats"}, {"ok", true},
+                        {"loaded", st.loaded}, {"active", st.active},
+                        {"hidden_size", st.hidden_size}, {"rank", st.rank},
+                        {"alpha", st.alpha}, {"generation", st.generation},
+                        {"apply_calls", st.apply_calls}, {"apply_rows", st.apply_rows},
+                        {"captured_rows", st.captured_rows}});
+                    continue;
+                }
+                if (action == "dflash_lora_dump_capture") {
+                    const std::string out_path = request.value("out_path", std::string{});
+                    const auto rows = shelf::runtime::dflash2::global_dflash2_online_lora().drain_captured();
+                    std::uint32_t dim = rows.empty() ? 0u : static_cast<std::uint32_t>(rows[0].hidden.size());
+                    if (!out_path.empty() && !rows.empty()) {
+                        std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+                        const std::uint32_t n = static_cast<std::uint32_t>(rows.size());
+                        ofs.write(reinterpret_cast<const char*>(&n), sizeof(n));
+                        ofs.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
+                        for (const auto& r : rows) {
+                            ofs.write(reinterpret_cast<const char*>(&r.row_idx), sizeof(r.row_idx));
+                            ofs.write(reinterpret_cast<const char*>(&r.block_rows), sizeof(r.block_rows));
+                            ofs.write(reinterpret_cast<const char*>(r.hidden.data()),
+                                      static_cast<std::streamsize>(r.hidden.size() * sizeof(shelf::bf16_t)));
+                        }
+                    }
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "dflash_lora_dump_capture"}, {"ok", true},
+                        {"rows", rows.size()}, {"hidden_size", dim}});
+                    continue;
+                }
+                if (action == "dstreamer_set") {
+                    auto& ds = shelf::muse_glimmer::global_muse_dstreamer();
+                    if (request.contains("path") && request["path"].is_string()) {
+                        const std::string p = request["path"].get<std::string>();
+                        if (!p.empty()) {
+                            (void)runtime.release_resident_decode();
+                            std::vector<int> devs = runtime.config().devices;
+                            if (devs.empty()) devs.push_back(0);
+                            const auto st = ds.load_file(p, devs);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    auto cfg = ds.config();
+                    cfg.enabled = request.value("enabled", cfg.enabled);
+                    cfg.draft_tokens = request.value("draft_tokens", cfg.draft_tokens);
+                    cfg.alpha = request.value("alpha", cfg.alpha);
+                    ds.set_config(cfg);
+                    if (request.value("reset_stats", false)) {
+                        ds.reset_stats();
+                    }
+                    const auto st = ds.stats();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "dstreamer_set"}, {"ok", true},
+                        {"loaded", st.loaded}, {"active", st.active},
+                        {"hidden_size", st.hidden_size}, {"num_layers", st.num_layers},
+                        {"max_draft_tokens", st.max_draft_tokens},
+                        {"draft_tokens", st.draft_tokens},
+                        {"lora_rank", st.lora_rank}, {"cond_rank", st.cond_rank},
+                        {"alpha", st.alpha}});
+                    continue;
+                }
+                if (action == "dstreamer_stats") {
+                    const auto st = shelf::muse_glimmer::global_muse_dstreamer().stats();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "dstreamer_stats"}, {"ok", true},
+                        {"loaded", st.loaded}, {"active", st.active},
+                        {"hidden_size", st.hidden_size}, {"num_layers", st.num_layers},
+                        {"max_draft_tokens", st.max_draft_tokens},
+                        {"draft_tokens", st.draft_tokens},
+                        {"lora_rank", st.lora_rank}, {"cond_rank", st.cond_rank},
+                        {"alpha", st.alpha},
+                        {"rounds", st.rounds},
+                        {"proposed_tokens", st.proposed_tokens},
+                        {"accepted_tokens", st.accepted_tokens},
+                        {"total_draft_ms", st.total_draft_ms},
+                        {"total_verify_ms", st.total_verify_ms}});
+                    continue;
+                }
+                if (action == "dstreamer_reset_stats") {
+                    shelf::muse_glimmer::global_muse_dstreamer().reset_stats();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "dstreamer_reset_stats"}, {"ok", true}});
+                    continue;
+                }
                 if (action == "qsa_stats" || action == "status") {
                     const auto cfg = qsa.config();
                     const auto st_res = qsa.read_stats(nullptr);
@@ -1191,6 +1313,8 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     auto sv6_shut = shelf::muse_glimmer::global_muse_sidecar_v6().shutdown();
     auto qsa_shut = shelf::muse_glimmer::global_muse_qsa_sidecar().shutdown();
     auto ple_shut = shelf::muse_glimmer::global_muse_franken_ple().shutdown();
+    auto dlora_shut = shelf::runtime::dflash2::global_dflash2_online_lora().shutdown();
+    auto ds_shut = shelf::muse_glimmer::global_muse_dstreamer().shutdown();
     auto shutdown_st = runtime.shutdown();
     if (!sv6_shut.ok() && shutdown_st.ok()) {
         shutdown_st = sv6_shut;
@@ -1200,6 +1324,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     }
     if (!ple_shut.ok() && shutdown_st.ok()) {
         shutdown_st = ple_shut;
+    }
+    if (!dlora_shut.ok() && shutdown_st.ok()) {
+        shutdown_st = dlora_shut;
+    }
+    if (!ds_shut.ok() && shutdown_st.ok()) {
+        shutdown_st = ds_shut;
     }
     if (!shutdown_st.ok()) {
         fprintf(stderr, "runtime shutdown failed: %s\n", shutdown_st.message().c_str());

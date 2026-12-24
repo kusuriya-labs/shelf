@@ -2,6 +2,7 @@
 #include <shelf/kernels/fused/exl3/rotate_quantize.h>
 #include <shelf/kernels/fused/tp_combine.h>
 #include <shelf/runtime/dflash2/executor.h>
+#include <shelf/runtime/dflash2/dflash2_online_lora.h>
 #include <shelf/quantization/quant_contract.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/gpu/scoped_device.h>
@@ -1896,6 +1897,16 @@ Status dflash2_forward_and_select_stateless(
         executor, noise_embedding, target_feature, context_rows, context_position_start,
         block_position_start, block_rows, executor.backbone_output.data<bf16_t>(), stream);
     if (!st.ok()) return st;
+    auto& olora = global_dflash2_online_lora();
+    if (olora.capture_active()) {
+        olora.capture_if_active(executor.backbone_output.data<bf16_t>(), block_rows,
+                                static_cast<uint32_t>(executor.config->hidden_size), stream);
+    }
+    if (olora.fast_active()) {
+        st = olora.apply_if_active(executor.backbone_output.data<bf16_t>(), block_rows,
+                                   static_cast<uint32_t>(executor.config->hidden_size), stream);
+        if (!st.ok()) return st;
+    }
     return dflash2_select_draft_tokens(executor, executor.backbone_output.data<bf16_t>(),
                                        block_rows, anchor_token, output_draft_tokens, stream);
 }
@@ -2135,6 +2146,16 @@ Status dflash2_forward_and_select_cached(
         executor, context, noise_embedding, block_position_start, block_rows,
         executor.backbone_output.data<bf16_t>(), stream);
     if (!st.ok()) return st;
+    auto& olora = global_dflash2_online_lora();
+    if (olora.capture_active()) {
+        olora.capture_if_active(executor.backbone_output.data<bf16_t>(), block_rows,
+                                static_cast<uint32_t>(executor.config->hidden_size), stream);
+    }
+    if (olora.fast_active()) {
+        st = olora.apply_if_active(executor.backbone_output.data<bf16_t>(), block_rows,
+                                   static_cast<uint32_t>(executor.config->hidden_size), stream);
+        if (!st.ok()) return st;
+    }
     return dflash2_select_draft_tokens(executor, executor.backbone_output.data<bf16_t>(),
                                        block_rows, anchor_token, output_draft_tokens, stream,
                                        sampling, adaptive_tree);
@@ -2525,6 +2546,16 @@ Status enqueue_proposal(
         executor, descriptor_ptr, stage, executor.noise_embedding.data<bf16_t>(),
         executor.backbone_output.data<bf16_t>(), stream);
     if (!st.ok()) return st;
+    auto& olora = global_dflash2_online_lora();
+    if (olora.capture_active()) {
+        olora.capture_if_active(executor.backbone_output.data<bf16_t>(), stage.total_rows,
+                                hidden, stream);
+    }
+    if (olora.fast_active()) {
+        st = olora.apply_if_active(executor.backbone_output.data<bf16_t>(), stage.total_rows,
+                                   hidden, stream);
+        if (!st.ok()) return st;
+    }
     if (!batch_select) return Status::make_ok();
 
     return dflash2_select_draft_tokens_batch(executor, descriptor_ptr, stage,
@@ -2620,6 +2651,15 @@ Status propose_batch_graph(
     hipStream_t stream,
     bool& launched) {
     launched = false;
+    const uint64_t cur_lora_gen = global_dflash2_online_lora().graph_generation();
+    if (executor.proposal_graphs_lora_gen != cur_lora_gen) {
+        executor.proposal_graphs.clear();
+        executor.batch_proposal_graphs.clear();
+        executor.proposal_graphs_lora_gen = cur_lora_gen;
+    }
+    if (global_dflash2_online_lora().capture_active()) {
+        return Status::make_ok();
+    }
     DFlash2GraphPtr* found = nullptr;
     for (auto& entry : executor.batch_proposal_graphs) {
         if (entry.request_count == stage.request_count &&
@@ -2704,8 +2744,15 @@ Status dflash2_propose_cached(
     const uint32_t block_rows = num_drafts + 1u;
     const bool sampling_active = sampling != nullptr &&
         sampling->coupling_mode != 0u && sampling->temperature > 0.0f;
+    const uint64_t cur_lora_gen = global_dflash2_online_lora().graph_generation();
+    if (executor.proposal_graphs_lora_gen != cur_lora_gen) {
+        executor.proposal_graphs.clear();
+        executor.batch_proposal_graphs.clear();
+        executor.proposal_graphs_lora_gen = cur_lora_gen;
+    }
+    const bool capture_bypass = global_dflash2_online_lora().capture_active();
 #ifdef SHELF_HIP_GRAPH
-    if (!sampling_active && executor.proposal_graph_enabled &&
+    if (!sampling_active && !capture_bypass && executor.proposal_graph_enabled &&
         executor.target_embed_tokens != nullptr && stream != nullptr) {
         if (executor.tp_peer != nullptr && executor.tp_peer->draft != nullptr &&
             executor.tp_peer->context != nullptr &&

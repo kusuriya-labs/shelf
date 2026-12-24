@@ -1108,6 +1108,32 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
                 if k in body and body[k] is not None:
                     skw[k] = body[k]
             applied["sidecar_v6"] = await compute.sidecar_v6("set", **skw)
+        dlora_keys = ("dflash_lora_path", "dflash_lora_enabled", "dflash_lora_alpha")
+        if any(k in body for k in dlora_keys):
+            dkw = {}
+            if "dflash_lora_path" in body and body["dflash_lora_path"]:
+                dkw["path"] = str(body["dflash_lora_path"])
+                dkw.setdefault("enabled", True)
+            if "dflash_lora_enabled" in body:
+                dkw["enabled"] = bool(body["dflash_lora_enabled"])
+            if "dflash_lora_alpha" in body:
+                dkw["alpha"] = float(body["dflash_lora_alpha"])
+            if dkw:
+                applied["dflash_lora"] = await compute.sidecar_v7("dflash_lora_set", **dkw)
+        ds_keys = ("dstreamer_path", "dstreamer_enabled", "dstreamer_draft_tokens", "dstreamer_alpha")
+        if any(k in body for k in ds_keys):
+            dskw = {}
+            if "dstreamer_path" in body and body["dstreamer_path"]:
+                dskw["path"] = str(body["dstreamer_path"])
+                dskw.setdefault("enabled", True)
+            if "dstreamer_enabled" in body:
+                dskw["enabled"] = bool(body["dstreamer_enabled"])
+            if "dstreamer_draft_tokens" in body:
+                dskw["draft_tokens"] = int(body["dstreamer_draft_tokens"])
+            if "dstreamer_alpha" in body:
+                dskw["alpha"] = float(body["dstreamer_alpha"])
+            if dskw:
+                applied["dstreamer"] = await compute.sidecar_v7("dstreamer_set", **dskw)
     except Exception as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=500)
     return web.json_response({"ok": True, "applied": applied})
@@ -1480,6 +1506,10 @@ def build_server_parser(basic_only: bool = False):
                         help="Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr、--sidecar-v7-profile experimental 時のみ有効）")
     parser.add_argument("--sidecar-v7-sleep-lora", default=None,
                         help="L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr）")
+    parser.add_argument("--sidecar-v7-dflash-lora", default=None,
+                        help="DFlash-2 オンライン追従 SwiGLU-LoRA 重みファイル（.sfdl、既定 OFF）")
+    parser.add_argument("--sidecar-v7-dstreamer", default=None,
+                        help="MuseGlimmer モデル内蔵 DStreamer 重みファイル（.sfds、既定 OFF）")
     parser.add_argument("--sidecar-v7-telemetry-dir", default=None,
                         help="オンライン継続学習用の軽量テレメトリ書出しディレクトリ（既定 OFF）")
     parser.add_argument("--muse-stop-to-answer", action="store_true", default=None,
@@ -2010,6 +2040,8 @@ async def _serve(opts) -> int:
             or getattr(opts, "sidecar_v7_semantic_l2", None)
             or getattr(opts, "sidecar_v7_loop_lora", None)
             or getattr(opts, "sidecar_v7_sleep_lora", None)
+            or getattr(opts, "sidecar_v7_dflash_lora", None)
+            or getattr(opts, "sidecar_v7_dstreamer", None)
             or getattr(opts, "sidecar_v7_telemetry_dir", None)
             or getattr(opts, "muse_stop_to_answer", None) is not None
             or getattr(opts, "muse_rollback", False)
@@ -2085,6 +2117,20 @@ async def _serve(opts) -> int:
                     f"MuseGlimmer PLE sidecar enabled (ple_bridge={opts.sidecar_v7_ple_bridge}, "
                     f"delta_ple={opts.sidecar_v7_delta_ple}, semantic_l2={opts.sidecar_v7_semantic_l2})"
                 )
+        if getattr(opts, "sidecar_v7_dflash_lora", None):
+            await compute.sidecar_v7(
+                "dflash_lora_set",
+                path=opts.sidecar_v7_dflash_lora,
+                enabled=True,
+            )
+            _log(f"MuseGlimmer DFlash-2 online LoRA enabled (path={opts.sidecar_v7_dflash_lora})")
+        if getattr(opts, "sidecar_v7_dstreamer", None):
+            await compute.sidecar_v7(
+                "dstreamer_set",
+                path=opts.sidecar_v7_dstreamer,
+                enabled=True,
+            )
+            _log(f"MuseGlimmer In-Model DStreamer enabled (path={opts.sidecar_v7_dstreamer})")
 
     large_context_tokens = 262144
     large_context_inference_budget_tokens = max(65536, opts.inference_budget_tokens)

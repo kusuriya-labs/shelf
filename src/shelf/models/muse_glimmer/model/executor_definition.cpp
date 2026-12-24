@@ -1,4 +1,5 @@
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
+#include <shelf/models/muse_glimmer/dstreamer.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
@@ -158,6 +159,89 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     definition.post_create = [state_ref = std::move(state_ref)](::shelf::runtime::Executor& ex) -> Status {
         if (state_ref) {
             ex.custom_decode_cache = state_ref.get();
+            if (!ex.is_tp_active()) {
+                auto st_copy = state_ref;
+                ex.in_model_draft_active = []() -> bool {
+                    return global_muse_dstreamer().fast_active();
+                };
+                ex.in_model_draft_count = []() -> std::uint32_t {
+                    return global_muse_dstreamer().config().draft_tokens;
+                };
+                ex.in_model_draft_proposer =
+                    [st_copy](
+                        ::shelf::runtime::Executor& exec,
+                        std::uint32_t slot,
+                        std::uint32_t kv_pos,
+                        std::int32_t anchor_token,
+                        std::uint32_t num_drafts,
+                        hipStream_t stream,
+                        std::vector<std::int32_t>& out_drafts,
+                        double& draft_ms_out) -> Status {
+                    if (!st_copy || exec.kv_pool == nullptr || exec.sequence_pool == nullptr) {
+                        out_drafts.clear();
+                        draft_ms_out = 0.0;
+                        return Status::make_ok();
+                    }
+                    const auto kv_dtype = exec.kv_pool->dtype();
+                    const bool is_rotg4 = (kv_dtype == kernel::KVCacheDType::ROTG4);
+                    const bool is_bf16 = (kv_dtype == kernel::KVCacheDType::BF16);
+                    if (!is_rotg4 && !is_bf16) {
+                        out_drafts.clear();
+                        draft_ms_out = 0.0;
+                        return Status::make_ok();
+                    }
+                    state::PagedKVPoolRotG4View kv_r4{};
+                    state::PagedKVPoolBF16View kv_bf16{};
+                    state::PagedKVPoolRotG4View swa_r4{};
+                    state::PagedKVPoolBF16View swa_bf16{};
+                    std::uint32_t swa_ring_pages = 0u;
+                    std::uint32_t kv_k_bits = 4u;
+                    if (is_rotg4) {
+                        kv_r4 = state::make_paged_kv_rotg4_view(*exec.kv_pool);
+                        kv_k_bits = kv_r4.format.k_bits;
+                    } else {
+                        kv_bf16 = state::make_paged_kv_bf16_view(*exec.kv_pool);
+                    }
+                    const state::PagedKVPoolRotG4View* swa_r4_ptr = nullptr;
+                    const state::PagedKVPoolBF16View* swa_bf16_ptr = nullptr;
+                    if (exec.swa_ring_kv_pool != nullptr) {
+                        const auto sv = exec.swa_ring_kv_pool->device_view();
+                        swa_ring_pages = sv.ring_pages;
+                        if (is_rotg4) {
+                            swa_r4 = sv.kv_rotg4;
+                            swa_r4_ptr = &swa_r4;
+                        } else {
+                            swa_bf16 = sv.kv_bf16;
+                            swa_bf16_ptr = &swa_bf16;
+                        }
+                    }
+                    return run_muse_glimmer_mcu_dstreamer_draft(
+                        *st_copy,
+                        slot,
+                        kv_pos,
+                        anchor_token,
+                        num_drafts,
+                        exec.sequence_pool->device_view(),
+                        is_rotg4 ? &kv_r4 : nullptr,
+                        is_bf16 ? &kv_bf16 : nullptr,
+                        swa_r4_ptr,
+                        swa_bf16_ptr,
+                        swa_ring_pages,
+                        is_rotg4,
+                        kv_k_bits,
+                        stream,
+                        out_drafts,
+                        draft_ms_out);
+                };
+                ex.in_model_draft_record_stats = [](
+                    std::uint32_t proposed,
+                    std::uint32_t accepted,
+                    double draft_ms,
+                    double verify_ms) {
+                    global_muse_dstreamer().record_round_stats(
+                        proposed, accepted, draft_ms, verify_ms);
+                };
+            }
         }
         if (!state_ref || !muse_glimmer_sparse_env_enabled() ||
             state_ref->num_global_layers == 0u || state_ref->head_dim != 128u ||

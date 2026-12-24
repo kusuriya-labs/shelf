@@ -55,4 +55,22 @@ Status try_muse_glimmer_mcu(
     bool& tail_completed,
     runtime::TpBarrierHook* tp_barrier = nullptr);
 
+Status run_muse_glimmer_mcu_dstreamer_draft(
+    const DirectModelState& st,
+    std::uint32_t slot,
+    std::uint32_t kv_pos,
+    std::int32_t anchor_token,
+    std::uint32_t num_drafts,
+    const state::SequenceBlockTableDeviceView& table,
+    const state::PagedKVPoolRotG4View* kv_rotg4,
+    const state::PagedKVPoolBF16View* kv_bf16,
+    const state::PagedKVPoolRotG4View* swa_rotg4,
+    const state::PagedKVPoolBF16View* swa_bf16,
+    std::uint32_t swa_ring_pages,
+    bool kv_is_rotg4,
+    std::uint32_t kv_k_bits,
+    hipStream_t stream,
+    std::vector<std::int32_t>& out_drafts,
+    double& draft_ms_out);
+
 }

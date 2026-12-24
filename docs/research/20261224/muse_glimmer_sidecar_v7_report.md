@@ -525,3 +525,39 @@ MuseGlimmer ネイティブトークナイザ 8 ヘッド 1/2/3-gram・4-bit Llo
 - **`ROLLBACK`（既定 OFF・完全オプトイン）の 30B 実機検証**:
   - `SwaRingKvPool` 39 層ホストチェックポイント（`capture_checkpoint_at_boundary` / `restore_checkpoint_at_boundary`、`hipFree` ゼロ）＋Global 13 層 PagedKV トリム＋DFlash-2 リシード＋N-gram / Sidecar / PLE 巻戻し＋分岐点トークン禁止＋ブースト温度＋`hold_emitted` 送出保留を実装。
   - 30B 実機（AR 3 問＋DFlash-2 3 問）で `rollback_anchors=3/3`, `rollback_hits=3/3`, `rollback_skipped_unsafe=0`, 全件 **`stream_matches_done=true`**（送出無矛盾）・クラッシュ/リーク 0 を確認した。
+
+### 11.7 Phase 4: DFlash-2 オンライン追従 LoRA（Stage D1）＋モデル内蔵 4 層 Read-Only KV DStreamer（Stage D2）
+
+`ple_advanced_2.md` 第 4–5 節に基づき、外部 DFlash-2 をオンライン記憶成長へ追従させる **Stage D1（`SFDL0001`）** と、外部ドラフター重み 0 B・ドラフト KV 0 B で本体末尾 4 層を GPU-MCU 内で再利用する **Stage D2（`SFDS0001`）** を実装し、4× R9700 上で 30B 実機検証を実施した。
+
+- **Gate 0 事前診断（`tools/perf_model/roi_oracle.py`）**:
+  - `Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw`（1× R9700, `rotg4:k5v4`）の AR `c=1` 活性重みは `13.43 GB`（`32.75 ms`, 1 層あたり `0.258 GB / 0.63 ms`）であり、4 層内蔵ドラフターの理論トラフィックは `1.03 GB`（外部 5 層 DFlash-2 `1.58 GB` より 35% 軽量）かつ `c >= 9` の `MIXED_BATCH_SPLIT_CLIFF` 解消余地を確認。
+
+- **Stage D1（外部 DFlash-2 MALL 常駐 SwiGLU-LoRA `SFDL0001` + 4 原則 RL、`tools/sidecar_v7_dstreamer_rl.py`）**:
+  - 実機 DFlash-2 `backbone_output` を `capture_backbone` 経由で 3 ドメイン（Phase 1 `cap_50.sfdple` 記憶成長事実・`prose_reasoning`・`code_ngram`）から `743` ペア回収し、4 原則 RL（Online N-gram 解決済み `35.1%` を自動除外、`log(1 + eff_len)` 群正規化 Advantage、KL＋Consistency 正則化、1-WGP 適応ツリー深さ報酬）で `rank=16`（`639 KB`、`kl_to_base=0.092`, `cons_mse=0.011`, `base_top1_non_ngram 39.6% → 72.8%`）を学習。
+  - ホットリロード性能: VRAM 増分 `+5.45 MB`・初回ロード `2.04 ms`・同形状インプレース再ロード `2.27 ms`（増分 `0 B`・ハング 0）・`alpha=0.0` で **`18/18` 完全一致**・OFF 復帰完全一致を確認。
+  - **30B 実機 3 ドメイン A/B（DFlash-2 + Online N-gram + Delta-PLE `cap_50.sfdple` 稼働、未知評価 18 問）**:
+
+| 条件 | Memory-Grown 8 問 (`mean_acc` / `tok/s`) | Prose / `to=self` 6 問 (`mean_acc` / `tok/s`) | Code + N-gram 4 問 (`mean_acc` / `tok/s`) | 全体合算 (`mean_acc` / `tok/s`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`OFF`（ベース DFlash-2）** | `2.190` / `78.44` | `2.245` / `74.41` | `1.934` / `68.72` | `2.124` / `73.30` |
+| `ON (alpha=0.0, 恒等検証)` | `2.190` / `75.93` | `2.245` / `73.27` | `1.934` / `68.06` | `2.124` / `72.05`（**`18/18` 一致**） |
+| **`ON (alpha=0.25, 639 KB r16)`** | **`2.626 (+20.0%)` / `83.89 (+7.0%)`** | `2.087` / `70.94` | **`2.060 (+6.5%)` / `70.66 (+2.8%)`** | **`2.188 (+3.0%)` / `73.49 (+0.3%)`** |
+| `ON (alpha=1.0, 強適応)` | **`3.024 (+38.1%)` / `87.72 (+11.8%)`** | `1.585` / `61.43` | `1.427` / `58.95` | `1.753` / `65.05` |
+
+  - **Stage D1 評価（○ 採用・オプトイン既定 OFF）**: わずか `639 KB` の MALL 常駐 SwiGLU-LoRA＋4 原則 RL で、未知の記憶成長事実の受理長を **`+20.0%`（強適応 `+38.1%`）**・速度を **`+7.0%`（強適応 `+11.8%`）** 伸長しつつ、Online N-gram 除外（原則 1）により Code ドメインでも `+6.5%` 改善（Reward Hacking ゼロ）を実証。743 サンプルの小バッチでは `alpha=0.25` 付近が全体最適であり、数千サンプル規模の継続テレメトリ蓄積で汎用 `prose` の微減も解消できる。
+
+- **Stage D2（モデル内蔵 4 層 Read-Only KV GPU-MCU DStreamer `SFDS0001`、`tools/sidecar_v7_dstreamer_train.py`）**:
+  - `shelf_muse_mcu_dstreamer_prep`（`45 VGPR / SGPR 20 / LDS 13,504 B / occ=16.0 / spill=0 / Waterfall=0`）および末尾 4 層（Layer 48–51）Read-Only KV サブグラフを GPU-MCU へ実装。外部ドラフター重み `0 B`・ドラフト KV `0 B`、`.sfds` サイズ **`7.40 MB`**（外部 DFlash-2 `1,588 MB` の **1/214**）、64 スロット `anchor_hidden` 込みのホットリロード VRAM 増分 **`+11.25 MB`**（初回 `8.66 ms`・同形状インプレース再ロード `7.81 ms`・増分 `0 B`・ハング 0）。
+  - **30B 実機ハードウェア検証（外部 DFlash-2 なし、1× R9700、`rotg4:k5v4`）**:
+
+| 評価項目 | AR Baseline (`OFF`) | In-Model DStreamer (`ON`, `7.40 MB`) | 計測所見 |
+| :--- | :---: | :---: | :--- |
+| `c=1` (`k=3`, 6 問×128 tok) | `31.08 tok/s` | `28.11 tok/s` (`0.90×`), `700` rounds, **`4.24 ms/round`**, `mean_acc=0.029` | 4 層 MCU ドラフトは **AR 1 ステップの 13.1% (`4.24 ms`)** で動作 |
+| `c=1` (`k=7`, 6 問×128 tok) | `31.08 tok/s` | `27.55 tok/s` (`0.89×`), `700` rounds, **`4.31 ms/round`**, `mean_acc=0.029` | `k=3 → 7` のドラフト時間増は `+0.07 ms` と極めて平坦 |
+| `c=16` 連続バッチ (`k=3`, 16 並列×96 tok) | `430.10 tok/s` | `104.54 tok/s` (`0.24×`), `16/16` 完走, `1,325` rounds, **`4.22 ms/round`** | 外部 DFlash-2 が不能な `c=16` で安定完走。現行は 1 要求ずつ直列ドラフト発行（`16 × 4.22 ms`）のためバッチ化が必須 |
+| 24K 長文 QSA 共存 (`sfqsa` + `sfds`) | `11.55 s` | `3.80 s`（プレフィックス再利用後）, `59` rounds, **`4.66 ms/round`**, **完全一致 (`true`)** | 24K 長文＋QSA 稼働下で Read-Only KV ドラフトが正常共存 |
+
+  - **Stage D2 正直な Go/No-Go 判定（△ 基盤完了・オプトイン既定 OFF 維持、外部 DFlash-2 置換は未達）**:
+    - ハードウェア基盤（`4.24 ms` 4 層 Read-Only KV GPU-MCU サブグラフ・`7.40 MB` MALL 常駐・`c=16` 安定動作・24K QSA 共存・全 3,415 カーネルスピル 0 / Waterfall 0）は完全成立した。
+    - 一方、現時点の学習器は凍結 EXL3 4 層（Layer 48–51）を通さない代理学習（`layer_residuals=None`）であり、実機 4 層通過時に分布ずれが生じて `mean_acc=0.029` に留まった。また `c=16` で AR `430 tok/s` を上回るには、リクエスト別直列呼び出しではなく **バッチ一括 4 層ドラフト（1 MCU ディスパッチで `c × (k+1)` 行処理）** が必要である。したがって既定ポリシーは変更せず、外部 DFlash-2（`c=1..8`）＋Stage D1 オンライン LoRA（オプトイン）を主軸として維持し、Stage D2 の実戦置換は「凍結 4 層貫通蒸留＋バッチ並列ドラフト」を次フェーズ課題とする。

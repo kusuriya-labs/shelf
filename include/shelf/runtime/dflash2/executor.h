@@ -105,6 +105,7 @@ struct DFlash2BatchGraphEntry {
 struct DFlash2Executor {
     std::vector<DFlash2GraphPtr> proposal_graphs;
     std::vector<DFlash2BatchGraphEntry> batch_proposal_graphs;
+    std::uint64_t proposal_graphs_lora_gen = 0u;
     bool proposal_graph_enabled = false;
     const DFlash2Config* config = nullptr;
     const DFlash2Weights* weights = nullptr;

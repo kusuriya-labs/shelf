@@ -203,6 +203,8 @@ struct RuntimeRequest {
     std::unique_ptr<DFlash2RequestSession> dflash;
     OnlineNgramMatcher ngram{};
     OnlineNgramProposal pending_ngram_proposal{};
+    bool pending_dstreamer_draft = false;
+    double pending_dstreamer_draft_ms = 0.0;
     bool ngram_round_active = false;
     bool ngram_stats_committed = false;
     JaLangMixRequestState langmix{};

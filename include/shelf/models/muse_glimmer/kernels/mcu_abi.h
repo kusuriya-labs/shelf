@@ -82,6 +82,7 @@ inline constexpr const char* kMuseMcuSymQsaProj = "shelf_muse_mcu_qsa_proj";
 inline constexpr const char* kMuseMcuSymQsaScore = "shelf_muse_mcu_qsa_score";
 inline constexpr const char* kMuseMcuSymQsaSelect = "shelf_muse_mcu_qsa_select";
 inline constexpr const char* kMuseMcuSymShallowPleInject = "shelf_muse_mcu_shallow_ple_inject";
+inline constexpr const char* kMuseMcuSymDStreamerPrep = "shelf_muse_mcu_dstreamer_prep";
 
 inline constexpr std::uint32_t kMuseMcuQsaGlobalLayers = 13u;
 inline constexpr std::uint32_t kMuseMcuQsaQHeads = 4u;
@@ -328,6 +329,14 @@ struct alignas(64) MuseMcuDynamicArgs {
     float shallow_ple_alpha = 0.0f;
     float shallow_ple_gate_scale = 1.0f;
     float shallow_ple_gate_bias = 0.0f;
+    std::uint32_t dstreamer_active = 0u;
+    const bf16_t* dstreamer_pos_emb = nullptr;
+    const bf16_t* dstreamer_cond_a = nullptr;
+    const bf16_t* dstreamer_cond_b = nullptr;
+    bf16_t* dstreamer_anchor_hidden = nullptr;
+    std::uint32_t dstreamer_cond_rank = 0u;
+    std::int32_t dstreamer_mask_token_id = 201818;
+    float dstreamer_alpha = 1.0f;
 };
 
 struct alignas(64) MuseMcuLayerNodeArgs {

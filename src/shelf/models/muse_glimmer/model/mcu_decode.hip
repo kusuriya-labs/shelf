@@ -17,12 +17,14 @@
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/dstreamer.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/sidecar_v6.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -75,7 +77,8 @@ constexpr std::uint16_t kVarQsaProj = 35u;
 constexpr std::uint16_t kVarQsaScore = 36u;
 constexpr std::uint16_t kVarQsaSelect = 37u;
 constexpr std::uint16_t kVarShallowPleInject = 38u;
-constexpr std::uint32_t kMcuVariantCount = 39u;
+constexpr std::uint16_t kVarDStreamerPrep = 39u;
+constexpr std::uint32_t kMcuVariantCount = 40u;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -307,6 +310,16 @@ enum class NodeGridKind : std::uint8_t {
     QsaScore = 18,
     QsaSelect = 19,
     ShallowPle = 20,
+    DStreamerPrep = 21,
+};
+
+struct alignas(64) MuseMcuDStreamerScratch {
+    std::int32_t token_ids[kMuseMcuMaxRows]{};
+    std::uint32_t positions[kMuseMcuMaxRows]{};
+    std::uint32_t rope_positions[kMuseMcuMaxRows]{};
+    std::uint32_t slots[kMuseMcuMaxRows]{};
+    std::uint32_t output_indices[kMuseMcuMaxRows]{};
+    std::int32_t sampled_out[kMuseMcuMaxRows]{};
 };
 
 struct McuNodeMeta {
@@ -315,6 +328,7 @@ struct McuNodeMeta {
     NodeGridKind kind = NodeGridKind::Fixed;
     std::uint8_t is_swa = 0u;
     std::uint8_t loop_pass = 0u;
+    std::uint8_t is_dstreamer = 0u;
 };
 
 }
@@ -324,6 +338,11 @@ struct MuseGlimmerMcuSession::Impl {
     bool initialized = false;
     std::uint32_t layer_count = 0u;
     std::uint32_t plan_node_count = 0u;
+    std::uint32_t normal_end_pc = 0u;
+    std::uint32_t dstreamer_start_pc = 0u;
+    std::uint32_t dstreamer_end_pc = 0u;
+    bool has_dstreamer_plan = false;
+    bool last_dstreamer_mode = false;
     std::uint32_t last_rows = 0u;
     std::uint32_t last_kv_kind = 0xFFFFFFFFu;
     std::uint32_t last_attn_splits_swa = 0u;
@@ -364,6 +383,26 @@ struct MuseGlimmerMcuSession::Impl {
     std::uint32_t* dev_error_word = nullptr;
     MuseMcuControlState* host_ctrl = nullptr;
     MuseMcuControlState* dev_ctrl = nullptr;
+    MuseMcuDStreamerScratch* host_ds_scratch = nullptr;
+    MuseMcuDStreamerScratch* dev_ds_scratch = nullptr;
+
+    bool cached_tail_valid = false;
+    const bf16_t* cached_embed_bf16 = nullptr;
+    const std::int8_t* cached_embed_i8_codes = nullptr;
+    const std::uint16_t* cached_embed_i8_scales = nullptr;
+    std::uint32_t cached_embed_vocab = 0u;
+    std::uint32_t cached_embed_vocab_offset = 0u;
+    const double* cached_rope_inv_freq = nullptr;
+    std::uint32_t cached_rope_table_stride = 0u;
+    const bf16_t* cached_final_norm = nullptr;
+    const std::uint16_t* cached_lm_trellis = nullptr;
+    const std::uint16_t* cached_lm_suh = nullptr;
+    const std::uint16_t* cached_lm_svh = nullptr;
+    std::uint32_t cached_lm_bits = 6u;
+    const void* cached_hs_codes = nullptr;
+    const std::uint16_t* cached_hs_scales = nullptr;
+    std::uint32_t cached_hs_hot = 32u;
+    bool cached_use_hs = false;
 
     std::vector<mcu::McuRuntimeNodeBinding> base_bindings;
     std::vector<mcu::McuRuntimeNodeBinding> host_bindings;
@@ -442,6 +481,7 @@ struct MuseGlimmerMcuSession::Impl {
             {kVarQsaScore, kMuseMcuSymQsaScore},
             {kVarQsaSelect, kMuseMcuSymQsaSelect},
             {kVarShallowPleInject, kMuseMcuSymShallowPleInject},
+            {kVarDStreamerPrep, kMuseMcuSymDStreamerPrep},
         }};
         for (const auto& [vid, sym] : syms) {
             auto r = mod.resolve_symbol(queue, sym);
@@ -454,11 +494,14 @@ struct MuseGlimmerMcuSession::Impl {
 
         layer_count = static_cast<std::uint32_t>(host_layers.size());
         has_loop_plan = (layer_count > kMuseMcuDefaultLoopEnd + 1u);
+        has_dstreamer_plan = (layer_count >= kDStreamerMaxLayers && tp_size == 1u);
         const std::uint32_t loop_span =
             has_loop_plan ? (kMuseMcuDefaultLoopEnd - kMuseMcuDefaultLoopStart + 1u) : 0u;
         const std::uint32_t loop_largs_count =
             has_loop_plan ? (kMuseMcuMaxLoopExtraPasses * (loop_span + 2u)) : 0u;
-        const std::uint32_t total_largs = layer_count + loop_largs_count;
+        const std::uint32_t dstreamer_largs_count =
+            has_dstreamer_plan ? kDStreamerMaxLayers : 0u;
+        const std::uint32_t total_largs = layer_count + loop_largs_count + dstreamer_largs_count;
         swa_window = 0u;
         for (const auto& hl : host_layers) {
             if (hl.sliding_window > swa_window) swa_window = hl.sliding_window;
@@ -475,7 +518,10 @@ struct MuseGlimmerMcuSession::Impl {
             (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_error_word), sizeof(std::uint32_t))) != hipSuccess ||
             (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_ctrl), sizeof(MuseMcuControlState),
                                        hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
-            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_ctrl), host_ctrl, 0u)) != hipSuccess) {
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_ctrl), host_ctrl, 0u)) != hipSuccess ||
+            (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_ds_scratch), sizeof(MuseMcuDStreamerScratch),
+                                       hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_ds_scratch), host_ds_scratch, 0u)) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMalloc(muse_glimmer mcu)", hipGetErrorString(alloc_err),
                                      __FILE__, __LINE__);
@@ -528,6 +574,18 @@ struct MuseGlimmerMcuSession::Impl {
                     ((p * 2u + 1u) << 16u) | (kMuseMcuDefaultLoopEnd + 1u);
             }
         }
+        std::uint32_t dstreamer_larg_base = cur_larg;
+        if (has_dstreamer_plan) {
+            const std::uint32_t ds_first = layer_count - kDStreamerMaxLayers;
+            for (std::uint32_t dl = 0u; dl < kDStreamerMaxLayers; ++dl) {
+                auto& la = h_largs[cur_larg++];
+                la.dyn = dev_dyn;
+                la.layer_idx = ds_first + dl;
+                la.tap_slot = 0xFFFFFFFFu;
+                la.flags = kMuseMcuNodeFlagReadOnlyKv;
+                la.aux_slot = dl;
+            }
+        }
 
         hipStream_t init_stream = session.copy_stream();
         if (hipMemsetAsync(dev_workspace, 0, sizeof(MuseMcuWorkspace), init_stream) != hipSuccess ||
@@ -571,7 +629,8 @@ struct MuseGlimmerMcuSession::Impl {
                              std::uint32_t wgx, NodeGridKind kind,
                              std::uint16_t layer_tag = 0xFFFFu,
                              std::uint8_t loop_pass = 0u,
-                             std::uint8_t init_enabled = 1u) -> std::uint16_t {
+                             std::uint8_t init_enabled = 1u,
+                             std::uint8_t is_dstreamer = 0u) -> std::uint16_t {
             const std::uint16_t pc = static_cast<std::uint16_t>(h_plan.size());
             mcu::McuPlanNode n{};
             n.variant_id = var_id;
@@ -588,7 +647,7 @@ struct MuseGlimmerMcuSession::Impl {
             b.workgroup_count_y = 1u;
             b.workgroup_count_z = 1u;
             base_bindings.push_back(b);
-            if (kind != NodeGridKind::Fixed || loop_pass != 0u) {
+            if (kind != NodeGridKind::Fixed || loop_pass != 0u || is_dstreamer != 0u) {
                 std::uint32_t resolved_layer = UINT32_MAX;
                 if (ptr_idx >= 0 && static_cast<std::size_t>(ptr_idx) < h_largs.size()) {
                     resolved_layer = h_largs[static_cast<std::size_t>(ptr_idx)].layer_idx;
@@ -596,7 +655,7 @@ struct MuseGlimmerMcuSession::Impl {
                 const std::uint8_t layer_is_swa =
                     (resolved_layer < host_layers.size() &&
                      host_layers[resolved_layer].sliding_window != 0u) ? 1u : 0u;
-                node_meta.push_back(McuNodeMeta{pc, layer_tag, kind, layer_is_swa, loop_pass});
+                node_meta.push_back(McuNodeMeta{pc, layer_tag, kind, layer_is_swa, loop_pass, is_dstreamer});
             }
             return pc;
         };
@@ -680,6 +739,42 @@ struct MuseGlimmerMcuSession::Impl {
         push_node(0u, mcu::kMcuNodeWaitChain, -1, 1u, NodeGridKind::Fixed);
         const std::uint16_t end_pc = push_node(0u, mcu::kMcuNodeEnd, -1, 1u, NodeGridKind::Fixed);
         h_plan[end_pc].next = mcu::kMcuNoNext;
+        normal_end_pc = static_cast<std::uint32_t>(h_plan.size());
+
+        dstreamer_start_pc = normal_end_pc;
+        dstreamer_end_pc = normal_end_pc;
+        if (has_dstreamer_plan) {
+            const std::int32_t ds_ptr0 = static_cast<std::int32_t>(dstreamer_larg_base);
+            push_node(kVarDStreamerPrep, kHwBar, ds_ptr0, 1u, NodeGridKind::DStreamerPrep, 0xFFFFu, 0u, 1u, 1u);
+            for (std::uint32_t dl = 0u; dl < kDStreamerMaxLayers; ++dl) {
+                const std::int32_t dptr = static_cast<std::int32_t>(dstreamer_larg_base + dl);
+                push_node(kVarGemm5Qkv, kHwBarChainSig, dptr, qkv_blk_per_split * kMuseMcuQkvSplits, NodeGridKind::GemmQkv, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarGemm5Gate, kChainLane1, dptr, gate_blk_per_split * kMuseMcuGateSplits, NodeGridKind::GemmGate, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarQkvRotAppendK5, kChain, dptr, 1u, NodeGridKind::QkvAppend, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarAttnSplitK5, kChain, dptr, local_kv_heads * 2u * kMuseMcuAttnSplits, NodeGridKind::AttnSplit, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarAttnReduceGateQ, kHwBar, dptr, attn_red_per_row, NodeGridKind::Rows4, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarGemm5O, kHwBarChainSig, dptr, 104u * kMuseMcuOSplits, NodeGridKind::GemmO, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarPostAttnResPreFfNormQ2, kChain, dptr, 1u, NodeGridKind::Rows, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarGemm4MlpGu, kHwBar, dptr, mlp_gu_blk_per_split * mlp_gu_splits, NodeGridKind::MlpGu, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarSwigluQuant, kHwBar, dptr, swiglu_per_row, NodeGridKind::Rows20, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarGemm4MlpDown, kHwBarChainSig, dptr, 104u * kMuseMcuMlpDownSplits, NodeGridKind::MlpDown, 0xFFFFu, 0u, 1u, 1u);
+                push_node(kVarPostFfTapNextPreAttn, kChain, dptr, 1u, NodeGridKind::Rows, 0xFFFFu, 0u, 1u, 1u);
+            }
+            push_node(kVarTailLmHead6, kHwBar,
+                      static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailLm, 0xFFFFu, 0u, 1u, 1u);
+            push_node(kVarTailHsFwd, kHwBarChainSig,
+                      static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailHsFwd, 0xFFFFu, 0u, 1u, 1u);
+            push_node(kVarTailHsPick, kChain,
+                      static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailHsPick, 0xFFFFu, 0u, 1u, 1u);
+            push_node(kVarTailHsRefine6, kHwBar,
+                      static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::TailHsRefine, 0xFFFFu, 0u, 1u, 1u);
+            push_node(kVarTailSampleRewind, kHwBarChainSig,
+                      static_cast<std::int32_t>(ptr_dyn_idx), 1u, NodeGridKind::Fixed, 0xFFFFu, 0u, 1u, 1u);
+            push_node(0u, mcu::kMcuNodeWaitChain, -1, 1u, NodeGridKind::Fixed, 0xFFFFu, 0u, 1u, 1u);
+            const std::uint16_t ds_end = push_node(0u, mcu::kMcuNodeEnd, -1, 1u, NodeGridKind::Fixed, 0xFFFFu, 0u, 1u, 1u);
+            h_plan[ds_end].next = mcu::kMcuNoNext;
+            dstreamer_end_pc = static_cast<std::uint32_t>(h_plan.size());
+        }
 
         plan_node_count = static_cast<std::uint32_t>(h_plan.size());
 
@@ -748,6 +843,7 @@ struct MuseGlimmerMcuSession::Impl {
         set_var(kVarQsaScore, 256u, kMuseMcuQsaScoreCtas);
         set_var(kVarQsaSelect, 256u, 1u);
         set_var(kVarShallowPleInject, 512u, 1u);
+        set_var(kVarDStreamerPrep, 512u, 1u);
 
         std::array<mcu::GpuMcuRetainedPacket, kMcuVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kMcuVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -820,6 +916,15 @@ struct MuseGlimmerMcuSession::Impl {
             host_ctrl = nullptr;
             dev_ctrl = nullptr;
         }
+        if (host_ds_scratch != nullptr) {
+            if (hipHostFree(host_ds_scratch) != hipSuccess) {
+                note(Status::hip_error("hipHostFree(muse_glimmer dstreamer scratch)", "free failed",
+                                       __FILE__, __LINE__));
+            }
+            host_ds_scratch = nullptr;
+            dev_ds_scratch = nullptr;
+        }
+        cached_tail_valid = false;
         note(mod.shutdown());
         note(session.release_resources());
         device = -1;
@@ -1352,8 +1457,32 @@ Status try_muse_glimmer_mcu(
         }
     }
 
+    if (global_muse_dstreamer().fast_active() && rt->tp_size == 1u) {
+        const auto dsv = global_muse_dstreamer().device_view(rt->device);
+        dyn.dstreamer_anchor_hidden = dsv.anchor_hidden;
+    }
+    if (!is_tp2 && can_run_lm && use_fused_embed) {
+        rt->cached_embed_bf16 = dyn.embed_bf16;
+        rt->cached_embed_i8_codes = dyn.embed_i8_codes;
+        rt->cached_embed_i8_scales = dyn.embed_i8_scales;
+        rt->cached_embed_vocab = dyn.embed_vocab;
+        rt->cached_embed_vocab_offset = dyn.embed_vocab_offset;
+        rt->cached_rope_inv_freq = dyn.rope_inv_freq;
+        rt->cached_rope_table_stride = dyn.rope_table_stride;
+        rt->cached_final_norm = dyn.final_norm_param;
+        rt->cached_lm_trellis = dyn.lm_trellis;
+        rt->cached_lm_suh = dyn.lm_suh;
+        rt->cached_lm_svh = dyn.lm_svh;
+        rt->cached_lm_bits = dyn.lm_bits;
+        rt->cached_hs_codes = dyn.hs_codes;
+        rt->cached_hs_scales = dyn.hs_scales;
+        rt->cached_hs_hot = dyn.hs_hot;
+        rt->cached_use_hs = use_head_screen;
+        rt->cached_tail_valid = true;
+    }
+
     bool bindings_reloaded = false;
-    if (!rt->bindings_valid || rt->last_rows != rows || rt->last_kv_kind != kv_kind ||
+    if (!rt->bindings_valid || rt->last_dstreamer_mode || rt->last_rows != rows || rt->last_kv_kind != kv_kind ||
         rt->last_attn_splits_swa != attn_splits_swa ||
         rt->last_attn_splits_global != attn_splits_global ||
         rt->last_use_verify_shared != use_verify_shared ||
@@ -1411,6 +1540,9 @@ Status try_muse_glimmer_mcu(
                     break;
                 case NodeGridKind::ShallowPle:
                     b.enabled = (want_shallow_ple && nm.layer_idx == want_shallow_layer) ? 1u : 0u;
+                    b.workgroup_count_x = rows;
+                    break;
+                case NodeGridKind::DStreamerPrep:
                     b.workgroup_count_x = rows;
                     break;
                 case NodeGridKind::Rows:
@@ -1502,6 +1634,7 @@ Status try_muse_glimmer_mcu(
         rt->last_qsa_active = want_qsa;
         rt->last_shallow_ple = want_shallow_ple;
         rt->last_shallow_layer = want_shallow_layer;
+        rt->last_dstreamer_mode = false;
         rt->bindings_valid = true;
     }
 
@@ -1523,7 +1656,7 @@ Status try_muse_glimmer_mcu(
     std::uint32_t* sig = rt->session.signals_host();
     sig[3] = rows;
     sig[4] = 0u;
-    sig[5] = rt->plan_node_count;
+    sig[5] = rt->normal_end_pc;
     sig[6] = 0u;
     std::atomic_ref<std::uint32_t>(sig[0]).store(epoch, std::memory_order_release);
 
@@ -1585,6 +1718,268 @@ Status try_muse_glimmer_mcu(
     if (!tail_completed) {
         ple_guard.active = false;
     }
+    return Status::make_ok();
+}
+
+Status run_muse_glimmer_mcu_dstreamer_draft(
+    const DirectModelState& st,
+    std::uint32_t slot,
+    std::uint32_t kv_pos,
+    std::int32_t anchor_token,
+    std::uint32_t num_drafts,
+    const state::SequenceBlockTableDeviceView& table,
+    const state::PagedKVPoolRotG4View* kv_rotg4,
+    const state::PagedKVPoolBF16View* kv_bf16,
+    const state::PagedKVPoolRotG4View* swa_rotg4,
+    const state::PagedKVPoolBF16View* swa_bf16,
+    std::uint32_t swa_ring_pages,
+    bool kv_is_rotg4,
+    std::uint32_t kv_k_bits,
+    hipStream_t stream,
+    std::vector<std::int32_t>& out_drafts,
+    double& draft_ms_out) {
+    out_drafts.clear();
+    draft_ms_out = 0.0;
+    auto& ds_ctrl = global_muse_dstreamer();
+    if (!ds_ctrl.fast_active() || !st.mcu_session.impl) {
+        return Status::make_ok();
+    }
+    auto* rt = st.mcu_session.impl.get();
+    if (!rt->initialized || !rt->has_dstreamer_plan || !rt->cached_tail_valid ||
+        rt->host_ds_scratch == nullptr || rt->dev_ds_scratch == nullptr || rt->tp_size != 1u) {
+        return Status::make_ok();
+    }
+    const auto dsv = ds_ctrl.device_view(rt->device);
+    if (dsv.pos_emb == nullptr || dsv.lora_a == nullptr || dsv.lora_b == nullptr) {
+        return Status::make_ok();
+    }
+    const std::uint32_t k = std::min<std::uint32_t>({num_drafts, dsv.max_draft_tokens, kMuseMcuMaxRows - 1u});
+    if (k == 0u || kv_pos == 0u) return Status::make_ok();
+    const std::uint32_t rows = k + 1u;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto& sc = *rt->host_ds_scratch;
+    const std::uint32_t vis_pos = kv_pos - 1u;
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        sc.token_ids[r] = (r == 0u) ? anchor_token : dsv.mask_token_id;
+        sc.positions[r] = vis_pos;
+        sc.rope_positions[r] = kv_pos + r;
+        sc.slots[r] = slot;
+        sc.output_indices[r] = r;
+        sc.sampled_out[r] = 0;
+    }
+
+    const std::uint32_t vis_tok = std::max(kv_pos, 1u);
+    const std::uint32_t swa_vis_tok = (rt->swa_window != 0u) ? std::min(vis_tok, rt->swa_window) : vis_tok;
+    const bool use_verify_shared = kv_is_rotg4;
+    const std::uint32_t verify_groups = 1u;
+    const std::uint32_t attn_splits_swa =
+        choose_mcu_attn_splits(rows, swa_vis_tok, kv_is_rotg4, use_verify_shared, verify_groups, rt->local_kv_heads);
+    const std::uint32_t attn_splits_global =
+        choose_mcu_attn_splits(rows, vis_tok, kv_is_rotg4, use_verify_shared, verify_groups, rt->local_kv_heads);
+
+    MuseMcuDynamicArgs dyn{};
+    dyn.workspace = rt->dev_workspace;
+    dyn.token_ids = rt->dev_ds_scratch->token_ids;
+    dyn.embed_bf16 = rt->cached_embed_bf16;
+    dyn.embed_i8_codes = rt->cached_embed_i8_codes;
+    dyn.embed_i8_scales = rt->cached_embed_i8_scales;
+    dyn.embed_vocab = rt->cached_embed_vocab;
+    dyn.embed_vocab_offset = rt->cached_embed_vocab_offset;
+    dyn.use_fused_embed = 1u;
+    dyn.layers = rt->dev_layers;
+    dyn.rope_inv_freq = rt->cached_rope_inv_freq;
+    dyn.rope_table_stride = rt->cached_rope_table_stride;
+    dyn.positions = rt->dev_ds_scratch->positions;
+    dyn.rope_positions = rt->dev_ds_scratch->rope_positions;
+    dyn.slots = rt->dev_ds_scratch->slots;
+    dyn.table = table;
+    if (kv_rotg4 != nullptr) dyn.kv_rotg4 = *kv_rotg4;
+    if (kv_bf16 != nullptr) dyn.kv_bf16 = *kv_bf16;
+    if (swa_rotg4 != nullptr) dyn.swa_kv_rotg4 = *swa_rotg4;
+    if (swa_bf16 != nullptr) dyn.swa_kv_bf16 = *swa_bf16;
+    dyn.swa_ring_pages = swa_ring_pages;
+    dyn.kv_is_rotg4 = kv_is_rotg4 ? 1u : 0u;
+    dyn.kv_k_bits = kv_k_bits;
+    dyn.attn_splits_swa = attn_splits_swa;
+    dyn.attn_splits_global = attn_splits_global;
+    dyn.verify_group_count = use_verify_shared ? 1u : 0u;
+    dyn.verify_group_row_begin[0] = 0u;
+    dyn.verify_group_row_count[0] = static_cast<std::uint8_t>(rows);
+    dyn.rows = rows;
+    dyn.layer_count = rt->layer_count;
+    dyn.rms_norm_eps = st.rms_norm_eps;
+    dyn.post_norm_eps = st.post_norm_eps;
+    dyn.sm_scale = st.sm_scale;
+    dyn.final_norm_param = rt->cached_final_norm;
+    dyn.lm_trellis = rt->cached_lm_trellis;
+    dyn.lm_suh = rt->cached_lm_suh;
+    dyn.lm_svh = rt->cached_lm_svh;
+    dyn.lm_bits = rt->cached_lm_bits;
+    dyn.lm_head_rows = st.lm_head_rows;
+    dyn.vocab_size = st.vocab_size;
+    dyn.hs_codes = rt->cached_use_hs ? rt->cached_hs_codes : nullptr;
+    dyn.hs_scales = rt->cached_use_hs ? rt->cached_hs_scales : nullptr;
+    dyn.use_head_screen = rt->cached_use_hs ? 1u : 0u;
+    dyn.hs_hot = rt->cached_hs_hot;
+    const std::uint32_t hs_max_unique = rt->cached_use_hs
+        ? std::min<std::uint32_t>(kMuseMcuHsMaxUnique, rows * rt->cached_hs_hot)
+        : 0u;
+    dyn.hs_max_unique = hs_max_unique;
+    dyn.output_multiplier = st.output_multiplier;
+    dyn.final_logit_softcapping = st.final_logit_softcapping;
+    dyn.run_lm_head = 1u;
+    dyn.write_sampled = 1u;
+    dyn.output_rows = rows;
+    dyn.output_indices = rt->dev_ds_scratch->output_indices;
+    dyn.sampled_out = rt->dev_ds_scratch->sampled_out;
+    dyn.ctrl = rt->dev_ctrl;
+    dyn.error_word = rt->dev_error_word;
+    dyn.tp_size = 1u;
+    dyn.local_q_heads = rt->local_q_heads;
+    dyn.local_kv_heads = rt->local_kv_heads;
+    dyn.local_query = rt->local_query;
+    dyn.local_kv = rt->local_kv;
+    dyn.local_inter = rt->local_inter;
+    dyn.sleep_lora_a = dsv.lora_a;
+    dyn.sleep_lora_b = dsv.lora_b;
+    dyn.sleep_lora_rank = dsv.lora_rank;
+    dyn.sleep_lora_slots = dsv.num_layers * 2u;
+    dyn.sleep_lora_scale = dsv.alpha;
+    dyn.dstreamer_active = 1u;
+    dyn.dstreamer_pos_emb = dsv.pos_emb;
+    dyn.dstreamer_cond_a = dsv.cond_a;
+    dyn.dstreamer_cond_b = dsv.cond_b;
+    dyn.dstreamer_anchor_hidden =
+        (dsv.anchor_hidden != nullptr && slot < kDStreamerMaxSlots)
+            ? (dsv.anchor_hidden + static_cast<std::size_t>(slot) * kMuseMcuHidden)
+            : dsv.anchor_hidden;
+    dyn.dstreamer_cond_rank = dsv.cond_rank;
+    dyn.dstreamer_mask_token_id = dsv.mask_token_id;
+    dyn.dstreamer_alpha = dsv.alpha;
+
+    const std::uint32_t kv_kind = kv_is_rotg4 ? ((kv_k_bits == 4u) ? 1u : 0u) : 2u;
+    const std::uint32_t lm_groups = (st.lm_head_rows + 127u) / 128u;
+    const bool use_m32 = (rows > 16u);
+    const std::uint16_t qkv_var =
+        kv_is_rotg4 ? ((kv_k_bits == 4u) ? kVarQkvRotAppendK4 : kVarQkvRotAppendK5)
+                    : kVarQkvRotAppendBf16;
+    const std::uint16_t attn_var =
+        use_verify_shared
+            ? ((kv_k_bits == 4u) ? kVarAttnVerifyK4 : kVarAttnVerifyK5)
+            : (kv_is_rotg4 ? ((kv_k_bits == 4u) ? kVarAttnSplitK4 : kVarAttnSplitK5)
+                           : kVarAttnSplitBf16);
+    const std::uint32_t attn_red_per_row = rt->local_q_heads >> 3u;
+    const std::uint32_t swiglu_per_row = ((rt->local_inter >> 7u) + 7u) >> 3u;
+    const std::uint32_t mlp_gu_blk_per_split = rt->local_inter >> 5u;
+
+    auto& h_bind = rt->host_bindings;
+    h_bind = rt->base_bindings;
+    for (const McuNodeMeta& nm : rt->node_meta) {
+        if (nm.is_dstreamer == 0u) continue;
+        auto& b = h_bind[nm.pc];
+        switch (nm.kind) {
+            case NodeGridKind::DStreamerPrep:
+            case NodeGridKind::Rows:
+                b.workgroup_count_x = rows;
+                break;
+            case NodeGridKind::Rows4:
+                b.workgroup_count_x = rows * attn_red_per_row;
+                break;
+            case NodeGridKind::Rows20:
+                b.workgroup_count_x = rows * swiglu_per_row;
+                break;
+            case NodeGridKind::GemmQkv:
+                b.variant_id = use_m32 ? kVarGemm5QkvM32 : kVarGemm5Qkv;
+                break;
+            case NodeGridKind::GemmGate:
+                b.variant_id = use_m32 ? kVarGemm5GateM32 : kVarGemm5Gate;
+                break;
+            case NodeGridKind::GemmO:
+                b.variant_id = use_m32 ? kVarGemm5OM32 : kVarGemm5O;
+                break;
+            case NodeGridKind::MlpDown:
+                b.variant_id = use_m32 ? kVarGemm4MlpDownM32 : kVarGemm4MlpDown;
+                break;
+            case NodeGridKind::QkvAppend:
+                b.variant_id = qkv_var;
+                b.workgroup_count_x = rows;
+                break;
+            case NodeGridKind::AttnSplit: {
+                const std::uint32_t sp = (nm.is_swa != 0u) ? attn_splits_swa : attn_splits_global;
+                b.variant_id = attn_var;
+                b.workgroup_count_x = use_verify_shared
+                    ? (verify_groups * rt->local_kv_heads * sp)
+                    : (kv_is_rotg4 ? (rows * rt->local_kv_heads * sp) : (rows * rt->local_kv_heads * 2u * sp));
+                break;
+            }
+            case NodeGridKind::TailLm:
+                b.enabled = (!rt->cached_use_hs) ? 1u : 0u;
+                b.variant_id = use_m32 ? kVarTailLmHead6M32 : kVarTailLmHead6;
+                b.workgroup_count_x = (!rt->cached_use_hs) ? lm_groups : 1u;
+                break;
+            case NodeGridKind::TailHsFwd:
+                b.enabled = rt->cached_use_hs ? 1u : 0u;
+                b.variant_id = use_m32 ? kVarTailHsFwdM32 : kVarTailHsFwd;
+                b.workgroup_count_x = rt->cached_use_hs ? lm_groups : 1u;
+                break;
+            case NodeGridKind::TailHsPick:
+                b.enabled = rt->cached_use_hs ? 1u : 0u;
+                b.workgroup_count_x = 1u;
+                break;
+            case NodeGridKind::TailHsRefine:
+                b.enabled = rt->cached_use_hs ? 1u : 0u;
+                b.variant_id = use_m32 ? kVarTailHsRefine6M32 : kVarTailHsRefine6;
+                b.workgroup_count_x = rt->cached_use_hs ? std::max(hs_max_unique, 1u) : 1u;
+                break;
+            case NodeGridKind::MlpGu:
+                b.variant_id = use_m32 ? kVarGemm4MlpGuM32 : kVarGemm4MlpGu;
+                b.workgroup_count_x = mlp_gu_blk_per_split * kMuseMcuMlpGuSplits;
+                break;
+            default:
+                break;
+        }
+    }
+    if (hipMemcpyAsync(rt->session.bindings(), h_bind.data(),
+                       h_bind.size() * sizeof(mcu::McuRuntimeNodeBinding),
+                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+        return Status::hip_error("hipMemcpyAsync(dstreamer bindings)", "upload failed", __FILE__, __LINE__);
+    }
+    rt->last_rows = rows;
+    rt->last_kv_kind = kv_kind;
+    rt->last_dstreamer_mode = true;
+    rt->bindings_valid = false;
+    if (const Status wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) {
+        return wst;
+    }
+
+    *rt->host_dyn = dyn;
+    std::atomic_thread_fence(std::memory_order_release);
+    if (const Status sst = rt->session.ensure_started(stream); !sst.ok()) {
+        return sst;
+    }
+    const std::uint32_t epoch = rt->session.next_epoch();
+    std::uint32_t* sig = rt->session.signals_host();
+    sig[3] = rows;
+    sig[4] = rt->dstreamer_start_pc;
+    sig[5] = rt->dstreamer_end_pc;
+    sig[6] = 0u;
+    std::atomic_ref<std::uint32_t>(sig[0]).store(epoch, std::memory_order_release);
+    if (const Status ew = rt->session.wait_epoch_done(epoch, 15000u); !ew.ok()) {
+        return ew;
+    }
+    const std::uint32_t rc = std::atomic_ref<std::uint32_t>(sig[2]).load(std::memory_order_acquire);
+    if (rc != 0u) {
+        return Status::invalid_state("muse_glimmer dstreamer mcu fsm error", __FILE__, __LINE__);
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    out_drafts.resize(k);
+    for (std::uint32_t i = 0u; i < k; ++i) {
+        const std::int32_t tid = sc.sampled_out[i + 1u];
+        out_drafts[i] = (tid >= 0 && static_cast<std::uint32_t>(tid) < st.vocab_size) ? tid : 0;
+    }
+    draft_ms_out = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
     return Status::make_ok();
 }
 

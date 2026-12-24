@@ -2469,6 +2469,10 @@ Executor::Executor(Executor&& other) noexcept
       external_input_device_slice_bytes(other.external_input_device_slice_bytes),
       external_input_history_tokens(other.external_input_history_tokens),
       after_batch(std::move(other.after_batch)),
+      in_model_draft_active(std::move(other.in_model_draft_active)),
+      in_model_draft_count(std::move(other.in_model_draft_count)),
+      in_model_draft_proposer(std::move(other.in_model_draft_proposer)),
+      in_model_draft_record_stats(std::move(other.in_model_draft_record_stats)),
       config(other.config),
       batch_context_storage(std::move(other.batch_context_storage)),
       batch_context(nullptr),
@@ -2663,6 +2667,10 @@ Executor& Executor::operator=(Executor&& other) noexcept {
         external_input_preparer = std::move(other.external_input_preparer);
         external_prefix_restore = std::move(other.external_prefix_restore);
         after_batch = std::move(other.after_batch);
+        in_model_draft_active = std::move(other.in_model_draft_active);
+        in_model_draft_count = std::move(other.in_model_draft_count);
+        in_model_draft_proposer = std::move(other.in_model_draft_proposer);
+        in_model_draft_record_stats = std::move(other.in_model_draft_record_stats);
         external_input_stateless = std::move(other.external_input_stateless);
         external_input_device_preparer = std::move(other.external_input_device_preparer);
         external_input_device_launcher = std::move(other.external_input_device_launcher);

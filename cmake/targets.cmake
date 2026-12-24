@@ -469,6 +469,7 @@ shelf_set_hip_archs(shelf_kernels_dflash2)
 
 add_library(shelf_dflash2 STATIC
     src/shelf/runtime/dflash2/dflash2_footprint.cpp
+    src/shelf/runtime/dflash2/dflash2_online_lora.hip
     src/shelf/runtime/dflash2/dflash2_spec_batch.cpp
     src/shelf/runtime/dflash2/dflash2_session_pool.cpp
     src/shelf/runtime/dflash2/context_state.hip
@@ -884,6 +885,7 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/mcu_decode.hip
     src/shelf/models/muse_glimmer/model/mcu_worker_images.cpp
     src/shelf/models/muse_glimmer/model/franken_ple.hip
+    src/shelf/models/muse_glimmer/model/dstreamer.hip
     src/shelf/models/muse_glimmer/model/qsa_sidecar.hip
     src/shelf/models/muse_glimmer/model/sidecar_v6.cpp
     src/shelf/models/muse_glimmer/model/verify_mk_dispatch.hip

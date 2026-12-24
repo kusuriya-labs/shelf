@@ -546,6 +546,19 @@ struct Executor {
     // Runs after a batch has completed and before the next one is submitted. The Qwen4Exp
     // expert cache uses it to update residency from the routing the batch produced.
     std::function<Status(hipStream_t)> after_batch;
+    std::function<bool()> in_model_draft_active;
+    std::function<uint32_t()> in_model_draft_count;
+    std::function<Status(
+        Executor& ex,
+        uint32_t slot,
+        uint32_t kv_pos,
+        int32_t anchor_token,
+        uint32_t num_drafts,
+        hipStream_t stream,
+        std::vector<int32_t>& out_drafts,
+        double& draft_ms_out)> in_model_draft_proposer;
+    std::function<void(uint32_t proposed, uint32_t accepted, double draft_ms, double verify_ms)>
+        in_model_draft_record_stats;
 
     ExecutorConfig config;
 

@@ -447,6 +447,16 @@ Status ComputeSession::initialize_single_gpu_runtime() {
     exec_config.max_batch_rows = state.exec_max_tokens_;
     exec_config.max_scheduled_requests = max_concurrent;
     exec_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
+    const bool is_muse_glimmer_family =
+        (models::make_model_info(loaded_model).family_name == "muse_glimmer");
+    if (is_muse_glimmer_family && !state.config_.draft_config_ready && !state.config_.mtp) {
+        const uint32_t min_ds_rows = std::min<uint32_t>(
+            state.exec_max_tokens_,
+            std::max<uint32_t>(32u, max_concurrent * 4u));
+        if (exec_config.max_scheduled_output_rows < min_ds_rows) {
+            exec_config.max_scheduled_output_rows = min_ds_rows;
+        }
+    }
     exec_config.target_hidden_taps = state.config_.target_hidden_taps;
     exec_config.target_hidden_tap_count = state.config_.target_hidden_tap_count;
     exec_config.tp_combine_f32 = state.config_.tp_combine_f32;
@@ -720,7 +730,8 @@ Status ComputeSession::initialize_single_gpu_runtime() {
         state.local_.executor(), state.local_.sequence_pool(), state.local_.gdn_pool(),
         state.local_.kv_pool(), batcher_config,
         state.stream_);
-    if (state.config_.ngram.enabled && !state.config_.draft_config_ready && !state.config_.mtp) {
+    if ((state.config_.ngram.enabled || batcher_config.enable_muse_reasoning_guard) &&
+        !state.config_.draft_config_ready && !state.config_.mtp) {
         const Status ngram_bind = state.batcher_->set_ngram_verify(state.arena_);
         if (!ngram_bind.ok()) return ngram_bind;
     }
