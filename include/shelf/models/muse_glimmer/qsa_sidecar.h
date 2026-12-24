@@ -5,6 +5,7 @@
 #include <shelf/inference/execution/direct_ops.h>
 #include <hip/hip_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -18,9 +19,23 @@ inline constexpr std::uint32_t kMuseQsaQHeads = 4u;
 inline constexpr std::uint32_t kMuseQsaHeadDim = 128u;
 inline constexpr std::uint32_t kMuseQsaCompressRatio = 4u;
 inline constexpr std::uint32_t kMuseQsaMaxSelPages = 2048u;
-inline constexpr std::uint32_t kMuseQsaMaxScoreBlocks = 262144u;
+inline constexpr std::uint32_t kMuseQsaMaxScoreBlocks = 524288u;
 inline constexpr std::uint32_t kMuseQsaMaxCtas = 16u;
 inline constexpr std::uint32_t kMuseQsaPrefillTileRows = 64u;
+inline constexpr float kMuseQsaFallbackRefRatio = 8.0f;
+
+inline float muse_qsa_effective_fallback_mass_th(
+    float base_th,
+    std::uint32_t far_blocks,
+    std::uint32_t budget_blocks) noexcept {
+    if (base_th <= 0.0f) return 0.0f;
+    if (base_th >= 1.0f || budget_blocks == 0u) return base_th >= 1.0f ? 1.0f : base_th;
+    const float ratio = static_cast<float>(far_blocks) / static_cast<float>(budget_blocks);
+    if (ratio <= kMuseQsaFallbackRefRatio) return base_th;
+    const float noise_ratio =
+        ((1.0f - base_th) / base_th) * ((ratio - 1.0f) / (kMuseQsaFallbackRefRatio - 1.0f));
+    return 1.0f / (1.0f + noise_ratio);
+}
 
 struct MuseQsaConfig {
     bool enabled = false;
@@ -89,7 +104,7 @@ public:
     }
 
     Status ensure_device_ready(int device_id, std::uint32_t max_sequences, std::uint32_t max_seq_len);
-    MuseQsaDeviceView device_view() const noexcept;
+    MuseQsaDeviceView device_view(int device_id = -1) const noexcept;
     Status reset_sequence(std::uint32_t slot, hipStream_t stream);
     Status reset_stats(hipStream_t stream);
     Result<MuseQsaStats> read_stats(hipStream_t stream) const;
@@ -138,38 +153,42 @@ private:
     std::vector<float> host_head_scale_;
     std::vector<float> host_head_bias_;
 
-    int device_id_ = -1;
-    std::uint32_t alloc_max_seq_ = 0u;
-    std::uint32_t alloc_max_blocks_ = 0u;
-    std::uint32_t alloc_prefill_rows_ = 0u;
-    std::uint32_t alloc_pf_tiles_ = 0u;
-    std::uint32_t alloc_pf_pages_ = 0u;
-    bf16_t* d_prefill_norm_ = nullptr;
-    float* d_pf_tile_q_ = nullptr;
-    float* d_pf_tile_scores_ = nullptr;
-    float* d_pf_chunk_scores_ = nullptr;
-    std::uint32_t* d_pf_chunk_pages_ = nullptr;
-    std::uint32_t* d_pf_active_k_ = nullptr;
-    std::uint32_t* d_pf_tile_bits_ = nullptr;
+    struct DeviceState {
+        std::uint32_t alloc_max_seq = 0u;
+        std::uint32_t alloc_max_blocks = 0u;
+        std::uint32_t alloc_prefill_rows = 0u;
+        std::uint32_t alloc_pf_tiles = 0u;
+        std::uint32_t alloc_pf_pages = 0u;
+        bf16_t* d_prefill_norm = nullptr;
+        float* d_pf_tile_q = nullptr;
+        float* d_pf_tile_scores = nullptr;
+        float* d_pf_chunk_scores = nullptr;
+        std::uint32_t* d_pf_chunk_pages = nullptr;
+        std::uint32_t* d_pf_active_k = nullptr;
+        std::uint32_t* d_pf_tile_bits = nullptr;
 
-    std::int8_t* d_w_q_ = nullptr;
-    float* d_w_q_scale_ = nullptr;
-    std::int8_t* d_w_k_ = nullptr;
-    float* d_w_k_scale_ = nullptr;
-    float* d_q_ln_ = nullptr;
-    float* d_k_ln_ = nullptr;
-    float* d_head_scale_ = nullptr;
-    float* d_head_bias_ = nullptr;
-    std::int8_t* d_k_cache_i8_ = nullptr;
-    float* d_k_cache_scale_ = nullptr;
-    float* d_k_partial_ = nullptr;
-    float* d_q_scratch_ = nullptr;
-    float* d_score_scratch_ = nullptr;
-    float* d_cta_sum_scratch_ = nullptr;
-    std::uint32_t* d_sel_pages_ = nullptr;
-    std::uint32_t* d_sel_page_counts_ = nullptr;
-    std::uint32_t* d_fallback_flags_ = nullptr;
-    std::uint64_t* d_stats_ = nullptr;
+        std::int8_t* d_w_q = nullptr;
+        float* d_w_q_scale = nullptr;
+        std::int8_t* d_w_k = nullptr;
+        float* d_w_k_scale = nullptr;
+        float* d_q_ln = nullptr;
+        float* d_k_ln = nullptr;
+        float* d_head_scale = nullptr;
+        float* d_head_bias = nullptr;
+        std::int8_t* d_k_cache_i8 = nullptr;
+        float* d_k_cache_scale = nullptr;
+        float* d_k_partial = nullptr;
+        float* d_q_scratch = nullptr;
+        float* d_score_scratch = nullptr;
+        float* d_cta_sum_scratch = nullptr;
+        std::uint32_t* d_sel_pages = nullptr;
+        std::uint32_t* d_sel_page_counts = nullptr;
+        std::uint32_t* d_fallback_flags = nullptr;
+        std::uint64_t* d_stats = nullptr;
+    };
+    static constexpr std::size_t kMaxDevices = 8u;
+    void free_device_state_locked(int dev_id, DeviceState& ds) noexcept;
+    std::array<DeviceState, kMaxDevices> devs_{};
 };
 
 MuseQsaSidecarRuntime& global_muse_qsa_sidecar();

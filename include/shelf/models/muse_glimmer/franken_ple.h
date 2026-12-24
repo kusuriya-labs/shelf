@@ -91,6 +91,11 @@ public:
     void reset_stats();
     void reset_sequence();
     void push_token(std::int32_t muse_token_id);
+    void sync_tokens_for_step(
+        int device_id,
+        const std::int32_t* h_toks,
+        std::uint32_t rows,
+        std::uint32_t first_pos);
 
     bool fast_active() const noexcept {
         return active_flag_.load(std::memory_order_acquire);
@@ -101,12 +106,28 @@ public:
         std::uint32_t rows,
         bool abstain_triggered,
         int device_id,
-        hipStream_t stream);
+        hipStream_t stream,
+        std::uint32_t out_row_count = 1u);
 
     Status shutdown() noexcept;
 
 private:
+    struct CompletedEnt {
+        std::uint64_t sig = 0u;
+        std::uint32_t pos = 0u;
+    };
+    struct DeltaDeviceState {
+        bf16_t* d_delta_w_out = nullptr;
+        float* d_delta_vec = nullptr;
+        std::vector<std::int32_t> tok_history;
+        std::vector<CompletedEnt> completed_ents;
+        std::uint32_t seq_len = 0u;
+    };
+    static constexpr std::size_t kMaxDevices = 8u;
+    static constexpr std::uint32_t kMaxVerifyRows = 32u;
+
     void update_active_locked();
+    Status ensure_delta_device_locked(int device_id);
     static std::uint64_t splitmix64(std::uint64_t x) noexcept;
     static std::uint64_t hash_muse_ngram(const std::int32_t* toks, std::uint32_t n) noexcept;
 
@@ -119,7 +140,7 @@ private:
     std::shared_ptr<const ::shelf::qwen4::PleTable> donor_table_;
 
     std::vector<std::int32_t> muse_tok_history_;
-    std::vector<std::uint64_t> delta_completed_ents_;
+    std::vector<CompletedEnt> delta_completed_ents_;
 
     int device_id_ = -1;
     std::uint32_t inject_layer_ = 52u;
@@ -132,8 +153,8 @@ private:
     bf16_t* d_ple_in_ = nullptr;
 
     std::vector<DeltaPleSlot> host_delta_slots_;
-    bf16_t* d_delta_w_out_ = nullptr;
-    float* d_delta_vec_ = nullptr;
+    std::vector<bf16_t> host_delta_w_out_;
+    std::array<DeltaDeviceState, kMaxDevices> delta_devs_{};
 };
 
 FrankenPleRuntime& global_muse_franken_ple();

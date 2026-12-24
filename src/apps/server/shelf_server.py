@@ -1015,6 +1015,70 @@ def _http_runner(app: web.Application) -> web.AppRunner:
     return web.AppRunner(app, access_log=None, handler_cancellation=True)
 
 
+async def handle_sidecar_v7_status(request: web.Request) -> web.Response:
+    compute = request.app["compute"]
+    out = {}
+    if hasattr(compute, "sidecar_v6"):
+        try:
+            out["sidecar_v6"] = await compute.sidecar_v6("status")
+        except Exception as exc:
+            out["sidecar_v6_error"] = str(exc)
+    if hasattr(compute, "sidecar_v7"):
+        try:
+            out["qsa"] = await compute.sidecar_v7("qsa_stats")
+        except Exception as exc:
+            out["qsa_error"] = str(exc)
+    return web.json_response({"ok": True, "status": out})
+
+
+async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "json object required"}, status=400)
+    compute = request.app["compute"]
+    applied = {}
+    try:
+        if "qsa_path" in body or "fallback_mass_th" in body or "qsa_enabled" in body:
+            qkw = {}
+            if "qsa_path" in body and body["qsa_path"]:
+                qkw["qsa_path"] = str(body["qsa_path"])
+            if "qsa_enabled" in body:
+                qkw["enabled"] = bool(body["qsa_enabled"])
+            if "fallback_mass_th" in body:
+                qkw["fallback_mass_th"] = float(body["fallback_mass_th"])
+            if "pin_recent_tokens" in body:
+                qkw["pin_recent_tokens"] = int(body["pin_recent_tokens"])
+            if "sparse_prefill" in body:
+                qkw["sparse_prefill"] = bool(body["sparse_prefill"])
+            if qkw:
+                applied["qsa"] = await compute.sidecar_v7("qsa_set", **qkw)
+        if "delta_ple_path" in body or "delta_ple_enabled" in body or "delta_ple_alpha" in body:
+            pkw = {}
+            if "delta_ple_path" in body and body["delta_ple_path"]:
+                pkw["delta_ple_path"] = str(body["delta_ple_path"])
+                pkw.setdefault("delta_ple_enabled", True)
+            if "delta_ple_enabled" in body:
+                pkw["delta_ple_enabled"] = bool(body["delta_ple_enabled"])
+            if "delta_ple_alpha" in body:
+                pkw["delta_ple_alpha"] = float(body["delta_ple_alpha"])
+            if pkw:
+                applied["delta_ple"] = await compute.sidecar_v7("ple_set", **pkw)
+        sv6_keys = ("weights_path", "loop_lora_path", "sleep_lora_path",
+                    "loop_lora_scale", "sleep_lora_scale", "harness_guard")
+        if any(k in body for k in sv6_keys):
+            skw = {"enabled": True}
+            for k in sv6_keys:
+                if k in body and body[k] is not None:
+                    skw[k] = body[k]
+            applied["sidecar_v6"] = await compute.sidecar_v6("set", **skw)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    return web.json_response({"ok": True, "applied": applied})
+
+
 def create_app(service: ChatService, compute,
                server_meta: dict | None = None,
                systemone_service: SystemOneService | None = None,
@@ -1048,6 +1112,8 @@ def create_app(service: ChatService, compute,
     app.router.add_post("/v1/responses", handle_responses)
     app.router.add_post("/v1/messages", handle_messages)
     app.router.add_post("/v1/systemone", handle_systemone)
+    app.router.add_get("/v1/sidecar_v7/status", handle_sidecar_v7_status)
+    app.router.add_post("/v1/sidecar_v7/reload", handle_sidecar_v7_reload)
     app.router.add_route("*", "/{tail:.*}", handle_not_found)
 
     app.cleanup_ctx.append(compute_cleanup)
@@ -1376,6 +1442,10 @@ def build_server_parser(basic_only: bool = False):
                         help="L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple）")
     parser.add_argument("--sidecar-v7-loop-lora", default=None,
                         help="Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr）")
+    parser.add_argument("--sidecar-v7-sleep-lora", default=None,
+                        help="L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr）")
+    parser.add_argument("--sidecar-v7-telemetry-dir", default=None,
+                        help="オンライン継続学習用の軽量テレメトリ書出しディレクトリ（既定 OFF）")
     return parser
 
 
@@ -1896,11 +1966,15 @@ async def _serve(opts) -> int:
             or getattr(opts, "sidecar_v7_ple_bridge", None)
             or getattr(opts, "sidecar_v7_delta_ple", None)
             or getattr(opts, "sidecar_v7_loop_lora", None)
+            or getattr(opts, "sidecar_v7_sleep_lora", None)
+            or getattr(opts, "sidecar_v7_telemetry_dir", None)
         )
     )
     if sidecar_v7_enabled:
         sv7_profile = getattr(opts, "sidecar_v7_profile", "default")
-        if getattr(opts, "sidecar_v7_weights", None) or getattr(opts, "sidecar_v7_loop_lora", None):
+        if (getattr(opts, "sidecar_v7_weights", None) or
+                getattr(opts, "sidecar_v7_loop_lora", None) or
+                getattr(opts, "sidecar_v7_sleep_lora", None)):
             sv6_kwargs = {
                 "enabled": True,
                 "neuromod_auto": bool(getattr(opts, "sidecar_v7_weights", None)),
@@ -1912,6 +1986,8 @@ async def _serve(opts) -> int:
                 sv6_kwargs["weights_path"] = opts.sidecar_v7_weights
             if getattr(opts, "sidecar_v7_loop_lora", None):
                 sv6_kwargs["loop_lora_path"] = opts.sidecar_v7_loop_lora
+            if getattr(opts, "sidecar_v7_sleep_lora", None):
+                sv6_kwargs["sleep_lora_path"] = opts.sidecar_v7_sleep_lora
             await compute.sidecar_v6("set", **sv6_kwargs)
             _log(
                 f"MuseGlimmer SidecarV7 enabled (profile={sv7_profile}, "
@@ -1982,6 +2058,7 @@ async def _serve(opts) -> int:
         muse_glimmer=is_muse_glimmer,
         sidecar_v7_enabled=sidecar_v7_enabled,
         sidecar_v7_profile=getattr(opts, "sidecar_v7_profile", "default"),
+        sidecar_v7_telemetry_dir=getattr(opts, "sidecar_v7_telemetry_dir", None),
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:

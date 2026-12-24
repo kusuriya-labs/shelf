@@ -27,6 +27,16 @@
   - `SHELF_DFLASH2_TP2_BACKBONE`（既定 `1`、`0` で無効化）: `TP=2` 実行時、DFlash-2 5 層バックボーンの重みを `build_dflash2_tp_partition_plan` で 2 ランクに分割し、各層で `tp4_oneshot_ar_bf16_kernel_wide` による 2-rank P2P AllReduce を行う。rank 0 / rank 1 の両方で同期 HIP Graph（`propose_graph`）を実行し、rank 1 は `skip_selector=true` / `backbone_only=true` とすることで `DFlash2TpProposal::set_peer_backbone_source` が rank 1 の `backbone_output` をゼロコピー再利用する。
 - 検証: CPU 契約（`test_muse_glimmer_config`・`test_muse_glimmer_direct_contract`：`VerifyBudget=24`・`resident_eligible` KV 判定・Verify MK 資格判定を含む）、永続 Verify MK 単体 GPU テスト（`test_muse_glimmer_verify_megakernel`：`SwaRingKvPool`＋`PagedKVPool`・`ROTG4 k5v4/k4v4` / `FP8` / `BF16`・`M=4/5/16/24`・チェーン／ツリー検証・30B 実ジオメトリ）、および合成チェックポイントによる PyTorch 参照 GPU パリティ（`test_muse_glimmer_parity_gpu`：BF16 / EXL3-INT8・SWA 境界・KV 3 形式・DFlash2 chain/tree・`--serve-stdio` リーク 0）で保護する。
 
+### オプトイン SidecarV7 拡張（既定 OFF・`TP=1` / `TP=2` 両対応）
+
+すべてのサイドカー拡張は既定 OFF のオプトイン構成であり、無効時は原子フラグ参照のみで通常推論経路（AR / DFlash2 / `TP=1` / `TP=2`）に影響しない。
+
+- **自律制御・神経修飾＋Shared-KV ループ（`sidecar_v6.{h,cpp}`）**: 5 次元神経修飾状態と 122 KB 重み（`.sfsv6`）により、`ForceStopThinking`・`RequestRewindFork`・`FlagAbstain` の自律判定（`harness_guard` プロファイルで単発ランダム分岐のみ抑止）および Layer 24–36 の最大 `+2` 周 Shared-KV ループ（26 スロット Rank-16 分散 Loop-LoRA `.sflr` v2, 11.07 MB、および後半 4 層 Layer 48–51 非線形 SwiGLU-LoRA `.sflr` 8 スロット, 3.41 MB）を実行する。`TP=2` では各ランクへ LoRA を複製し rank 0 主導でステップ更新する。
+- **ネイティブ QSA v2（`qsa_sidecar.{h,hip}`）**: NoPE Global 13 層向けの行単位 INT8 サイドカー（`SFQSA002`, 55.4 MB; `SFQSA001` BF16 後方互換）。`__builtin_amdgcn_sudot4` GPU-MCU 疎 Decode（最大 2M トークン・`kMuseMcuQsaMaxSelPages=2048`）・`PIN_RECENT`（最大 12,288 トークン）・コンテキスト長自動正規化付き層別 GA ロールバック（`muse_qsa_effective_fallback_mass_th`）・QSA ガイド付き Sparse Prefill（VRAM / Host-L2 KV 両対応）を提供する。`TP=2` では各ランクが独立したデバイススロットを保持し、追加 AllReduce なしで同一選択を行う。
+- **L1 動的 Delta-PLE 記憶（`franken_ple.{h,hip}`）**: 16,384 スロット Rank-64 の完全エンティティ N-gram ＋ step-chained 記憶テーブル（`SFDPLE01`, 2.06 MB）。`run_muse_glimmer_direct_tail` にて AR Decode・DFlash2 Verify（拒否ドラフトの自動巻戻しと複数候補行評価）・`TP=1`/`TP=2` 共通で最終読み出し直前に RMS 整合加算を行う。
+- **オンライン継続学習・ホットリロード経路**: `shelf-server` は `--sidecar-v7-telemetry-dir`（軽量対話テレメトリ書出し）・`GET /v1/sidecar_v7/status`・`POST /v1/sidecar_v7/reload`（無再起動ホットリロード）を提供する。`tools/sidecar_v7_sleep_distill.py`（自己完結潜在リプレイ＋仕様上書き訂正＋LRU スロット管理）および `tools/sidecar_v7_online_trainer.py`（`1:1` 単 GPU 時分割 / `2:2` 並列レーン両対応＋シャドウ検証ゲート）と連携する。
+- 検証: `test_muse_glimmer_sidecar_v6_cpu`・`test_muse_glimmer_qsa_sidecar_cpu`・`test_muse_glimmer_franken_ple_cpu`。R&D 実測の詳細は `docs/research/20261224/muse_glimmer_sidecar_v7_report.md` を参照。
+
 ### Vision エンコーダ＋マルチモーダルプロジェクタ (`muse_glimmer_vision`)
 
 - 実装箇所: `src/shelf/models/muse_glimmer/vision/`（`vision_weights.{h,cpp}`・`vision_encoder.{h,hip}`）を `VisionEncoderSession`（`src/shelf/models/vision_encoder.cpp`）へ統合し、サーバー側は `src/apps/server/serverlib/muse_glimmer_vision.py` で提供する。

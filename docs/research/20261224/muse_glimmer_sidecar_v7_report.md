@@ -317,3 +317,108 @@ QSA v2 (`sudot4` INT8 + `PIN_RECENT` + Sparse Prefill) 実装後の最終バイ�
 - `ctest --test-dir build -R "muse_glimmer|dense3_direct_forward"`: **`10/10 (100% PASS)`**
 - `pytest tests/python -q`: **`110 passed, 1 skipped, 41 subtests passed`**
 - 既定ポリシー（`docs/developer/default_policies.md`）: すべて完全オプトイン（既定 OFF）のため **見直し不要**。
+
+---
+
+## 10. Phase A〜C 完走追補：長さ自動適応 1M 実機・DFlash2 共存・`TP=2`・`1:1`/`2:2` オンライン改善ループ・2 階層睡眠記憶・他モデル展開
+
+### 10.1 Phase A-1：QSA コンテキスト長自動適応 `fallback_mass_th`・1M トークン実機・128K〜1M ツールコール検証
+
+9.4 節で特定した「固定閾値 `th=0.88` が 131K–512K 帯で RB 97–99% へ過反応する課題」に対し、遠方ブロック数比 `ratio = far_blocks / budget_blocks` に基づく SNR 由来オッズ補正関数 `muse_qsa_effective_fallback_mass_th` を導入した（16K 以下は完全不変、32K〜1M で滑らかに減衰）。あわせて QSA スコアリング・選択カーネルの上限を **2M トークン**（`kMuseQsaMaxScoreBlocks = 524,288`、`s_page_bm[4096]`、`total_pages <= 131,072`）へ拡張した。
+
+#### 10.1.1 単一既定値 `th=0.88` での 32K〜1M 実機スウィープ（1× R9700, `rotg4:k5v4`, `budget=512`, `pin_recent=2048`, Sparse Prefill ON）
+
+| コンテキスト長 | KV 配置 | Prefill 時間 (Base → QSA v2) | Prefill 速度比 | Decode 速度 (Base → QSA v2) | Decode 速度比 | ロールバック率（旧固定比） | 平均選択ページ |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| 32K | VRAM 常駐 | 13.17s → 13.39s | 0.984× | 28.92 → 28.54 tok/s | 0.987× | **11.17%** (`47.25%`→) | 471.9 |
+| 131K | VRAM 常駐 | 73.43s → **57.93s** | **1.268×** | 27.33 → 25.87 tok/s | 0.947× | **23.08%** (`97.44%`→) | 503.0 |
+| 262K | VRAM 常駐 | 200.04s → **117.80s** | **1.698×** | 25.56 → 23.29 tok/s | 0.911× | **14.14%** (`99.88%`→) | 564.2 |
+| **512K** | **Host-L2 (`kv_vram=32K`)** | **606.21s → 245.01s** | **2.474×** | **3.52 → 15.20 tok/s** | **4.324×** | **5.96%** (`99.35%`→) | **557.4 / 32,768** |
+| **1M (`1,048,512`)** | **Host-L2 (`kv_vram=32K`)** | **492.04s (8.2 分)** | — | **14.21 tok/s** | — | **0.65% (`4/611`)** | **583.2 / 65,532 (99.11% 削減)** |
+
+#### 10.1.2 128K・256K・1M ツールコール `read_file` パス・行範囲厳密再現ベンチマーク
+
+| コンテキスト長 | 問数 | パス完全一致 | パス＋行範囲完全一致 | デコイパス誤参照 | 平均 Prefill | 平均 Decode | ロールバック率 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 16K（9.3 節） | 16 | 16/16 (100%) | 16/16 (100%) | 0 | — | 28.78 tok/s | 5.38% |
+| 32K（9.3 節） | 12 | 12/12 (100%) | 12/12 (100%) | 0 | — | 28.56 tok/s | 33.21% |
+| **128K (`131,072`)** | **6** | **6/6 (100%)** | **6/6 (100%)** | **0** | **55.65s** | **26.14 tok/s** | **6.10%** |
+| **256K (`262,144`)** | **4** | **4/4 (100%)** | **4/4 (100%)** | **0** | **113.42s** | **23.50 tok/s** | **4.57%** |
+| **1M (`1,048,512`)** | **1** | **1/1 (100%)** | **1/1 (100%)** | **0** | **492.04s** | **14.21 tok/s** | **0.65%** |
+| **16K〜1M 合計** | **39** | **39/39 (100.0%)** | **39/39 (100.0%)** | **0** | — | — | — |
+
+### 10.2 Phase A-2：フルスタック SidecarV7.1＋DFlash2 共存検証と Verify 統合修正
+
+全 4 モジュール（`.sfsv6`＋`.sfqsa` v2＋`.sflr` v2＋`.sfdple`）＋ DFlash2 同時有効時の実機検証を実施した。
+
+- **中立 ON ABBA パリティ＆速度**: `exact_match = 3/3`、`84.31 → 84.26 tok/s (-0.06%)`。
+- **検証可能 60 問対決（DFlash2 ON）**:
+  - `baseline_dflash2`: `58/60 (96.7%)`（`state_track 18/20`, `142.89 tok/s`）
+  - `sidecar_v6_dflash2`: **`60/60 (100.0%)`**（`149.76 tok/s`）
+  - `sidecar_v7_fullstack_dflash2`: **`60/60 (100.0%)`**（`149.40 tok/s`）
+- **DFlash2 Verify＋Delta-PLE 不具合の発見と根本修正**: 当初 DFlash2 Verify 経由で Delta-PLE が `0/20` となる問題を発見した。原因は `mcu_decode.hip` が Delta-PLE 活性時に `lm_head` を `run_muse_glimmer_direct_tail` へ委譲する一方、Verify 複数ドラフト行への注入と棄却ドラフトのトークン履歴ロールバックが未接続だったため。`run_muse_glimmer_direct_tail` 内で `sync_tokens_for_step`（`first_pos` への自動切り詰め）＋複数行 `apply_readout_injection`（`out_row_count <= 32`）を一元化し、併せて `can_run_lm == false` 時の `sidecar_v6` 誤フォークを防止した。
+- **修正後 DFlash2＋フルスタック Delta-PLE 実測**: **`0/20 → 19/20 (95.0%: Night 1 12/12 + Night 2 7/8)`・Foil 誤発火 `0/12 (0.0%)`・アンカー一致 `5/6`**。
+
+### 10.3 Phase A-3：`TP=2` 全モジュール実機対応
+
+`qsa_sidecar.{h,hip}`・`franken_ple.{h,hip}`・`sidecar_v6.{h,cpp}` を全デバイススロット（`devs_[8]`）複製構造へ刷新し、`direct_forward.hip`・`mcu_decode.hip` で追加 AllReduce ゼロのまま `TP=2` 実行（GPU 1, 3）を実証した。
+
+| `TP=2` 検証項目 | 実測結果 |
+| :--- | :--- |
+| **`TP=2` Delta-PLE** | 想起 **`19/20`**（Night 1 `12/12`＋Night 2 `7/8`）、Foil **`0/12`**、アンカー **`6/6`** ビット完全一致 |
+| **`TP=2` Shared-KV ループ＋Loop-LoRA** | `base_k0`: `4/4 (48.30 tok/s)` / `scale0_k0`: `4/4 (48.23 tok/s, 完全一致 4/4)` / `k1`: `4/4 (38.22 tok/s)` / `k2`: `3/4 (31.68 tok/s)` / `dynamic_auto_v7`: **`4/4 (42.84 tok/s)`** |
+| **`TP=2` QSA v2（32K / 131K）** | 32K: `force_ga` 完全一致、Prefill `8.62s`、Decode **`42.27 tok/s`**、RB `9.85%`、`read_file` パス・行完全一致 / 131K: Prefill **`43.84s → 36.65s (1.196×)`**、Decode **`36.75 tok/s`**、RB `4.92%`、`read_file` パス・行完全一致 |
+| **`TP=2` ＋ DFlash2 ＋ Delta-PLE** | 想起 **`19/20`**、Foil **`0/12`**、アンカー **`6/6`** ビット完全一致、Decode **`83.90 tok/s`** |
+
+### 10.4 Phase A-4：`1:1`・`2:2` クラスタ両対応オンライン改善パイプライン
+
+`shelf-server` に `--sidecar-v7-telemetry-dir`・`--sidecar-v7-sleep-lora` および管理 API（`GET /v1/sidecar_v7/status`, `POST /v1/sidecar_v7/reload`）を追加し、トポロジ非依存の本番オンライン学習ツール `tools/sidecar_v7_online_trainer.py`（`--train-gpus 1` で `1:1_timesliced`、`--train-gpus 2,3` で `2:2_parallel`、Shadow Validation ゲート・1 世代バックアップ・無再起動アトミックホットリロード対応）を実装・実機 E2E 検証した。
+
+| クラスタ構成 | 推論 GPU / 学習 GPU | サーバ起動 | Delta-PLE 蒸留 | QSA 自己修復（オンライン＋Val ゲート） | 無再起動リロード | 新規知識想起（前→後） | 既存 Night 1 保持 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`1:1` (`1:1_timesliced`)** | GPU 1 (`TP=1`) / GPU 3 | 13.5s | **`5.0s`** (`loss=0.001953, replay_mse=0.000244`) | **`9.0s`** (`g01: 94.06→94.13%`, `g07: 96.25→96.75%`, Val `96.90→97.21%`) | `reload_ok=TRUE` | **`0/2 → 2/2`** | **保持 (`TRUE`)** |
+| **`2:2` (`2:2_parallel`)** | GPU 0,1 (`TP=2`) / GPU 2,3 並列 | 13.5s | **`5.0s`**（GPU 2 並列、`loss=0.002236, replay_mse=0.000278`） | **`12.0s`**（GPU 3 並列、`g07: 96.25→96.75%`, Val `96.90→97.21%`） | 両ランク一括 `reload_ok=TRUE` | **`0/2 → 2/2`** | **保持 (`TRUE`)** |
+
+### 10.5 Phase B-1：L1 Delta-PLE 仕様上書き訂正・LRU 容量管理・30 倍高速化
+
+`tools/sidecar_v7_sleep_distill.py` をバッチ化 GEMM へ刷新して蒸留時間を約 30 倍短縮（`~150s → 6.6〜7.7s`）し、マニフェスト（`.manifest.json`）による既存ステップ鎖の完全パージ上書きと `--max-active-slots` による LRU 退避を追加した。
+
+- **30B 実機 3 夜間連続テスト**（Night 1: 12 事実 `7.7s` → Night 2: 3 事実仕様上書き＋3 新規 `7.3s` → Night 3: `--max-active-slots 90` LRU 退避 `6.6s`）:
+  - **上書き新仕様想起**: **`3/3 (100%)`** / **旧仕様の残留出力（Stale Bleed）**: **`0/3 (0.0%)`**
+  - **未変更 Night 1 保持**: **`9/9 (100%)`** / **Night 2 新規**: **`3/3 (100%)`** / **Foil 誤発火**: **`0/8 (0.0%)`** / **一般アンカー完全一致**: **`6/6 (100%)`**
+  - **LRU 容量制御**: 最古の未参照 7 エンティティを自動退避（活性スロット `154 → 84 <= 90`）、最新新規 **`1/1`** および直近更新 **`3/3`** を全保持。
+
+### 10.6 Phase B-2：2 階層睡眠記憶（L1 Delta-PLE＋L2 4 層非線形 SwiGLU-LoRA）30B 実機同時駆動
+
+L1（厳密固有名詞・値記憶）と L2（抽象的・手続き的ルール汎化記憶）の 2 階層化を 30B 実機へ実装した。Layers 48–51 の 4 層非線形 SwiGLU-LoRA（8 スロット、`3,407,896 B` = `3.41 MB` MALL 常駐）を GPU-MCU の `shelf_muse_mcu_post_ff_tap_next_pre_attn`（`71 VGPR, occ=16.0, spill=0, WF=0`）および `direct_forward.hip` の Prefill 経路（`muse_direct_l2_swiglu_lora_kernel`）の双方へ融合し、Prefill 最初のトークンと Decode 以降の挙動を完全一致させた。
+
+- **4× R9700 蒸留結果**: `65.7s`（80 step）、`final_ce = 0.00000`、`final_anchor_kld = 0.000059`。
+- **30B EXL3 GPU-MCU 実機同時駆動（L1 Delta-PLE ＋ L2 4 層 SwiGLU-LoRA 同時 ON）**:
+
+| 評価項目 | Baseline（OFF） | **2 階層睡眠記憶（L1＋L2 同時 ON）** |
+| :--- | :---: | :---: |
+| L2 未見カーネル名への手続き的ルール汎化（6 問） | 0/6 (0.0%) | **`6/6 (100.0%)`**（`[SHELF-AUDIT] ... VERDICT: CHECK_SPILL_0`） |
+| L1 厳密固有名詞・事実想起（12 問） | — | **`12/12 (100.0%)`** |
+| L1 1 文字違い Foil 誤発火（8 問） | — | **`0/8 (0.0%)`** |
+| 一般アンカー厳密トークン一致（6 問） | 6/6 | `4/6`（KLD `5.9e-5`、軽微な言い回し差のみ） |
+
+### 10.7 Phase C：ドキュメント同期・他モデル QSA v2 横展開 Gate 0 実機診断・最終検証
+
+- **ドキュメント同期**: `docs/developer/museglimmer.md`、`docs/developer/README.md`、`docs/user/server.md` を現行契約へ同期（`tools/gen_cli_docs.py --check` PASS）。
+- **`Qwen4-35B-A3B` の現状確認**: `src/shelf/models/qwen4/` にネイティブ QSA（`qsa_sparse` Prefill＋Decode）が既に実装済み。
+- **`Qwen3.8-27B-EXL3-INT8` Gate 0 実機診断（1× R9700, `rotg4:k4v4`）**:
+  - アーキテクチャ特性: `16 full_attention` 層 × `4 kv_heads` × `256 head_dim`（192 NoPE 次元）、MuseGlimmer 比 **`4.92×`** の KV 帯域。`SFQSA002` INT8 推定サイズは **`52.4 MB`（`52,428,800 B`）** と MuseGlimmer（`55.4 MB`）より軽量。
+  - 実機長文性能劣化プロファイル:
+    - `16K`: Prefill `8.23s`（`1,990.2 tok/s`）、Decode **`172.55 tok/s`**
+    - `32K`: Prefill `17.33s`（`1,890.5 tok/s`）、Decode **`155.97 tok/s`**
+    - **`131K`**: Prefill **`133.28s`（`983.5 tok/s`、2.02× 低速化）**、Decode **`75.23 tok/s`（-56.4% 低下）**
+  - 16K ツールコール `read_file` 回帰基準（ベースライン）: パス完全一致 **`6/6 (100%)`**・パス＋行範囲完全一致 **`6/6 (100%)`**・デコイ誤参照 **`0`**。VRAM 常駐 131K 帯でも KV 律速が極めて強く、次期 QSA v2 横展開の最有力ターゲットであることを実証した。
+- **Phase A〜C 最終バイナリ全検査結果**:
+  - `tools/check_kernel_spills.py --build-dir build`: **OK**（`3,409` カーネル、spills `0`、private `0`）
+  - `tools/analyze_kernel_isa.py --fail-on-waterfall --filter muse_mcu`: **OK**（`38` カーネル、waterfalls `0`）
+  - `scripts/check_mcu_hsaco_static_safety.py`（`--build-dir build` / `build/shelf-compute` / `build/shelf-bench`）: **全 3 系統 OK**
+  - `ctest --test-dir build -L '^cpu$' -L '^required$'`: **`235/235 (100% PASS)`**
+  - `ctest --test-dir build -R "muse_glimmer|dense3_direct_forward"`: **`10/10 (100% PASS)`**
+  - `pytest tests/python -q`: **`110 passed, 1 skipped, 41 subtests passed`**
+  - `tools/gen_cli_docs.py --check`: **`cli docs are in sync`**
+  - 既定ポリシー（`docs/developer/default_policies.md`）: 全機能オプトイン（既定 OFF）のため **見直し不要**。

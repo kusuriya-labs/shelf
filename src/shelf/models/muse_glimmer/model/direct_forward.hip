@@ -21,6 +21,72 @@ namespace {
 using namespace ::shelf::execution;
 namespace RT = ::shelf::runtime;
 
+__device__ __forceinline__ float muse_dir_bf16_to_f32(bf16_t v) noexcept {
+    std::uint32_t u = static_cast<std::uint32_t>(v.data) << 16u;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ bf16_t muse_dir_f32_to_bf16(float f) noexcept {
+    std::uint32_t u = __float_as_uint(f);
+    std::uint32_t round_bias = 0x7FFFu + ((u >> 16u) & 1u);
+    return bf16_t{static_cast<std::uint16_t>((u + round_bias) >> 16u)};
+}
+
+__global__ __launch_bounds__(256u)
+void muse_direct_l2_swiglu_lora_kernel(
+    bf16_t* hidden,
+    const bf16_t* slot_gate,
+    const bf16_t* slot_up,
+    const bf16_t* slot_down,
+    std::uint32_t hidden_size,
+    std::uint32_t rank,
+    float scale) {
+    const std::uint32_t row = blockIdx.x;
+    const std::uint32_t t = threadIdx.x;
+    bf16_t* h_row = hidden + static_cast<std::size_t>(row) * hidden_size;
+    __shared__ float s_red[256];
+    __shared__ float s_coeff[kMuseMcuMaxLoraRank];
+    const std::uint32_t rlim = min(rank, kMuseMcuMaxLoraRank);
+    for (std::uint32_t r = 0u; r < rlim; ++r) {
+        const bf16_t* rg = slot_gate + static_cast<std::size_t>(r) * hidden_size;
+        const bf16_t* ru = slot_up + static_cast<std::size_t>(r) * hidden_size;
+        float ag = 0.0f;
+        float au = 0.0f;
+        for (std::uint32_t i = t; i < hidden_size; i += 256u) {
+            const float hv = muse_dir_bf16_to_f32(h_row[i]);
+            ag += hv * muse_dir_bf16_to_f32(rg[i]);
+            au += hv * muse_dir_bf16_to_f32(ru[i]);
+        }
+        s_red[t] = ag;
+        __syncthreads();
+        for (std::uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (t < off) s_red[t] += s_red[t + off];
+            __syncthreads();
+        }
+        const float tg = s_red[0];
+        __syncthreads();
+        s_red[t] = au;
+        __syncthreads();
+        for (std::uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (t < off) s_red[t] += s_red[t + off];
+            __syncthreads();
+        }
+        if (t == 0u) {
+            const float tu = s_red[0];
+            s_coeff[r] = (tg / (1.0f + __expf(-tg))) * tu * scale;
+        }
+        __syncthreads();
+    }
+    for (std::uint32_t i = t; i < hidden_size; i += 256u) {
+        float v = muse_dir_bf16_to_f32(h_row[i]);
+        for (std::uint32_t r = 0u; r < rlim; ++r) {
+            const bf16_t* rd = slot_down + static_cast<std::size_t>(r) * hidden_size;
+            v += s_coeff[r] * muse_dir_bf16_to_f32(rd[i]);
+        }
+        h_row[i] = muse_dir_f32_to_bf16(v);
+    }
+}
+
 std::uint32_t padded_rows(std::uint32_t max_rows) noexcept {
     auto br = RT::resolve_row_bucket(max_rows > 0u ? max_rows : 1u);
     if (br.ok()) {
@@ -201,18 +267,6 @@ Status run_muse_glimmer_body(
     }
 
     const bool tp_on = tp != nullptr && tp->active();
-    if (!tp_on && global_muse_franken_ple().fast_active() && rows > 0u && ctx.row_positions != nullptr) {
-        std::vector<std::int32_t> h_toks(rows, 0);
-        std::uint32_t first_pos = 1u;
-        if (hipMemcpyAsync(h_toks.data(), token_ids, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
-            hipMemcpyAsync(&first_pos, ctx.row_positions, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
-            hipStreamSynchronize(stream) == hipSuccess) {
-            if (first_pos == 0u) global_muse_franken_ple().reset_sequence();
-            for (std::uint32_t r = 0u; r < rows; ++r) {
-                global_muse_franken_ple().push_token(h_toks[r]);
-            }
-        }
-    }
     const RT::ValueDType reduce_dtype =
         (tp_on && st.tp_combine_f32) ? RT::ValueDType::F32 : RT::ValueDType::BF16;
     const kernel::RmsNormDataType reduce_norm_dtype =
@@ -531,7 +585,7 @@ Status run_muse_glimmer_body(
                     s = direct_kv_append(kv_layer, k_ready, kv, v, kv, kv, d, ctx, stream);
                     if (!s.ok()) return s;
 
-                    if (!tp_on && l.global_layer_index != UINT32_MAX &&
+                    if (l.global_layer_index != UINT32_MAX &&
                         global_muse_qsa_sidecar().fast_active()) {
                         int dev_id = 0;
                         (void)hipGetDevice(&dev_id);
@@ -551,7 +605,7 @@ Status run_muse_glimmer_body(
                         if (!s.ok()) return s;
                     }
 
-                    if (!tp_on && l.global_layer_index != UINT32_MAX &&
+                    if ((!tp_on || ctx.tp_rank == 0u) && l.global_layer_index != UINT32_MAX &&
                         muse_qsa_teacher_dump_enabled()) {
                         s = maybe_dump_muse_qsa_teacher_layer(
                             l.global_layer_index, kv_layer,
@@ -573,7 +627,7 @@ Status run_muse_glimmer_body(
                     }
 
                     bool sparse_prefill_done = false;
-                    if (!tp_on && l.global_layer_index != UINT32_MAX &&
+                    if (l.global_layer_index != UINT32_MAX &&
                         global_muse_qsa_sidecar().fast_active()) {
                         s = global_muse_qsa_sidecar().try_sparse_prefill(
                             kv_layer, l.global_layer_index,
@@ -797,7 +851,18 @@ Status run_muse_glimmer_body(
                     if (!s.ok()) return s;
                 }
 
-                if (reduce_dtype == RT::ValueDType::BF16 &&
+                int l2_dev_id = 0;
+                SidecarV6AppliedParams l2_sp{};
+                bool l2_apply_here = false;
+                if (num_layers >= 4u && i + 4u >= num_layers && global_muse_sidecar_v6().fast_active()) {
+                    (void)hipGetDevice(&l2_dev_id);
+                    l2_sp = global_muse_sidecar_v6().resolve_step_params(l2_dev_id);
+                    l2_apply_here = (l2_sp.sleep_lora_a != nullptr && l2_sp.sleep_lora_b != nullptr &&
+                                     l2_sp.sleep_lora_rank > 0u && l2_sp.sleep_lora_slots >= 8u &&
+                                     l2_sp.sleep_lora_scale != 0.0f);
+                }
+
+                if (!l2_apply_here && reduce_dtype == RT::ValueDType::BF16 &&
                     i + 1u < num_layers && carried_qkv_codes[0] != nullptr && qkv_exl3_ok(st.layers[i + 1u])) {
                     const auto& nl = st.layers[i + 1u];
                     const RT::WeightSlot* nqkv_ws[4] = {
@@ -826,6 +891,19 @@ Status run_muse_glimmer_body(
                     s = direct_residual_add_bf16(ar, h, post_res.value(), h, token_hidden, h, rows, h, stream);
                     if (!s.ok()) return s;
                 }
+                if (l2_apply_here && rows > 0u) {
+                    const std::uint32_t sp = i - (num_layers - 4u);
+                    const std::size_t slot_elems = static_cast<std::size_t>(l2_sp.sleep_lora_rank) * h;
+                    const bf16_t* sg = l2_sp.sleep_lora_a + static_cast<std::size_t>(sp * 2u) * slot_elems;
+                    const bf16_t* su = l2_sp.sleep_lora_a + static_cast<std::size_t>(sp * 2u + 1u) * slot_elems;
+                    const bf16_t* sd = l2_sp.sleep_lora_b + static_cast<std::size_t>(sp * 2u) * slot_elems;
+                    muse_direct_l2_swiglu_lora_kernel<<<dim3(rows), dim3(256u), 0u, stream>>>(
+                        token_hidden, sg, su, sd, h, l2_sp.sleep_lora_rank, l2_sp.sleep_lora_scale);
+                    const hipError_t l2e = hipGetLastError();
+                    if (l2e != hipSuccess) {
+                        return Status::hip_error("muse_glimmer l2 swiglu lora", hipGetErrorString(l2e), __FILE__, __LINE__);
+                    }
+                }
             }
 
             if (!ctx.skip_target_taps) {
@@ -848,17 +926,6 @@ Status run_muse_glimmer_body(
                 }
             }
         }
-    }
-
-    if (!tp_on && global_muse_franken_ple().fast_active()) {
-        int dev_id = 0;
-        (void)hipGetDevice(&dev_id);
-        const auto snap = global_muse_sidecar_v6().snapshot();
-        const bool abst = (snap.last_action == SidecarV6AutonomousAction::FlagAbstain) ||
-                          (snap.scores.abstain >= 0.85f);
-        Status ple_st = global_muse_franken_ple().apply_readout_injection(
-            token_hidden, rows, abst, dev_id, stream);
-        if (!ple_st.ok()) return ple_st;
     }
 
     return run_muse_glimmer_direct_tail(st, ws, token_hidden, ctx, stream, tp);
@@ -932,6 +999,20 @@ Status run_muse_glimmer_direct_tail(
     using namespace ::shelf::execution;
     namespace RT = ::shelf::runtime;
     const std::uint32_t mo = ctx.actual_outputs;
+    int ple_dev_id = 0;
+    const bool ple_active = global_muse_franken_ple().fast_active();
+    if (ple_active && ctx.actual_rows > 0u && ctx.row_positions != nullptr &&
+        ctx.external_input_count >= 1u && ctx.external_inputs[0] != nullptr) {
+        (void)hipGetDevice(&ple_dev_id);
+        const auto* tok_ids = static_cast<const std::int32_t*>(ctx.external_inputs[0]);
+        std::vector<std::int32_t> h_toks(ctx.actual_rows, 0);
+        std::uint32_t first_pos = 1u;
+        if (hipMemcpyAsync(h_toks.data(), tok_ids, ctx.actual_rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+            hipMemcpyAsync(&first_pos, ctx.row_positions, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+            hipStreamSynchronize(stream) == hipSuccess) {
+            global_muse_franken_ple().sync_tokens_for_step(ple_dev_id, h_toks.data(), ctx.actual_rows, first_pos);
+        }
+    }
     if (mo == 0u) return Status::make_ok();
     auto* selected = static_cast<bf16_t*>(ctx.external_outputs[0]);
     auto* logits = static_cast<float*>(ctx.external_outputs[1]);
@@ -949,6 +1030,14 @@ Status run_muse_glimmer_direct_tail(
 
     Status s = direct_output_gather(token_hidden, h, selected, h, h, RT::ValueDType::BF16, ctx, stream);
     if (!s.ok()) return s;
+    if (ple_active) {
+        const auto snap = global_muse_sidecar_v6().snapshot();
+        const bool abst = (snap.last_action == SidecarV6AutonomousAction::FlagAbstain) ||
+                          (snap.scores.abstain >= 0.85f);
+        s = global_muse_franken_ple().apply_readout_injection(
+            selected, mo, abst, ple_dev_id, stream, mo);
+        if (!s.ok()) return s;
+    }
     s = direct_rmsnorm(
         selected, kernel::RmsNormDataType::BF16,
         ctx.host_parameters[st.final_norm_param].device_ptr, kernel::RmsNormDataType::BF16,

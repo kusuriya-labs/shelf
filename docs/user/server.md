@@ -71,6 +71,40 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 - `--vision-device auto|gpu|cpu` で GPU ViT（既定、SHLFMM02）と CPU ViT（SHLFMM01、`--vision-cpu-dtype auto|fp32|int8|bf16`）を切替えられる。`--vision` 未指定時は追加 VRAM 消費 0 B でテキスト専用推論に影響しない。
 - 画像はアスペクト比を維持しつつ 28 画素単位（`patch_size=14 × merge_size=2`、上限 `max_image_tokens=4096`）へリサイズされ、`<|image_start|>` + `N` 個の `<|patch|>` + `<|image_end|>` へ展開される。URL 検証・MIME 検証・サイズ上限・一時ファイル管理は Qwen4 と共通。動画入力（`video_url` / `input_video` / `video`）および構造化出力 grammar との併用は HTTP 400（`unsupported_parameter`）を返す。
 
+## MuseGlimmer SidecarV7 と 1:1 / 2:2 オンライン継続学習（オプトイン）
+
+MuseGlimmer 1.5 では既定 OFF のオプトイン拡張として、自律制御（`--sidecar-v7-weights`）・ネイティブ QSA v2 疎アテンション（`--sidecar-v7-qsa` / `--sidecar-v7-qsa-sparse-prefill` / `--sidecar-v7-qsa-pin-recent`）・層内分散 Loop-LoRA（`--sidecar-v7-loop-lora`）・L2 非線形 SwiGLU-LoRA（`--sidecar-v7-sleep-lora`）・L1 動的 Delta-PLE 記憶（`--sidecar-v7-delta-ple`）を `TP=1` / `TP=2` の両方で利用できる。
+
+推論を停止せずにサイドカー checkpoint を継続改善するには、推論サーバー側で `--sidecar-v7-telemetry-dir` を指定し、別 GPU で `tools/sidecar_v7_online_trainer.py` を起動する。検証ゲート通過後に `POST /v1/sidecar_v7/reload` で無再起動ホットリロードされる（現在状態は `GET /v1/sidecar_v7/status` で参照）。
+
+```bash
+# 1:1 クラスタ例（GPU 0 推論 / GPU 1 継続学習）
+HIP_VISIBLE_DEVICES=0 ./build/shelf-server \
+    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0 --tensor-parallel 1 \
+    --sidecar-v7-qsa /path/to/qsa.sfqsa --sidecar-v7-qsa-sparse-prefill --sidecar-v7-qsa-pin-recent 2048 \
+    --sidecar-v7-weights /path/to/weights.sfsv6 --sidecar-v7-loop-lora /path/to/loop.sflr \
+    --sidecar-v7-delta-ple /path/to/delta.sfdple --sidecar-v7-telemetry-dir /var/tmp/sv7_tel
+
+python3 tools/sidecar_v7_online_trainer.py \
+    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw \
+    --telemetry-dir /var/tmp/sv7_tel --work-dir /var/tmp/sv7_work \
+    --train-gpus 1 --server-url http://127.0.0.1:8000 \
+    --base-sfdple /path/to/delta.sfdple --base-sfqsa /path/to/qsa.sfqsa
+
+# 2:2 クラスタ例（GPU 0,1 TP=2 推論 / GPU 2,3 並列継続学習）
+HIP_VISIBLE_DEVICES=0,1 ./build/shelf-server \
+    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0,1 --tensor-parallel 2 \
+    --sidecar-v7-qsa /path/to/qsa.sfqsa --sidecar-v7-qsa-sparse-prefill --sidecar-v7-qsa-pin-recent 2048 \
+    --sidecar-v7-weights /path/to/weights.sfsv6 --sidecar-v7-loop-lora /path/to/loop.sflr \
+    --sidecar-v7-delta-ple /path/to/delta.sfdple --sidecar-v7-telemetry-dir /var/tmp/sv7_tel
+
+python3 tools/sidecar_v7_online_trainer.py \
+    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw \
+    --telemetry-dir /var/tmp/sv7_tel --work-dir /var/tmp/sv7_work \
+    --train-gpus 2,3 --server-url http://127.0.0.1:8000 \
+    --base-sfdple /path/to/delta.sfdple --base-sfqsa /path/to/qsa.sfqsa
+```
+
 ## API キー認証
 
 環境変数 `SHELF_API_KEY` を設定して起動すると、`GET /health` と `GET /readiness` を除くすべての要求に認証が必要になる。`--api-key` を指定すると環境変数より優先する。両方を省略した場合だけ認証が無効になる。キーには空白を含まない表示可能な ASCII 文字を 1 文字以上使う。空文字列などの無効な設定では起動しない。
@@ -216,6 +250,19 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--moe-cpu` | EXL3 のコールドエキスパートを CPU で実行する |
 | Advanced | `--moe-host-experts MOE_HOST_EXPERTS` | 層あたり host に退避する routed expert 数（default 0） |
 | Advanced | `--logit-bias-file LOGIT_BIAS_FILE` | トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止） |
+| Advanced | `--sidecar-v7-weights SIDECAR_V7_WEIGHTS` | MuseGlimmer SidecarV7 の 122KB 重みファイル（.sfsv6） |
+| Advanced | `--sidecar-v7-qsa SIDECAR_V7_QSA` | MuseGlimmer SidecarV7 の QSA インデクサ重みファイル（.sfqsa） |
+| Advanced | `--sidecar-v7-profile {default,harness_guard}` | SidecarV7 自律制御プロファイル: default \| harness_guard（Code 向け単発ランダム分岐抑止） |
+| Advanced | `--sidecar-v7-qsa-budget SIDECAR_V7_QSA_BUDGET` | QSA 遠距離ブロック予算（4 トークン/ブロック、既定 512 = 2048 tok） |
+| Advanced | `--sidecar-v7-qsa-fallback-th SIDECAR_V7_QSA_FALLBACK_TH` | QSA 層別 GA ロールバック閾値（Top-K 質量比、既定 0.88） |
+| Advanced | `--sidecar-v7-qsa-pin-recent SIDECAR_V7_QSA_PIN_RECENT` | QSA 生成ウィンドウの直近ピン留めトークン数（例: 4096〜12288、0 で既定 512） |
+| Advanced | `--sidecar-v7-qsa-sparse-prefill` | QSA ガイド付き Sparse Prefill を有効化（16K 超の Prefill 高速化、既定 OFF） |
+| Advanced | `--sidecar-v7-ple-dir SIDECAR_V7_PLE_DIR` | Qwen4 PLE ドナーモデルディレクトリ（オプトイン知識移植） |
+| Advanced | `--sidecar-v7-ple-bridge SIDECAR_V7_PLE_BRIDGE` | PLE 接続ブリッジ重みファイル（.sfple） |
+| Advanced | `--sidecar-v7-delta-ple SIDECAR_V7_DELTA_PLE` | L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple） |
+| Advanced | `--sidecar-v7-loop-lora SIDECAR_V7_LOOP_LORA` | Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr） |
+| Advanced | `--sidecar-v7-sleep-lora SIDECAR_V7_SLEEP_LORA` | L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr） |
+| Advanced | `--sidecar-v7-telemetry-dir SIDECAR_V7_TELEMETRY_DIR` | オンライン継続学習用の軽量テレメトリ書出しディレクトリ（既定 OFF） |
 | Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
 <!-- /cli:server -->
 

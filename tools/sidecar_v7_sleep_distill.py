@@ -140,6 +140,26 @@ def save_sfdple(out_path: Path, w_out: torch.Tensor, tbl: np.ndarray, default_al
     tmp.replace(out_path)
 
 
+def load_manifest(sfdple_path: Path | None) -> dict:
+    if sfdple_path is None:
+        return {}
+    mp = Path(str(sfdple_path) + ".manifest.json")
+    if not mp.exists():
+        return {}
+    try:
+        data = json.loads(mp.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_manifest(sfdple_path: Path, manifest: dict) -> None:
+    mp = Path(str(sfdple_path) + ".manifest.json")
+    tmp = Path(str(sfdple_path) + ".manifest.json.tmp")
+    tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(mp)
+
+
 def incremental_sleep_distill(
     model_dir: Path,
     log_jsonl: Path,
@@ -148,6 +168,9 @@ def incremental_sleep_distill(
     device: str = "cuda:0",
     steps: int = 160,
     default_alpha: float = 2.5,
+    max_active_slots: int = 12288,
+    cached_lm_head=None,
+    cached_final_norm=None,
 ):
     t0 = time.time()
     dev = torch.device(device)
@@ -156,22 +179,44 @@ def incremental_sleep_distill(
     if not new_facts:
         raise ValueError(f"no facts extracted from {log_jsonl}")
 
-    lm_head, final_norm = load_exl3_lm_head(model_dir, dev)
+    if cached_lm_head is not None and cached_final_norm is not None:
+        lm_head, final_norm = cached_lm_head, cached_final_norm
+    else:
+        lm_head, final_norm = load_exl3_lm_head(model_dir, dev)
 
     if base_sfdple is not None and base_sfdple.exists():
         w_init, base_tbl, _ = load_sfdple(base_sfdple)
         w_out = nn.Parameter(w_init.to(dev).clone())
         tbl = base_tbl.copy()
         has_base = True
+        manifest = load_manifest(base_sfdple)
     else:
         w_out = nn.Parameter(torch.randn(HIDDEN, RANK, device=dev) * 0.02)
         tbl = np.zeros(NUM_SLOTS, dtype=SLOT_DTYPE)
         has_base = False
+        manifest = {}
 
     existing_active = int((tbl["key_sig"] != 0).sum())
+    overwritten_entities = []
+    evicted_entities = []
+    purged_slots = set()
+
+    for entity, _ in new_facts:
+        if entity in manifest:
+            old_info = manifest[entity]
+            for old_sl in old_info.get("slots", []):
+                sl_i = int(old_sl)
+                if 0 <= sl_i < len(tbl):
+                    tbl[sl_i]["key_sig"] = np.uint64(0)
+                    tbl[sl_i]["scale"] = np.float32(0.0)
+                    tbl[sl_i]["val_i8"] = 0
+                    purged_slots.add(sl_i)
+            overwritten_entities.append(entity)
+
     slot_params = {}
     terminal_slots = {}
     train_pairs = []
+    entity_new_slots = {}
 
     for entity, short_ans in new_facts:
         ent_ids = tok.encode(entity, add_special_tokens=False).ids
@@ -182,8 +227,10 @@ def incremental_sleep_distill(
         ans_ids = tok.encode(" " + short_ans, add_special_tokens=False).ids
         if not ent_sigs or not ans_ids:
             continue
+        ent_slot_set = set()
         for s in ent_sigs:
             sl = s % NUM_SLOTS
+            ent_slot_set.add(sl)
             if sl not in slot_params:
                 slot_params[sl] = (s, nn.Parameter(torch.zeros(RANK, device=dev)))
         train_pairs.append((ent_sigs, int(ans_ids[0])))
@@ -192,6 +239,7 @@ def incremental_sleep_distill(
             step_sigs = [splitmix64(es ^ tail_h) for es in ent_sigs]
             for s in step_sigs:
                 sl = s % NUM_SLOTS
+                ent_slot_set.add(sl)
                 if sl not in slot_params:
                     slot_params[sl] = (s, nn.Parameter(torch.zeros(RANK, device=dev)))
             train_pairs.append((step_sigs, int(ans_ids[step_i])))
@@ -199,8 +247,35 @@ def incremental_sleep_distill(
         for es in ent_sigs:
             tsig = splitmix64(es ^ term_h)
             tsl = tsig % NUM_SLOTS
+            ent_slot_set.add(tsl)
             if tsl not in slot_params:
                 terminal_slots[tsl] = tsig
+        entity_new_slots[entity] = {
+            "value": short_ans,
+            "updated_ts": time.time(),
+            "slots": sorted(ent_slot_set),
+        }
+
+    new_slot_count = len(slot_params) + len(terminal_slots)
+    cur_active_after_purge = int((tbl["key_sig"] != 0).sum())
+    if max_active_slots > 0 and (cur_active_after_purge + new_slot_count) > max_active_slots:
+        lru_order = sorted(
+            ((k, v) for k, v in manifest.items() if k not in entity_new_slots),
+            key=lambda kv: float(kv[1].get("updated_ts", 0.0)),
+        )
+        for ev_ent, ev_info in lru_order:
+            if (cur_active_after_purge + new_slot_count) <= max_active_slots:
+                break
+            for old_sl in ev_info.get("slots", []):
+                sl_i = int(old_sl)
+                if 0 <= sl_i < len(tbl) and tbl[sl_i]["key_sig"] != 0:
+                    tbl[sl_i]["key_sig"] = np.uint64(0)
+                    tbl[sl_i]["scale"] = np.float32(0.0)
+                    tbl[sl_i]["val_i8"] = 0
+                    purged_slots.add(sl_i)
+                    cur_active_after_purge -= 1
+            manifest.pop(ev_ent, None)
+            evicted_entities.append(ev_ent)
 
     old_slot_indices = []
     old_v_params = None
@@ -209,7 +284,7 @@ def incremental_sleep_distill(
         old_vecs = []
         for idx in np.flatnonzero((tbl["key_sig"] != 0) & (tbl["scale"] > 0.0)):
             sl = int(idx)
-            if sl in slot_params or sl in terminal_slots:
+            if sl in slot_params or sl in terminal_slots or sl in purged_slots:
                 continue
             old_slot_indices.append(sl)
             old_vecs.append(tbl[sl]["val_i8"].astype(np.float32) * float(tbl[sl]["scale"]))
@@ -224,23 +299,27 @@ def incremental_sleep_distill(
         opt_params.append(old_v_params)
     opt = torch.optim.AdamW(opt_params, lr=2e-2, weight_decay=1e-4)
 
+    pair_slots = [
+        [s % NUM_SLOTS for s in sigs if slot_params[s % NUM_SLOTS][0] == s]
+        for sigs, _ in train_pairs
+    ]
+    t_next_t = torch.tensor([t_next for _, t_next in train_pairs], device=dev, dtype=torch.long)
+
     final_loss = 0.0
     final_replay_mse = 0.0
     for step in range(steps):
-        total_loss = 0.0
-        for sigs, t_next in train_pairs:
-            vecs = [slot_params[s % NUM_SLOTS][1] for s in sigs if slot_params[s % NUM_SLOTS][0] == s]
-            v_mean = torch.stack(vecs, dim=0).mean(dim=0)
-            delta_h = F.linear(v_mean, w_out)
-            d_rms = torch.sqrt(delta_h.pow(2).mean() + 1e-5)
-            h_eff = delta_h + 0.45 * d_rms * torch.randn_like(delta_h)
-            rms = torch.rsqrt(h_eff.pow(2).mean() + 1e-5)
-            h_norm = h_eff * rms * final_norm
-            logits = F.linear(h_norm, lm_head) * 0.19611613513818404
-            logits = 20.0 * torch.tanh(logits / 20.0)
-            loss = F.cross_entropy(logits.unsqueeze(0), torch.tensor([t_next], device=dev))
-            total_loss = total_loss + loss
-        total_loss = total_loss / len(train_pairs)
+        v_means = torch.stack([
+            torch.stack([slot_params[sl][1] for sl in sls], dim=0).mean(dim=0)
+            for sls in pair_slots
+        ], dim=0)
+        delta_h = F.linear(v_means, w_out)
+        d_rms = torch.sqrt(delta_h.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+        h_eff = delta_h + 0.45 * d_rms * torch.randn_like(delta_h)
+        rms = torch.rsqrt(h_eff.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+        h_norm = h_eff * rms * final_norm
+        logits = F.linear(h_norm, lm_head) * 0.19611613513818404
+        logits = 20.0 * torch.tanh(logits / 20.0)
+        total_loss = F.cross_entropy(logits, t_next_t)
         if old_v_params is not None and old_h_targets is not None:
             pred_old = F.linear(old_v_params, w_out)
             denom = old_h_targets.pow(2).mean(dim=-1, keepdim=True).clamp_min(1e-6)
@@ -270,10 +349,14 @@ def incremental_sleep_distill(
         tbl[tsl]["scale"] = np.float32(0.0)
         tbl[tsl]["val_i8"] = 0
 
+    manifest.update(entity_new_slots)
     out_sfdple.parent.mkdir(parents=True, exist_ok=True)
     save_sfdple(out_sfdple, w_out, tbl, default_alpha=default_alpha)
+    save_manifest(out_sfdple, manifest)
     return {
         "extracted_facts": len(new_facts),
+        "overwritten_entities": overwritten_entities,
+        "evicted_entities": evicted_entities,
         "self_contained_replay_slots": len(old_slot_indices),
         "prev_active_slots": existing_active,
         "new_active_slots": int((tbl["key_sig"] != 0).sum()),
@@ -293,10 +376,12 @@ def main():
     ap.add_argument("--device", type=str, default="cuda:0")
     ap.add_argument("--steps", type=int, default=160)
     ap.add_argument("--alpha", type=float, default=2.5)
+    ap.add_argument("--max-active-slots", type=int, default=12288)
     args = ap.parse_args()
     summary = incremental_sleep_distill(
         args.model_dir, args.log_jsonl, args.out_sfdple, args.base_sfdple,
         device=args.device, steps=args.steps, default_alpha=args.alpha,
+        max_active_slots=args.max_active_slots,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
 

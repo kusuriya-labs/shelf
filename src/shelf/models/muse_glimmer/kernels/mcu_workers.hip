@@ -2970,6 +2970,63 @@ void shelf_muse_mcu_post_ff_tap_next_pre_attn(const MuseMcuLayerNodeArgs* na) {
             }
             __syncthreads();
         }
+        if ((na->flags & kMuseMcuNodeFlagReadOnlyKv) == 0u &&
+            d.sleep_lora_a != nullptr && d.sleep_lora_b != nullptr &&
+            d.sleep_lora_scale != 0.0f && d.sleep_lora_rank > 0u &&
+            d.sleep_lora_slots >= 8u && d.layer_count >= 4u &&
+            lidx + 4u >= d.layer_count) {
+            const std::uint32_t sp = lidx - (d.layer_count - 4u);
+            const std::uint32_t srank = min(d.sleep_lora_rank, kMuseMcuMaxLoraRank);
+            const std::size_t slot_elems = static_cast<std::size_t>(d.sleep_lora_rank) * kMuseMcuHidden;
+            const bf16_t* slot_gate = d.sleep_lora_a + static_cast<std::size_t>(sp * 2u) * slot_elems;
+            const bf16_t* slot_up = d.sleep_lora_a + static_cast<std::size_t>(sp * 2u + 1u) * slot_elems;
+            const bf16_t* slot_down = d.sleep_lora_b + static_cast<std::size_t>(sp * 2u) * slot_elems;
+            __shared__ float s_scoeff[kMuseMcuMaxLoraRank];
+            for (std::uint32_t r = 0u; r < srank; ++r) {
+                const bf16_t* row_g = slot_gate + static_cast<std::size_t>(r) * kMuseMcuHidden;
+                const bf16_t* row_u = slot_up + static_cast<std::size_t>(r) * kMuseMcuHidden;
+                float acc_g = 0.0f;
+                float acc_u = 0.0f;
+                for (std::uint32_t i = t; i < kMuseMcuHidden; i += 512u) {
+                    const float hv = bf16_to_f32(s_norm[i]);
+                    acc_g += hv * bf16_to_f32(row_g[i]);
+                    acc_u += hv * bf16_to_f32(row_u[i]);
+                }
+                const float wg = device::wave32_sum(acc_g);
+                const float wu = device::wave32_sum(acc_u);
+                if (lane == 0u) partial[wave] = wg;
+                __syncthreads();
+                float tg = 0.0f;
+                if (t == 0u) {
+                    #pragma unroll
+                    for (std::uint32_t widx = 0u; widx < 16u; ++widx) tg += partial[widx];
+                }
+                __syncthreads();
+                if (lane == 0u) partial[wave] = wu;
+                __syncthreads();
+                if (t == 0u) {
+                    float tu = 0.0f;
+                    #pragma unroll
+                    for (std::uint32_t widx = 0u; widx < 16u; ++widx) tu += partial[widx];
+                    const float silu_g = tg / (1.0f + __expf(-tg));
+                    s_scoeff[r] = silu_g * tu * d.sleep_lora_scale;
+                }
+                __syncthreads();
+            }
+            for (std::uint32_t i = t; i < kMuseMcuHidden; i += 512u) {
+                float v = bf16_to_f32(s_norm[i]);
+                for (std::uint32_t r = 0u; r < srank; ++r) {
+                    const bf16_t* row_d = slot_down + static_cast<std::size_t>(r) * kMuseMcuHidden;
+                    v += s_scoeff[r] * bf16_to_f32(row_d[i]);
+                }
+                const bf16_t bv = to_bf16(v);
+                s_norm[i] = bv;
+                w.hidden[m][i] = bv;
+                if (out_dst != nullptr) out_dst[i] = bv;
+                if (sel_dst != nullptr) sel_dst[i] = bv;
+            }
+            __syncthreads();
+        }
         if (d.tap_telemetry_enabled != 0u && d.ctrl != nullptr && m == 0u &&
             (lidx == 25u || lidx == 49u)) {
             constexpr std::uint32_t kBucket = kMuseMcuHidden / kMuseMcuTapProjDim;
@@ -4172,12 +4229,12 @@ void shelf_muse_mcu_qsa_select(const MuseMcuLayerNodeArgs* ap) {
             (visible < d.qsa_min_sparse_tokens) ||
             (far_end <= sink + d.qsa_budget_blocks) ||
             (d.slots[0] >= d.qsa_max_sequences) ||
-            (total_pages > 65536u);
+            (total_pages > 131072u);
         if (!skip_sparse) {
             const std::uint32_t tid = threadIdx.x;
             __shared__ std::uint32_t s_hist[256];
             __shared__ float s_bsum[256];
-            __shared__ std::uint32_t s_page_bm[2048];
+            __shared__ std::uint32_t s_page_bm[4096];
             __shared__ float s_total_pos;
             __shared__ float s_max_sc;
             __shared__ float s_th_val;
@@ -4185,7 +4242,7 @@ void shelf_muse_mcu_qsa_select(const MuseMcuLayerNodeArgs* ap) {
 
             s_hist[tid] = 0u;
             s_bsum[tid] = 0.0f;
-            for (std::uint32_t widx = tid; widx < 2048u; widx += 256u) {
+            for (std::uint32_t widx = tid; widx < 4096u; widx += 256u) {
                 s_page_bm[widx] = 0u;
             }
             if (tid == 0u) {
@@ -4234,7 +4291,17 @@ void shelf_muse_mcu_qsa_select(const MuseMcuLayerNodeArgs* ap) {
                         if (acc_cnt >= d.qsa_budget_blocks) break;
                     }
                     const float mass_ratio = acc_sum / fmaxf(total_prob, 1e-8f);
-                    if (mass_ratio < d.qsa_fallback_mass_th) {
+                    float eff_th = d.qsa_fallback_mass_th;
+                    if (eff_th > 0.0f && eff_th < 1.0f && d.qsa_budget_blocks > 0u) {
+                        const float ratio =
+                            static_cast<float>(far_end - sink) / static_cast<float>(d.qsa_budget_blocks);
+                        if (ratio > 8.0f) {
+                            const float noise_ratio =
+                                ((1.0f - eff_th) / eff_th) * ((ratio - 1.0f) / 7.0f);
+                            eff_th = 1.0f / (1.0f + noise_ratio);
+                        }
+                    }
+                    if (mass_ratio < eff_th) {
                         s_fallback = 1u;
                     } else {
                         s_th_val = (static_cast<float>(th_bin) / 255.0f) * s_max_sc;

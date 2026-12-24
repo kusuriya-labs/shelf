@@ -289,6 +289,7 @@ struct alignas(64) MuseMcuDynamicArgs {
     const bf16_t* sleep_lora_a = nullptr;
     const bf16_t* sleep_lora_b = nullptr;
     std::uint32_t sleep_lora_rank = 0u;
+    std::uint32_t sleep_lora_slots = 0u;
     float sleep_lora_scale = 0.0f;
     std::uint32_t qsa_active = 0u;
     const std::int8_t* qsa_w_q = nullptr;

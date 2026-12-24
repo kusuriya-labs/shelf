@@ -75,12 +75,16 @@ struct SidecarV6LoraBuffer {
     float default_scale = 0.0f;
     std::vector<bf16_t> host_a;
     std::vector<bf16_t> host_b;
-    bf16_t* dev_a = nullptr;
-    bf16_t* dev_b = nullptr;
-    int dev_id = -1;
+    struct DeviceCopy {
+        bf16_t* dev_a = nullptr;
+        bf16_t* dev_b = nullptr;
+    };
+    static constexpr std::size_t kMaxDevices = 8u;
+    std::array<DeviceCopy, kMaxDevices> devs_{};
 
     Status load_file(const std::string& path);
     Status upload_device(int device_id);
+    DeviceCopy device_copy(int device_id) const noexcept;
     Status shutdown() noexcept;
     ~SidecarV6LoraBuffer() noexcept { (void)shutdown(); }
 };
@@ -141,6 +145,7 @@ struct SidecarV6AppliedParams {
     const bf16_t* sleep_lora_a = nullptr;
     const bf16_t* sleep_lora_b = nullptr;
     std::uint32_t sleep_lora_rank = 0u;
+    std::uint32_t sleep_lora_slots = 0u;
     float sleep_lora_scale = 0.0f;
 };
 

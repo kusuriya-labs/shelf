@@ -116,14 +116,16 @@ Status SidecarV6LoraBuffer::upload_device(int device_id) {
     if (host_a.empty() || host_b.empty() || rank == 0u || num_slots == 0u) {
         return Status::make_ok();
     }
-    if (dev_a != nullptr && dev_b != nullptr && dev_id == device_id) {
+    if (device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return Status::invalid_argument("sidecar_v6: invalid device_id", __FILE__, __LINE__);
+    }
+    auto& slot = devs_[static_cast<std::size_t>(device_id)];
+    if (slot.dev_a != nullptr && slot.dev_b != nullptr) {
         return Status::make_ok();
     }
-    const Status st = shutdown();
-    if (!st.ok()) return st;
     int prev_dev = -1;
     (void)hipGetDevice(&prev_dev);
-    if (device_id >= 0 && hipSetDevice(device_id) != hipSuccess) {
+    if (hipSetDevice(device_id) != hipSuccess) {
         return Status::hip_error("hipSetDevice(sidecar_v6 lora)", "set device failed", __FILE__, __LINE__);
     }
     const std::size_t bytes = host_a.size() * sizeof(bf16_t);
@@ -145,10 +147,19 @@ Status SidecarV6LoraBuffer::upload_device(int device_id) {
         if (pb != nullptr) (void)hipFree(pb);
         return Status::hip_error("sidecar_v6 lora upload", "hipMalloc/hipMemcpy failed", __FILE__, __LINE__);
     }
-    dev_a = pa;
-    dev_b = pb;
-    dev_id = device_id;
+    slot.dev_a = pa;
+    slot.dev_b = pb;
     return Status::make_ok();
+}
+
+SidecarV6LoraBuffer::DeviceCopy SidecarV6LoraBuffer::device_copy(int device_id) const noexcept {
+    if (device_id >= 0 && static_cast<std::size_t>(device_id) < kMaxDevices) {
+        return devs_[static_cast<std::size_t>(device_id)];
+    }
+    for (const auto& s : devs_) {
+        if (s.dev_a != nullptr && s.dev_b != nullptr) return s;
+    }
+    return DeviceCopy{};
 }
 
 Status SidecarV6LoraBuffer::shutdown() noexcept {
@@ -157,26 +168,27 @@ Status SidecarV6LoraBuffer::shutdown() noexcept {
         if (!s.ok() && first.ok()) first = s;
     };
     int prev_dev = -1;
-    if ((dev_a != nullptr || dev_b != nullptr) && dev_id >= 0) {
-        (void)hipGetDevice(&prev_dev);
-        (void)hipSetDevice(dev_id);
-    }
-    if (dev_a != nullptr) {
-        if (hipFree(dev_a) != hipSuccess) {
-            note(Status::hip_error("hipFree(sidecar_v6 lora_a)", "free failed", __FILE__, __LINE__));
+    (void)hipGetDevice(&prev_dev);
+    for (std::size_t d = 0u; d < kMaxDevices; ++d) {
+        auto& slot = devs_[d];
+        if (slot.dev_a == nullptr && slot.dev_b == nullptr) continue;
+        (void)hipSetDevice(static_cast<int>(d));
+        if (slot.dev_a != nullptr) {
+            if (hipFree(slot.dev_a) != hipSuccess) {
+                note(Status::hip_error("hipFree(sidecar_v6 lora_a)", "free failed", __FILE__, __LINE__));
+            }
+            slot.dev_a = nullptr;
         }
-        dev_a = nullptr;
-    }
-    if (dev_b != nullptr) {
-        if (hipFree(dev_b) != hipSuccess) {
-            note(Status::hip_error("hipFree(sidecar_v6 lora_b)", "free failed", __FILE__, __LINE__));
+        if (slot.dev_b != nullptr) {
+            if (hipFree(slot.dev_b) != hipSuccess) {
+                note(Status::hip_error("hipFree(sidecar_v6 lora_b)", "free failed", __FILE__, __LINE__));
+            }
+            slot.dev_b = nullptr;
         }
-        dev_b = nullptr;
     }
-    if (prev_dev >= 0 && prev_dev != dev_id) {
+    if (prev_dev >= 0) {
         (void)hipSetDevice(prev_dev);
     }
-    dev_id = -1;
     return first;
 }
 
@@ -365,10 +377,10 @@ SidecarV6AppliedParams SidecarV6Controller::resolve_step_params(int device_id) {
     SidecarV6AppliedParams out{};
     if (!fast_active()) return out;
     std::lock_guard<std::mutex> lock(mu_);
-    if (loop_lora_.rank > 0u && loop_lora_.dev_a == nullptr && device_id >= 0) {
+    if (loop_lora_.rank > 0u && device_id >= 0 && loop_lora_.device_copy(device_id).dev_a == nullptr) {
         (void)loop_lora_.upload_device(device_id);
     }
-    if (sleep_lora_.rank > 0u && sleep_lora_.dev_a == nullptr && device_id >= 0) {
+    if (sleep_lora_.rank > 0u && device_id >= 0 && sleep_lora_.device_copy(device_id).dev_a == nullptr) {
         (void)sleep_lora_.upload_device(device_id);
     }
     out.ach_prompt_end = cfg_.ach_prompt_end;
@@ -411,19 +423,22 @@ SidecarV6AppliedParams SidecarV6Controller::resolve_step_params(int device_id) {
     active_scale_mult_ = out.global_attn_scale_mult;
     active_ach_bias_ = out.ach_prompt_bias;
 
-    if (loop_lora_.dev_a != nullptr && loop_lora_.dev_b != nullptr &&
+    const auto loop_dc = loop_lora_.device_copy(device_id);
+    if (loop_dc.dev_a != nullptr && loop_dc.dev_b != nullptr &&
         loop_lora_.rank > 0u && cfg_.loop_lora_scale != 0.0f) {
-        out.loop_lora_a = loop_lora_.dev_a;
-        out.loop_lora_b = loop_lora_.dev_b;
+        out.loop_lora_a = loop_dc.dev_a;
+        out.loop_lora_b = loop_dc.dev_b;
         out.loop_lora_rank = loop_lora_.rank;
         out.loop_lora_slots = loop_lora_.num_slots;
         out.loop_lora_scale = cfg_.loop_lora_scale;
     }
-    if (sleep_lora_.dev_a != nullptr && sleep_lora_.dev_b != nullptr &&
+    const auto sleep_dc = sleep_lora_.device_copy(device_id);
+    if (sleep_dc.dev_a != nullptr && sleep_dc.dev_b != nullptr &&
         sleep_lora_.rank > 0u && cfg_.sleep_lora_scale != 0.0f) {
-        out.sleep_lora_a = sleep_lora_.dev_a;
-        out.sleep_lora_b = sleep_lora_.dev_b;
+        out.sleep_lora_a = sleep_dc.dev_a;
+        out.sleep_lora_b = sleep_dc.dev_b;
         out.sleep_lora_rank = sleep_lora_.rank;
+        out.sleep_lora_slots = sleep_lora_.num_slots;
         out.sleep_lora_scale = cfg_.sleep_lora_scale;
     }
     return out;
@@ -513,6 +528,9 @@ SidecarV6Scores SidecarV6Controller::eval_weights(
 
 void SidecarV6Controller::on_step_completed(const MuseMcuControlState& ctrl) {
     if (!fast_active()) return;
+    if (ctrl.last_top1_val == 0.0f && ctrl.last_top2_val == 0.0f && ctrl.last_top1_id == 0) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mu_);
     steps_observed_ += 1u;
     if (active_loop_extra_passes_ > 0u) {

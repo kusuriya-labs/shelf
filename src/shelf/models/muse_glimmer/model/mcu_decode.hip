@@ -448,7 +448,7 @@ struct MuseGlimmerMcuSession::Impl {
         }
 
         layer_count = static_cast<std::uint32_t>(host_layers.size());
-        has_loop_plan = (tp_size == 1u && layer_count > kMuseMcuDefaultLoopEnd + 1u);
+        has_loop_plan = (layer_count > kMuseMcuDefaultLoopEnd + 1u);
         const std::uint32_t loop_span =
             has_loop_plan ? (kMuseMcuDefaultLoopEnd - kMuseMcuDefaultLoopStart + 1u) : 0u;
         const std::uint32_t loop_largs_count =
@@ -612,7 +612,7 @@ struct MuseGlimmerMcuSession::Impl {
             push_node(kVarGemm5Qkv, kHwBarChainSig, lptr, qkv_blk_per_split * kMuseMcuQkvSplits, NodeGridKind::GemmQkv);
             push_node(kVarGemm5Gate, kChainLane1, lptr, gate_blk_per_split * kMuseMcuGateSplits, NodeGridKind::GemmGate);
             push_node(kVarQkvRotAppendK5, kChain, lptr, 1u, NodeGridKind::QkvAppend);
-            if (tp_size == 1u && host_layers[l].sliding_window == 0u &&
+            if (host_layers[l].sliding_window == 0u &&
                 host_layers[l].global_layer_index < kMuseMcuQsaGlobalLayers) {
                 push_node(kVarQsaProj, kHwBar, lptr, (kMuseMcuQsaQHeads + 1u) * 16u, NodeGridKind::QsaProj, 0xFFFFu, 0u, 0u);
                 push_node(kVarQsaScore, kHwBar, lptr, kMuseMcuQsaScoreCtas, NodeGridKind::QsaScore, 0xFFFFu, 0u, 0u);
@@ -1227,23 +1227,25 @@ Status try_muse_glimmer_mcu(
         dyn.sleep_lora_a = sp6.sleep_lora_a;
         dyn.sleep_lora_b = sp6.sleep_lora_b;
         dyn.sleep_lora_rank = sp6.sleep_lora_rank;
+        dyn.sleep_lora_slots = sp6.sleep_lora_slots;
         dyn.sleep_lora_scale = sp6.sleep_lora_scale;
-        if (rt->has_loop_plan && !is_tp2) {
+        if (rt->has_loop_plan) {
             want_loop_passes = std::min(sp6.loop_extra_passes, kMuseMcuMaxLoopExtraPasses);
         }
         want_sleep_lora = (sp6.sleep_lora_a != nullptr && sp6.sleep_lora_b != nullptr &&
-                           sp6.sleep_lora_rank > 0u && sp6.sleep_lora_scale != 0.0f);
+                           sp6.sleep_lora_rank > 0u && sp6.sleep_lora_slots < 8u &&
+                           sp6.sleep_lora_scale != 0.0f);
     }
 
     auto& qsa_rt = global_muse_qsa_sidecar();
     bool want_qsa = false;
-    if (!is_tp2 && rows == 1u && qsa_rt.fast_active()) {
+    if (rows == 1u && qsa_rt.fast_active()) {
         const std::uint32_t max_seq =
             std::max<std::uint32_t>(1u, ctx.model_state.block_table.max_sequences);
         const std::uint32_t max_seq_len =
             std::max<std::uint32_t>(4096u, ctx.model_state.block_table.block_table_stride * 16u);
         if (qsa_rt.ensure_device_ready(rt->device, max_seq, max_seq_len).ok()) {
-            const MuseQsaDeviceView qv = qsa_rt.device_view();
+            const MuseQsaDeviceView qv = qsa_rt.device_view(rt->device);
             if (qv.w_q != nullptr && qv.w_k != nullptr && qv.k_cache_i8 != nullptr) {
                 want_qsa = true;
                 dyn.qsa_active = 1u;
@@ -1489,12 +1491,14 @@ Status try_muse_glimmer_mcu(
         return err;
     }
 
-    if (sv6_active && rt->host_ctrl != nullptr) {
+    if (sv6_active && rt->host_ctrl != nullptr && (!is_tp2 || dyn.tp_rank == 0u)) {
         std::atomic_thread_fence(std::memory_order_acquire);
         sv6.on_step_completed(*rt->host_ctrl);
     }
     if (is_tp2) {
-        rt->tp_seq_base += 2u * rt->layer_count;
+        const std::uint32_t loop_span =
+            rt->has_loop_plan ? (kMuseMcuDefaultLoopEnd - kMuseMcuDefaultLoopStart + 1u) : 0u;
+        rt->tp_seq_base += 2u * (rt->layer_count + want_loop_passes * loop_span);
         if (can_run_lm && st.vocab_parallel_lm_head) {
             rt->tp_argmax_epoch += 1u;
         }

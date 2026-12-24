@@ -467,8 +467,31 @@ void FrankenPleRuntime::update_active_locked() {
     const bool l2_ok = (cfg_.mode != FrankenPleMode::Off && cfg_.alpha != 0.0f &&
                         donor_table_ != nullptr && bridge_.loaded() && d_w_val_ != nullptr);
     const bool l1_ok = (cfg_.delta_ple_enabled && cfg_.delta_ple_alpha != 0.0f &&
-                        !host_delta_slots_.empty() && d_delta_w_out_ != nullptr);
+                        !host_delta_slots_.empty() && !host_delta_w_out_.empty());
     active_flag_.store(l2_ok || l1_ok, std::memory_order_release);
+}
+
+Status FrankenPleRuntime::ensure_delta_device_locked(int device_id) {
+    if (host_delta_w_out_.empty()) return Status::make_ok();
+    if (device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return Status::invalid_argument("franken_ple: invalid device_id", __FILE__, __LINE__);
+    }
+    auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
+    if (ds.d_delta_w_out != nullptr && ds.d_delta_vec != nullptr) {
+        return Status::make_ok();
+    }
+    auto dg = gpu::ScopedDevice::create(device_id);
+    if (!dg.ok()) return dg.status();
+    const bool ok =
+        hipMalloc(&ds.d_delta_w_out, host_delta_w_out_.size() * sizeof(bf16_t)) == hipSuccess &&
+        hipMalloc(&ds.d_delta_vec, static_cast<std::size_t>(kMaxVerifyRows) * kDeltaPleRank * sizeof(float)) == hipSuccess &&
+        hipMemcpy(ds.d_delta_w_out, host_delta_w_out_.data(), host_delta_w_out_.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+    if (!ok) {
+        if (ds.d_delta_w_out) { (void)hipFree(ds.d_delta_w_out); ds.d_delta_w_out = nullptr; }
+        if (ds.d_delta_vec) { (void)hipFree(ds.d_delta_vec); ds.d_delta_vec = nullptr; }
+        return Status::hip_error("franken_ple: delta_ple upload failed", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
+    }
+    return Status::make_ok();
 }
 
 Status FrankenPleRuntime::load_qwen4_donor(
@@ -574,20 +597,24 @@ Status FrankenPleRuntime::load_delta_ple_file(const std::string& sfdple_path, in
     }
 
     std::lock_guard<std::mutex> lk(mu_);
-    auto dg = gpu::ScopedDevice::create(device_id);
-    if (!dg.ok()) return dg.status();
-    if (d_delta_w_out_) { (void)hipFree(d_delta_w_out_); d_delta_w_out_ = nullptr; }
-    if (d_delta_vec_) { (void)hipFree(d_delta_vec_); d_delta_vec_ = nullptr; }
-    const bool ok =
-        hipMalloc(&d_delta_w_out_, w_out.size() * sizeof(bf16_t)) == hipSuccess &&
-        hipMalloc(&d_delta_vec_, kDeltaPleRank * sizeof(float)) == hipSuccess &&
-        hipMemcpy(d_delta_w_out_, w_out.data(), w_out.size() * sizeof(bf16_t), hipMemcpyHostToDevice) == hipSuccess;
-    if (!ok) {
-        return Status::hip_error("franken_ple: delta_ple upload failed", hipGetErrorString(hipGetLastError()), __FILE__, __LINE__);
-    }
-    device_id_ = device_id;
+    host_delta_w_out_ = std::move(w_out);
     host_delta_slots_ = std::move(slots);
     cfg_.delta_ple_alpha = hdr.default_alpha;
+    for (std::size_t d = 0u; d < kMaxDevices; ++d) {
+        auto& ds = delta_devs_[d];
+        if (ds.d_delta_w_out != nullptr) {
+            auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
+            if (dg.ok()) {
+                (void)hipMemcpy(ds.d_delta_w_out, host_delta_w_out_.data(),
+                                host_delta_w_out_.size() * sizeof(bf16_t), hipMemcpyHostToDevice);
+            }
+        }
+    }
+    if (device_id >= 0 && static_cast<std::size_t>(device_id) < kMaxDevices) {
+        Status st = ensure_delta_device_locked(device_id);
+        if (!st.ok()) return st;
+        device_id_ = device_id;
+    }
     update_active_locked();
     return Status::make_ok();
 }
@@ -618,15 +645,66 @@ void FrankenPleRuntime::reset_sequence() {
     bridge_.reset();
     muse_tok_history_.clear();
     delta_completed_ents_.clear();
+    for (auto& ds : delta_devs_) {
+        ds.tok_history.clear();
+        ds.completed_ents.clear();
+        ds.seq_len = 0u;
+    }
 }
 
 void FrankenPleRuntime::push_token(std::int32_t muse_token_id) {
     std::lock_guard<std::mutex> lk(mu_);
     bridge_.push_muse_token(muse_token_id);
     muse_tok_history_.push_back(muse_token_id);
-    if (muse_tok_history_.size() > 64u) {
-        muse_tok_history_.erase(muse_tok_history_.begin(), muse_tok_history_.end() - 64u);
+    if (muse_tok_history_.size() > 128u) {
+        muse_tok_history_.erase(muse_tok_history_.begin(), muse_tok_history_.end() - 128u);
     }
+}
+
+void FrankenPleRuntime::sync_tokens_for_step(
+    int device_id,
+    const std::int32_t* h_toks,
+    std::uint32_t rows,
+    std::uint32_t first_pos) {
+    if (h_toks == nullptr || rows == 0u ||
+        device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
+    if (first_pos == 0u) {
+        ds.tok_history.clear();
+        ds.completed_ents.clear();
+        ds.seq_len = 0u;
+        if (device_id == device_id_ || device_id_ < 0) {
+            bridge_.reset();
+        }
+    } else if (first_pos < ds.seq_len) {
+        const std::uint32_t back = ds.seq_len - first_pos;
+        if (back >= ds.tok_history.size()) {
+            ds.tok_history.clear();
+        } else {
+            ds.tok_history.resize(ds.tok_history.size() - back);
+        }
+        ds.seq_len = first_pos;
+        std::size_t keep = 0u;
+        for (std::size_t i = 0u; i < ds.completed_ents.size(); ++i) {
+            if (ds.completed_ents[i].pos < first_pos) {
+                ds.completed_ents[keep++] = ds.completed_ents[i];
+            }
+        }
+        ds.completed_ents.resize(keep);
+    }
+    for (std::uint32_t r = 0u; r < rows; ++r) {
+        ds.tok_history.push_back(h_toks[r]);
+        if (device_id == device_id_ || device_id_ < 0) {
+            bridge_.push_muse_token(h_toks[r]);
+        }
+    }
+    if (ds.tok_history.size() > 128u) {
+        ds.tok_history.erase(ds.tok_history.begin(), ds.tok_history.end() - 128u);
+    }
+    ds.seq_len = first_pos + rows;
 }
 
 Status FrankenPleRuntime::apply_readout_injection(
@@ -634,8 +712,12 @@ Status FrankenPleRuntime::apply_readout_injection(
     std::uint32_t rows,
     bool abstain_triggered,
     int device_id,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t out_row_count) {
     if (!fast_active() || hidden_device == nullptr || rows == 0u) return Status::make_ok();
+    if (device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return Status::make_ok();
+    }
     std::lock_guard<std::mutex> lk(mu_);
     const std::uint32_t last_row = rows - 1u;
 
@@ -693,87 +775,103 @@ Status FrankenPleRuntime::apply_readout_injection(
     }
 
     if (cfg_.delta_ple_enabled && cfg_.delta_ple_alpha != 0.0f &&
-        !host_delta_slots_.empty() && d_delta_w_out_ != nullptr &&
-        muse_tok_history_.size() >= 2u) {
-        stats_.l1_lookups += 1u;
-        const std::size_t n_slots = host_delta_slots_.size();
-        const std::size_t n_tok = muse_tok_history_.size();
-        const std::size_t win_start = (n_tok > 32u) ? (n_tok - 32u) : 0u;
-        float acc_vec[kDeltaPleRank]{};
-        std::uint32_t hits = 0u;
-        std::uint64_t matched_ents[8]{};
-        std::uint32_t matched_ent_cnt = 0u;
-        for (std::size_t pos = win_start; pos < n_tok; ++pos) {
-            for (std::uint32_t gram = 2u; gram <= 8u; ++gram) {
-                if (pos + gram > n_tok) continue;
-                const std::uint64_t sig = hash_muse_ngram(&muse_tok_history_[pos], gram);
-                const std::size_t slot = static_cast<std::size_t>(sig % n_slots);
-                const auto& entry = host_delta_slots_[slot];
-                if (entry.key_sig == sig && entry.scale != 0.0f) {
-                    bool done = false;
-                    for (std::uint64_t ce : delta_completed_ents_) {
-                        if (ce == sig) { done = true; break; }
-                    }
-                    if (done) continue;
-                    bool seen = false;
-                    for (std::uint32_t ei = 0u; ei < matched_ent_cnt; ++ei) {
-                        if (matched_ents[ei] == sig) { seen = true; break; }
-                    }
-                    if (!seen && matched_ent_cnt < 8u) matched_ents[matched_ent_cnt++] = sig;
-                }
-            }
-        }
-        if (matched_ent_cnt > 0u) {
-            bool step_matched = false;
-            bool terminal_hit = false;
-            const std::uint32_t max_k = static_cast<std::uint32_t>(std::min<std::size_t>(12u, n_tok));
-            for (std::uint32_t k = max_k; k >= 1u && !step_matched && !terminal_hit; --k) {
-                const std::uint64_t tail_h = hash_muse_ngram(&muse_tok_history_[n_tok - k], k);
-                for (std::uint32_t ei = 0u; ei < matched_ent_cnt; ++ei) {
-                    const std::uint64_t step_sig = splitmix64(matched_ents[ei] ^ tail_h);
-                    const std::size_t sslot = static_cast<std::size_t>(step_sig % n_slots);
-                    const auto& sentry = host_delta_slots_[sslot];
-                    if (sentry.key_sig == step_sig) {
-                        if (sentry.scale == 0.0f) {
-                            terminal_hit = true;
-                            for (std::uint32_t ej = 0u; ej < matched_ent_cnt; ++ej) {
-                                delta_completed_ents_.push_back(matched_ents[ej]);
+        !host_delta_slots_.empty() && !host_delta_w_out_.empty()) {
+        Status dst = ensure_delta_device_locked(device_id);
+        if (!dst.ok()) return dst;
+        auto& ds = delta_devs_[static_cast<std::size_t>(device_id)];
+        const auto& hist = ds.tok_history.empty() ? muse_tok_history_ : ds.tok_history;
+        if (ds.d_delta_w_out != nullptr && ds.d_delta_vec != nullptr && hist.size() >= 2u) {
+            const std::uint32_t eval_rows =
+                std::max<std::uint32_t>(1u, std::min<std::uint32_t>({out_row_count, rows, kMaxVerifyRows}));
+            const std::size_t n_slots = host_delta_slots_.size();
+            const std::size_t total_tok = hist.size();
+            for (std::uint32_t er = 0u; er < eval_rows; ++er) {
+                const std::uint32_t back = (eval_rows - 1u) - er;
+                if (back >= total_tok) continue;
+                const std::size_t n_tok = total_tok - back;
+                if (n_tok < 2u) continue;
+                const std::uint32_t row_pos = (ds.seq_len > back) ? (ds.seq_len - back) : static_cast<std::uint32_t>(n_tok);
+                const std::uint32_t target_row = (rows >= eval_rows) ? (rows - eval_rows + er) : last_row;
+                stats_.l1_lookups += 1u;
+                const std::size_t win_start = (n_tok > 32u) ? (n_tok - 32u) : 0u;
+                float acc_vec[kDeltaPleRank]{};
+                std::uint32_t hits = 0u;
+                std::uint64_t matched_ents[8]{};
+                std::uint32_t matched_ent_cnt = 0u;
+                for (std::size_t pos = win_start; pos < n_tok; ++pos) {
+                    for (std::uint32_t gram = 2u; gram <= 8u; ++gram) {
+                        if (pos + gram > n_tok) continue;
+                        const std::uint64_t sig = hash_muse_ngram(&hist[pos], gram);
+                        const std::size_t slot = static_cast<std::size_t>(sig % n_slots);
+                        const auto& entry = host_delta_slots_[slot];
+                        if (entry.key_sig == sig && entry.scale != 0.0f) {
+                            bool done = false;
+                            for (const auto& ce : ds.completed_ents) {
+                                if (ce.sig == sig && ce.pos < row_pos) { done = true; break; }
                             }
-                            break;
+                            if (done) continue;
+                            bool seen = false;
+                            for (std::uint32_t ei = 0u; ei < matched_ent_cnt; ++ei) {
+                                if (matched_ents[ei] == sig) { seen = true; break; }
+                            }
+                            if (!seen && matched_ent_cnt < 8u) matched_ents[matched_ent_cnt++] = sig;
                         }
-                        for (std::uint32_t r = 0u; r < kDeltaPleRank; ++r) {
-                            acc_vec[r] += static_cast<float>(sentry.val_i8[r]) * sentry.scale;
-                        }
-                        ++hits;
-                        step_matched = true;
                     }
                 }
-            }
-            if (!step_matched && !terminal_hit) {
-                for (std::uint32_t ei = 0u; ei < matched_ent_cnt; ++ei) {
-                    const std::size_t slot = static_cast<std::size_t>(matched_ents[ei] % n_slots);
-                    const auto& entry = host_delta_slots_[slot];
-                    for (std::uint32_t r = 0u; r < kDeltaPleRank; ++r) {
-                        acc_vec[r] += static_cast<float>(entry.val_i8[r]) * entry.scale;
+                if (matched_ent_cnt > 0u) {
+                    bool step_matched = false;
+                    bool terminal_hit = false;
+                    const std::uint32_t max_k = static_cast<std::uint32_t>(std::min<std::size_t>(12u, n_tok));
+                    for (std::uint32_t k = max_k; k >= 1u && !step_matched && !terminal_hit; --k) {
+                        const std::uint64_t tail_h = hash_muse_ngram(&hist[n_tok - k], k);
+                        for (std::uint32_t ei = 0u; ei < matched_ent_cnt; ++ei) {
+                            const std::uint64_t step_sig = splitmix64(matched_ents[ei] ^ tail_h);
+                            const std::size_t sslot = static_cast<std::size_t>(step_sig % n_slots);
+                            const auto& sentry = host_delta_slots_[sslot];
+                            if (sentry.key_sig == step_sig) {
+                                if (sentry.scale == 0.0f) {
+                                    terminal_hit = true;
+                                    for (std::uint32_t ej = 0u; ej < matched_ent_cnt; ++ej) {
+                                        ds.completed_ents.push_back(CompletedEnt{matched_ents[ej], row_pos});
+                                    }
+                                    break;
+                                }
+                                for (std::uint32_t r = 0u; r < kDeltaPleRank; ++r) {
+                                    acc_vec[r] += static_cast<float>(sentry.val_i8[r]) * sentry.scale;
+                                }
+                                ++hits;
+                                step_matched = true;
+                            }
+                        }
                     }
-                    ++hits;
+                    if (!step_matched && !terminal_hit) {
+                        for (std::uint32_t ei = 0u; ei < matched_ent_cnt; ++ei) {
+                            const std::size_t slot = static_cast<std::size_t>(matched_ents[ei] % n_slots);
+                            const auto& entry = host_delta_slots_[slot];
+                            for (std::uint32_t r = 0u; r < kDeltaPleRank; ++r) {
+                                acc_vec[r] += static_cast<float>(entry.val_i8[r]) * entry.scale;
+                            }
+                            ++hits;
+                        }
+                    }
+                }
+                if (hits > 0u) {
+                    stats_.l1_hits += 1u;
+                    const float inv = 1.0f / static_cast<float>(hits);
+                    for (std::uint32_t r = 0u; r < kDeltaPleRank; ++r) acc_vec[r] *= inv;
+                    auto dg = gpu::ScopedDevice::create(device_id);
+                    if (!dg.ok()) return dg.status();
+                    float* d_slot_vec = ds.d_delta_vec + static_cast<std::size_t>(er) * kDeltaPleRank;
+                    hipError_t err = hipMemcpyAsync(
+                        d_slot_vec, acc_vec, kDeltaPleRank * sizeof(float),
+                        hipMemcpyHostToDevice, stream);
+                    if (err != hipSuccess) {
+                        return Status::hip_error("delta_ple h2d", hipGetErrorString(err), __FILE__, __LINE__);
+                    }
+                    muse_delta_ple_add_kernel<<<dim3(1u), dim3(256u), 0u, stream>>>(
+                        hidden_device, d_slot_vec, ds.d_delta_w_out, cfg_.delta_ple_alpha, target_row);
                 }
             }
-        }
-        if (hits > 0u) {
-            stats_.l1_hits += 1u;
-            const float inv = 1.0f / static_cast<float>(hits);
-            for (std::uint32_t r = 0u; r < kDeltaPleRank; ++r) acc_vec[r] *= inv;
-            auto dg = gpu::ScopedDevice::create(device_id);
-            if (!dg.ok()) return dg.status();
-            hipError_t err = hipMemcpyAsync(
-                d_delta_vec_, acc_vec, kDeltaPleRank * sizeof(float),
-                hipMemcpyHostToDevice, stream);
-            if (err != hipSuccess) {
-                return Status::hip_error("delta_ple h2d", hipGetErrorString(err), __FILE__, __LINE__);
-            }
-            muse_delta_ple_add_kernel<<<dim3(1u), dim3(256u), 0u, stream>>>(
-                hidden_device, d_delta_vec_, d_delta_w_out_, cfg_.delta_ple_alpha, last_row);
         }
     }
 
@@ -798,11 +896,22 @@ Status FrankenPleRuntime::shutdown() noexcept {
         free_p(d_gate_u_);
         free_p(d_gate_v_);
         free_p(d_ple_in_);
-        free_p(d_delta_w_out_);
-        free_p(d_delta_vec_);
+    }
+    for (std::size_t d = 0u; d < kMaxDevices; ++d) {
+        auto& ds = delta_devs_[d];
+        if (ds.d_delta_w_out != nullptr || ds.d_delta_vec != nullptr) {
+            auto dg = gpu::ScopedDevice::create(static_cast<int>(d));
+            (void)dg;
+            free_p(ds.d_delta_w_out);
+            free_p(ds.d_delta_vec);
+        }
+        ds.tok_history.clear();
+        ds.completed_ents.clear();
+        ds.seq_len = 0u;
     }
     donor_table_.reset();
     host_delta_slots_.clear();
+    host_delta_w_out_.clear();
     muse_tok_history_.clear();
     device_id_ = -1;
     active_flag_.store(false, std::memory_order_release);

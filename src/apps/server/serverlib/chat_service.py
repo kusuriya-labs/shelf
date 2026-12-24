@@ -24,8 +24,10 @@ import json
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
 from shelf_chat import codec, reasoning
@@ -182,12 +184,14 @@ class ChatService:
                  vision_encoder: Any = None,
                  muse_glimmer: bool | None = None,
                  sidecar_v7_enabled: bool = False,
-                 sidecar_v7_profile: str = "default"):
+                 sidecar_v7_profile: str = "default",
+                 sidecar_v7_telemetry_dir: str | None = None):
         self._processor = processor
         self._muse_glimmer = (muse_codec.is_muse_glimmer_processor(processor)
                               if muse_glimmer is None else bool(muse_glimmer))
         self._sidecar_v7_enabled = bool(sidecar_v7_enabled and self._muse_glimmer)
         self._sidecar_v7_profile = str(sidecar_v7_profile)
+        self._sidecar_v7_telemetry_dir = str(sidecar_v7_telemetry_dir) if sidecar_v7_telemetry_dir else None
         tokenizer = getattr(processor, "tokenizer", processor)
         self._tekken = tokenizer if getattr(tokenizer, "_shelf_mistral5", False) else None
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
@@ -946,14 +950,49 @@ class ChatService:
                 raise ChatServiceError(f"tool call parse failure: {exc}", code="tool_parse_failure") from exc
             calls = message["tool_calls"]
             self._validate_forced_calls(request, calls, str(done.get("finish_reason", "")))
-            return AssistantResult(
+            result = AssistantResult(
                 content=message["content"], tool_calls=calls,
                 finish_reason=map_finish_reason(str(done.get("finish_reason", "")), has_tool_calls=bool(calls)),
                 prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(generated_ids),
                 cached_tokens=_cached_tokens(done), reasoning_content=message["reasoning_content"],
                 reasoning_tokens=parser.reasoning_tokens)
+            await self._emit_sidecar_v7_telemetry(request, result)
+            return result
         finally:
             cleanup_mm_payload(prepared.mm_payload_path)
+
+    async def _emit_sidecar_v7_telemetry(self, request: ChatRequest, result: AssistantResult) -> None:
+        tdir = getattr(self, "_sidecar_v7_telemetry_dir", None)
+        if not tdir:
+            return
+        try:
+            qsa_stats = None
+            if hasattr(self._compute, "sidecar_v7"):
+                try:
+                    qsa_stats = (await self._compute.sidecar_v7("qsa_stats")).get("qsa")
+                except Exception:
+                    qsa_stats = None
+            msgs = []
+            for m in getattr(request, "messages", []) or []:
+                if isinstance(m, dict):
+                    role = str(m.get("role", ""))
+                    content = m.get("content", "")
+                    if isinstance(content, str):
+                        msgs.append({"role": role, "content": content})
+            rec = {
+                "ts": time.time(),
+                "messages": msgs,
+                "assistant": result.content,
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "qsa_stats": qsa_stats,
+            }
+            p = Path(tdir)
+            p.mkdir(parents=True, exist_ok=True)
+            with (p / "dialog_events.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
 
     async def _generate(self, prepared: PreparedChat, request: ChatRequest) -> dict:
         extra: dict[str, Any] = {}
