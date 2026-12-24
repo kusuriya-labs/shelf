@@ -273,7 +273,7 @@ Status SidecarV6Controller::load_sleep_lora_file(const std::string& path, int de
 
 void SidecarV6Controller::update_active_flag_locked() {
     const bool has_mod = cfg_.neuromod_auto || cfg_.trace_capture || cfg_.dynamic_loop_auto ||
-                         cfg_.autonomous_fsm ||
+                         cfg_.surgical_loop_mode || cfg_.autonomous_fsm ||
                          cfg_.kv_mask_span_count > 0u ||
                          cfg_.ach_prompt_bias != 0.0f ||
                          cfg_.global_attn_scale_mult != 1.0f ||
@@ -295,10 +295,34 @@ void SidecarV6Controller::set_config(const SidecarV6ControlConfig& cfg) {
     cfg_.loop_extra_passes = std::min(cfg_.loop_extra_passes, kMuseMcuMaxLoopExtraPasses);
     cfg_.global_attn_scale_mult = clampf(cfg_.global_attn_scale_mult, 0.70f, 1.30f);
     cfg_.ach_prompt_bias = clampf(cfg_.ach_prompt_bias, -2.0f, 3.0f);
+    cfg_.surgical_margin_th = clampf(cfg_.surgical_margin_th, 0.0f, 10.0f);
+    cfg_.surgical_tap_cos_th = clampf(cfg_.surgical_tap_cos_th, -1.0f, 1.0f);
+    cfg_.loop_cooldown_steps = std::min(cfg_.loop_cooldown_steps, 1024u);
+    cfg_.loop_budget_cutoff = clampf(cfg_.loop_budget_cutoff, 0.05f, 1.0f);
+    cfg_.loop_max_extra_passes = std::min(cfg_.loop_max_extra_passes, kMuseMcuMaxLoopExtraPasses);
     active_scale_mult_ = cfg_.global_attn_scale_mult;
     active_ach_bias_ = cfg_.ach_prompt_bias;
     active_loop_extra_passes_ = cfg_.loop_extra_passes;
+    if (!cfg_.surgical_loop_mode) {
+        next_surgical_loop_passes_ = 0u;
+        surgical_cooldown_left_ = 0u;
+    }
     update_active_flag_locked();
+}
+
+void SidecarV6Controller::set_reasoning_context(
+    bool in_thinking, std::uint32_t generated_tokens, std::uint32_t max_new_tokens) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ctx_valid_ = true;
+    ctx_in_thinking_ = in_thinking;
+    ctx_generated_tokens_ = generated_tokens;
+    ctx_max_new_tokens_ = max_new_tokens;
+    if (generated_tokens == 0u) {
+        ctx_steps_in_episode_ = 0u;
+        surgical_cooldown_left_ = 0u;
+        next_surgical_loop_passes_ = 0u;
+        active_loop_extra_passes_ = 0u;
+    }
 }
 
 void SidecarV6Controller::set_neuromod_state(const SidecarV6NeuromodState& st) {
@@ -338,6 +362,10 @@ void SidecarV6Controller::reset_episode_locked(bool keep_inertia) {
     abstain_after16_max_ = 0.0f;
     ep_rewind_count_ = 0u;
     last_rewind_step_ = 0u;
+    ctx_steps_in_episode_ = 0u;
+    surgical_cooldown_left_ = 0u;
+    next_surgical_loop_passes_ = 0u;
+    active_loop_extra_passes_ = 0u;
     anchor_valid_ = false;
     last_action_ = SidecarV6AutonomousAction::Continue;
 }
@@ -358,6 +386,8 @@ void SidecarV6Controller::capture_anchor_snapshot() {
     anchor_abstain_sum_ = abstain_after16_sum_;
     anchor_abstain_count_ = abstain_after16_count_;
     anchor_abstain_max_ = abstain_after16_max_;
+    anchor_surgical_cooldown_ = surgical_cooldown_left_;
+    anchor_next_surgical_loop_ = next_surgical_loop_passes_;
 }
 
 void SidecarV6Controller::restore_anchor_snapshot() {
@@ -376,6 +406,8 @@ void SidecarV6Controller::restore_anchor_snapshot() {
     abstain_after16_sum_ = anchor_abstain_sum_;
     abstain_after16_count_ = anchor_abstain_count_;
     abstain_after16_max_ = anchor_abstain_max_;
+    surgical_cooldown_left_ = anchor_surgical_cooldown_;
+    next_surgical_loop_passes_ = anchor_next_surgical_loop_;
 }
 
 void SidecarV6Controller::reset_episode(bool keep_inertia) {
@@ -389,6 +421,11 @@ void SidecarV6Controller::reset_all() {
     reset_episode_locked(false);
     steps_observed_ = 0u;
     loop_extra_steps_ = 0u;
+    surgical_loop_fires_ = 0u;
+    ctx_valid_ = false;
+    ctx_in_thinking_ = false;
+    ctx_generated_tokens_ = 0u;
+    ctx_max_new_tokens_ = 0u;
     stop_triggers_ = 0u;
     rewind_triggers_ = 0u;
     abstain_triggers_ = 0u;
@@ -446,7 +483,7 @@ SidecarV6AppliedParams SidecarV6Controller::resolve_step_params(int device_id) {
     out.kv_mask_span_count = cfg_.kv_mask_span_count;
     out.kv_mask_begin = cfg_.kv_mask_begin;
     out.kv_mask_end = cfg_.kv_mask_end;
-    out.tap_telemetry_enabled = (cfg_.enabled || cfg_.trace_capture || cfg_.neuromod_auto) ? 1u : 0u;
+    out.tap_telemetry_enabled = (cfg_.enabled || cfg_.trace_capture || cfg_.neuromod_auto || cfg_.surgical_loop_mode) ? 1u : 0u;
 
     if (cfg_.neuromod_auto) {
         const float sm = clampf(
@@ -463,7 +500,19 @@ SidecarV6AppliedParams SidecarV6Controller::resolve_step_params(int device_id) {
     }
 
     std::uint32_t loop_passes = cfg_.loop_extra_passes;
-    if (cfg_.dynamic_loop_auto) {
+    if (cfg_.surgical_loop_mode) {
+        const float budget_frac = (ctx_valid_ && ctx_max_new_tokens_ > 0u)
+            ? (static_cast<float>(ctx_generated_tokens_) / static_cast<float>(ctx_max_new_tokens_))
+            : (static_cast<float>(neuro_.step_count) /
+               static_cast<float>(std::max<std::uint32_t>(1u, cfg_.budget_tokens)));
+        const bool thinking_ok = (!ctx_valid_) || ctx_in_thinking_;
+        const bool budget_ok = (budget_frac <= cfg_.loop_budget_cutoff);
+        if (ctx_steps_in_episode_ > 0u && thinking_ok && budget_ok) {
+            loop_passes = std::min(next_surgical_loop_passes_, cfg_.loop_max_extra_passes);
+        } else {
+            loop_passes = 0u;
+        }
+    } else if (cfg_.dynamic_loop_auto) {
         const float gate = weights_.loaded
             ? last_scores_.loop_depth
             : clampf(0.50f * neuro_.ne + 0.35f * (1.0f - clampf(last_min_margin_ / 4.0f, 0.0f, 1.0f)) +
@@ -598,8 +647,27 @@ void SidecarV6Controller::on_step_completed(const MuseMcuControlState& ctrl) {
     }
     std::lock_guard<std::mutex> lock(mu_);
     steps_observed_ += 1u;
+    ctx_steps_in_episode_ += 1u;
     if (active_loop_extra_passes_ > 0u) {
         loop_extra_steps_ += 1u;
+    }
+    if (cfg_.surgical_loop_mode) {
+        if (active_loop_extra_passes_ > 0u) {
+            surgical_loop_fires_ += 1u;
+            surgical_cooldown_left_ = cfg_.loop_cooldown_steps;
+        } else if (surgical_cooldown_left_ > 0u) {
+            surgical_cooldown_left_ -= 1u;
+        }
+        const float step_margin = clampf(ctrl.last_min_margin, 0.0f, 20.0f);
+        if (surgical_cooldown_left_ == 0u &&
+            cfg_.loop_max_extra_passes > 0u &&
+            step_margin <= cfg_.surgical_margin_th &&
+            ctrl.tap_cos_mid_deep <= cfg_.surgical_tap_cos_th) {
+            next_surgical_loop_passes_ =
+                std::min(cfg_.loop_max_extra_passes, kMuseMcuMaxLoopExtraPasses);
+        } else {
+            next_surgical_loop_passes_ = 0u;
+        }
     }
     last_min_margin_ = ctrl.last_min_margin;
     last_top1_val_ = ctrl.last_top1_val;
@@ -807,6 +875,7 @@ SidecarV6Snapshot SidecarV6Controller::snapshot() const {
     std::lock_guard<std::mutex> lock(mu_);
     SidecarV6Snapshot s{};
     s.enabled = cfg_.enabled;
+    s.surgical_loop_mode = cfg_.surgical_loop_mode;
     s.autonomous_fsm = cfg_.autonomous_fsm;
     s.harness_guard = cfg_.harness_guard;
     s.weights_loaded = weights_.loaded;
@@ -814,6 +883,7 @@ SidecarV6Snapshot SidecarV6Controller::snapshot() const {
     s.sleep_lora_loaded = (sleep_lora_.rank > 0u);
     s.steps_observed = steps_observed_;
     s.loop_extra_steps = loop_extra_steps_;
+    s.surgical_loop_fires = surgical_loop_fires_;
     s.stop_triggers = stop_triggers_;
     s.rewind_triggers = rewind_triggers_;
     s.abstain_triggers = abstain_triggers_;

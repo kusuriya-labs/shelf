@@ -321,6 +321,10 @@ Result<uint64_t> ContinuousBatcher::submit(
     if (config_.enable_muse_reasoning_guard) {
         request.muse_guard.reset_for_prompt(
             request.input_tokens, request.max_new_tokens, false, muse_reasoning_guard_config());
+        if (request.muse_guard.active) {
+            invoke_muse_sidecar_reasoning_context(
+                request.muse_guard.in_thinking, 0u, request.max_new_tokens);
+        }
     }
 
     requests_.push_back(std::move(request));

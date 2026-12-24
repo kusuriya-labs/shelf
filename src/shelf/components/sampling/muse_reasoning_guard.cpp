@@ -208,6 +208,16 @@ void invoke_muse_sidecar_restore_anchor() noexcept {
     if (fn) fn();
 }
 
+void invoke_muse_sidecar_reasoning_context(
+    bool in_thinking, uint32_t generated_tokens, uint32_t max_new_tokens) noexcept {
+    std::function<void(bool, uint32_t, uint32_t)> fn;
+    {
+        std::lock_guard<std::mutex> lock(g_guard_mu);
+        fn = g_sidecar_cb.on_reasoning_context;
+    }
+    if (fn) fn(in_thinking, generated_tokens, max_new_tokens);
+}
+
 bool detect_muse_prompt_has_tools(const std::vector<int32_t>& input_tokens) noexcept {
     if (input_tokens.size() < 4u) return false;
     for (std::size_t i = 0u; i + 2u < input_tokens.size(); ++i) {

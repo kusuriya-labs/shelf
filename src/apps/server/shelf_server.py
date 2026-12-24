@@ -1245,6 +1245,9 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
                 applied["shallow_ple"] = await compute.sidecar_v7("ple_set", **pkw)
         sv6_keys = ("weights_path", "loop_lora_path", "sleep_lora_path",
                     "loop_lora_scale", "sleep_lora_scale", "harness_guard",
+                    "surgical_loop_mode", "surgical_margin_th",
+                    "surgical_tap_cos_th", "loop_cooldown_steps",
+                    "loop_budget_cutoff", "loop_max_extra_passes",
                     "stop_to_answer_enabled", "stop_hard_budget_ratio",
                     "stop_min_answer_reserve", "stop_repeat_trigger",
                     "rollback_enabled", "rollback_anchor_step",
@@ -1253,7 +1256,7 @@ async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
                     "rollback_boost_steps")
         if any(k in body for k in sv6_keys):
             skw = {}
-            if any(k in body for k in ("weights_path", "loop_lora_path", "sleep_lora_path")):
+            if any(k in body for k in ("weights_path", "loop_lora_path", "sleep_lora_path", "surgical_loop_mode")):
                 skw["enabled"] = True
             for k in sv6_keys:
                 if k in body and body[k] is not None:

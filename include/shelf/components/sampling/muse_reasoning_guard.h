@@ -35,7 +35,7 @@ inline constexpr int kMuseSidecarActionAbstain = 3;
 struct MuseReasoningGuardConfig {
     bool stop_to_answer_enabled = true;
     float stop_hard_budget_ratio = 0.94f;
-    uint32_t stop_min_answer_reserve = 256u;
+    uint32_t stop_min_answer_reserve = 384u;
     float stop_min_t_ratio = 0.25f;
     uint32_t stop_min_think_steps = 128u;
     uint32_t stop_repeat_trigger = 0u;
@@ -69,6 +69,7 @@ struct MuseSidecarCallbacks {
     std::function<int(bool in_thinking)> evaluate_decision;
     std::function<void()> capture_anchor;
     std::function<void()> restore_anchor;
+    std::function<void(bool in_thinking, uint32_t generated_tokens, uint32_t max_new_tokens)> on_reasoning_context;
 };
 
 enum class MuseStopReason : uint8_t {
@@ -196,6 +197,8 @@ void clear_muse_sidecar_callbacks();
 int invoke_muse_sidecar_decision(bool in_thinking) noexcept;
 void invoke_muse_sidecar_capture_anchor() noexcept;
 void invoke_muse_sidecar_restore_anchor() noexcept;
+void invoke_muse_sidecar_reasoning_context(
+    bool in_thinking, uint32_t generated_tokens, uint32_t max_new_tokens) noexcept;
 
 bool detect_muse_prompt_has_tools(const std::vector<int32_t>& input_tokens) noexcept;
 

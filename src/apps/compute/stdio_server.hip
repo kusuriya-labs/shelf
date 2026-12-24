@@ -291,6 +291,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
         cbs.restore_anchor = []() {
             shelf::muse_glimmer::global_muse_sidecar_v6().restore_anchor_snapshot();
         };
+        cbs.on_reasoning_context = [](bool in_thinking, uint32_t generated_tokens, uint32_t max_new_tokens) {
+            auto& sv6 = shelf::muse_glimmer::global_muse_sidecar_v6();
+            if (sv6.fast_active()) {
+                sv6.set_reasoning_context(in_thinking, generated_tokens, max_new_tokens);
+            }
+        };
         shelf::runtime::register_muse_sidecar_callbacks(std::move(cbs));
     }
 
@@ -651,6 +657,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     cfg.neuromod_auto = request.value("neuromod_auto", cfg.neuromod_auto);
                     cfg.trace_capture = request.value("trace_capture", cfg.trace_capture);
                     cfg.dynamic_loop_auto = request.value("dynamic_loop_auto", cfg.dynamic_loop_auto);
+                    cfg.surgical_loop_mode = request.value("surgical_loop_mode", cfg.surgical_loop_mode);
                     cfg.autonomous_fsm = request.value("autonomous_fsm", cfg.autonomous_fsm);
                     cfg.harness_guard = request.value("harness_guard", cfg.harness_guard);
                     cfg.budget_tokens = request.value("budget_tokens", cfg.budget_tokens);
@@ -663,6 +670,11 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     cfg.loop_lora_scale = request.value("loop_lora_scale", cfg.loop_lora_scale);
                     cfg.sleep_lora_scale = request.value("sleep_lora_scale", cfg.sleep_lora_scale);
                     cfg.loop_trigger_th = request.value("loop_trigger_th", cfg.loop_trigger_th);
+                    cfg.surgical_margin_th = request.value("surgical_margin_th", cfg.surgical_margin_th);
+                    cfg.surgical_tap_cos_th = request.value("surgical_tap_cos_th", cfg.surgical_tap_cos_th);
+                    cfg.loop_cooldown_steps = request.value("loop_cooldown_steps", cfg.loop_cooldown_steps);
+                    cfg.loop_budget_cutoff = request.value("loop_budget_cutoff", cfg.loop_budget_cutoff);
+                    cfg.loop_max_extra_passes = request.value("loop_max_extra_passes", cfg.loop_max_extra_passes);
                     cfg.fork_trigger_th = request.value("fork_trigger_th", cfg.fork_trigger_th);
                     cfg.stop_trigger_th = request.value("stop_trigger_th", cfg.stop_trigger_th);
                     cfg.abstain_trigger_th = request.value("abstain_trigger_th", cfg.abstain_trigger_th);
@@ -799,11 +811,13 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"event", "sidecar_v6"},
                     {"action", "status"},
                     {"enabled", snap.enabled},
+                    {"surgical_loop_mode", snap.surgical_loop_mode},
                     {"weights_loaded", snap.weights_loaded},
                     {"loop_lora_loaded", snap.loop_lora_loaded},
                     {"sleep_lora_loaded", snap.sleep_lora_loaded},
                     {"steps_observed", snap.steps_observed},
                     {"loop_extra_steps", snap.loop_extra_steps},
+                    {"surgical_loop_fires", snap.surgical_loop_fires},
                     {"last_min_margin", snap.last_min_margin},
                     {"last_top1_val", snap.last_top1_val},
                     {"last_top2_val", snap.last_top2_val},

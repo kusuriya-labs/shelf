@@ -200,6 +200,10 @@ void note_generated_token(RuntimeRequest& request, int32_t token) noexcept {
             ? invoke_muse_sidecar_decision(true)
             : kMuseSidecarActionContinue;
         request.muse_guard.ingest_token(token, request.generated_tokens + 1u, sidecar_action);
+        invoke_muse_sidecar_reasoning_context(
+            request.muse_guard.in_thinking,
+            request.generated_tokens + 1u,
+            request.max_new_tokens);
     }
 }
 

@@ -94,6 +94,7 @@ struct SidecarV6ControlConfig {
     bool neuromod_auto = false;
     bool trace_capture = false;
     bool dynamic_loop_auto = false;
+    bool surgical_loop_mode = false;
     bool autonomous_fsm = false;
     bool harness_guard = false;
     std::uint32_t budget_tokens = 1024u;
@@ -109,6 +110,11 @@ struct SidecarV6ControlConfig {
     float loop_lora_scale = 0.0f;
     float sleep_lora_scale = 0.0f;
     float loop_trigger_th = 0.65f;
+    float surgical_margin_th = 0.80f;
+    float surgical_tap_cos_th = 0.22f;
+    std::uint32_t loop_cooldown_steps = 6u;
+    float loop_budget_cutoff = 0.75f;
+    std::uint32_t loop_max_extra_passes = 1u;
     float fork_trigger_th = 0.60f;
     float stop_trigger_th = 0.85f;
     float abstain_trigger_th = 0.40f;
@@ -167,6 +173,7 @@ struct SidecarV6StepDecision {
 
 struct SidecarV6Snapshot {
     bool enabled = false;
+    bool surgical_loop_mode = false;
     bool autonomous_fsm = false;
     bool harness_guard = false;
     bool weights_loaded = false;
@@ -174,6 +181,7 @@ struct SidecarV6Snapshot {
     bool sleep_lora_loaded = false;
     std::uint64_t steps_observed = 0u;
     std::uint64_t loop_extra_steps = 0u;
+    std::uint64_t surgical_loop_fires = 0u;
     std::uint32_t stop_triggers = 0u;
     std::uint32_t rewind_triggers = 0u;
     std::uint32_t abstain_triggers = 0u;
@@ -218,6 +226,7 @@ public:
     void set_config(const SidecarV6ControlConfig& cfg);
     SidecarV6ControlConfig config() const;
     void set_neuromod_state(const SidecarV6NeuromodState& st);
+    void set_reasoning_context(bool in_thinking, std::uint32_t generated_tokens, std::uint32_t max_new_tokens);
     void reset_episode(bool keep_inertia);
     void capture_anchor_snapshot();
     void restore_anchor_snapshot();
@@ -255,6 +264,14 @@ private:
 
     std::uint64_t steps_observed_ = 0u;
     std::uint64_t loop_extra_steps_ = 0u;
+    std::uint64_t surgical_loop_fires_ = 0u;
+    bool ctx_valid_ = false;
+    bool ctx_in_thinking_ = false;
+    std::uint32_t ctx_generated_tokens_ = 0u;
+    std::uint32_t ctx_max_new_tokens_ = 0u;
+    std::uint32_t ctx_steps_in_episode_ = 0u;
+    std::uint32_t surgical_cooldown_left_ = 0u;
+    std::uint32_t next_surgical_loop_passes_ = 0u;
     std::uint32_t stop_triggers_ = 0u;
     std::uint32_t rewind_triggers_ = 0u;
     std::uint32_t abstain_triggers_ = 0u;
@@ -298,6 +315,8 @@ private:
     double anchor_abstain_sum_ = 0.0;
     std::uint32_t anchor_abstain_count_ = 0u;
     float anchor_abstain_max_ = 0.0f;
+    std::uint32_t anchor_surgical_cooldown_ = 0u;
+    std::uint32_t anchor_next_surgical_loop_ = 0u;
     std::vector<SidecarV6TraceRow> trace_;
 };
 

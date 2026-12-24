@@ -325,6 +325,63 @@ int main() {
         std::filesystem::remove(wfpath, ec3);
     }
 
+    {
+        SidecarV6Controller surg_ctrl;
+        SidecarV6ControlConfig scfg{};
+        scfg.enabled = true;
+        scfg.surgical_loop_mode = true;
+        scfg.surgical_margin_th = 0.80f;
+        scfg.surgical_tap_cos_th = 0.22f;
+        scfg.loop_cooldown_steps = 4u;
+        scfg.loop_budget_cutoff = 0.75f;
+        scfg.loop_max_extra_passes = 1u;
+        surg_ctrl.set_config(scfg);
+        check(surg_ctrl.fast_active(), "surgical_loop_mode activates controller");
+
+        surg_ctrl.set_reasoning_context(true, 0u, 100u);
+        check(surg_ctrl.resolve_step_params(-1).loop_extra_passes == 0u,
+              "surgical loop does not fire on step 0 before telemetry");
+
+        MuseMcuControlState smcu{};
+        smcu.last_top1_val = 10.0f;
+        smcu.last_top2_val = 9.5f;
+        smcu.last_min_margin = 0.50f;
+        smcu.tap_cos_mid_deep = 0.15f;
+        smcu.last_top1_id = 700;
+        surg_ctrl.on_step_completed(smcu);
+
+        surg_ctrl.set_reasoning_context(true, 10u, 100u);
+        const auto p_rank0 = surg_ctrl.resolve_step_params(-1);
+        const auto p_rank1 = surg_ctrl.resolve_step_params(-1);
+        check(p_rank0.loop_extra_passes == 1u && p_rank1.loop_extra_passes == 1u,
+              "surgical loop fires +1 idempotently across TP ranks");
+        surg_ctrl.on_step_completed(smcu);
+        check(surg_ctrl.snapshot().surgical_loop_fires == 1u, "surgical_loop_fires counted once");
+
+        for (std::uint32_t c = 0u; c < 4u; ++c) {
+            surg_ctrl.set_reasoning_context(true, 20u + c * 5u, 100u);
+            check(surg_ctrl.resolve_step_params(-1).loop_extra_passes == 0u,
+                  "surgical loop suppressed during cooldown");
+            surg_ctrl.on_step_completed(smcu);
+        }
+
+        surg_ctrl.set_reasoning_context(true, 50u, 100u);
+        check(surg_ctrl.resolve_step_params(-1).loop_extra_passes == 1u,
+              "surgical loop re-arms exactly after cooldown expires");
+
+        surg_ctrl.set_reasoning_context(false, 50u, 100u);
+        check(surg_ctrl.resolve_step_params(-1).loop_extra_passes == 0u,
+              "surgical loop strictly suppressed outside thinking");
+
+        surg_ctrl.set_reasoning_context(true, 80u, 100u);
+        check(surg_ctrl.resolve_step_params(-1).loop_extra_passes == 0u,
+              "surgical loop strictly suppressed past loop_budget_cutoff");
+
+        surg_ctrl.set_reasoning_context(true, 0u, 100u);
+        check(surg_ctrl.resolve_step_params(-1).loop_extra_passes == 0u,
+              "new episode resets stale trigger");
+    }
+
     ctrl.reset_all();
     check(!ctrl.fast_active(), "reset_all restores default inactive");
     check(ctrl.shutdown().ok(), "shutdown ok");
