@@ -561,3 +561,17 @@ MuseGlimmer ネイティブトークナイザ 8 ヘッド 1/2/3-gram・4-bit Llo
   - **Stage D2 正直な Go/No-Go 判定（△ 基盤完了・オプトイン既定 OFF 維持、外部 DFlash-2 置換は未達）**:
     - ハードウェア基盤（`4.24 ms` 4 層 Read-Only KV GPU-MCU サブグラフ・`7.40 MB` MALL 常駐・`c=16` 安定動作・24K QSA 共存・全 3,415 カーネルスピル 0 / Waterfall 0）は完全成立した。
     - 一方、現時点の学習器は凍結 EXL3 4 層（Layer 48–51）を通さない代理学習（`layer_residuals=None`）であり、実機 4 層通過時に分布ずれが生じて `mean_acc=0.029` に留まった。また `c=16` で AR `430 tok/s` を上回るには、リクエスト別直列呼び出しではなく **バッチ一括 4 層ドラフト（1 MCU ディスパッチで `c × (k+1)` 行処理）** が必要である。したがって既定ポリシーは変更せず、外部 DFlash-2（`c=1..8`）＋Stage D1 オンライン LoRA（オプトイン）を主軸として維持し、Stage D2 の実戦置換は「凍結 4 層貫通蒸留＋バッチ並列ドラフト」を次フェーズ課題とする。
+
+### 11.8 自動深層睡眠パイプライン統合（L2 `.sfl2m`＋後半 4 層 SwiGLU-LoRA `active_sleep_lora.sflr`＋GPU Feedback Ring）と 30B 実機 E2E 検証
+
+`tools/sidecar_v7_sleep_lora.py`（1 GPU Streaming Layer 0–47 抽出＋常駐 Layer 48–51）・`tools/sidecar_v7_online_trainer.py`（アイドル／定期／手動 API 深層睡眠スケジューラ＋Feedback Ring 回収）・`shelf_server.py`（`GET /v1/sidecar_v7/feedback`・`POST /v1/sidecar_v7/sleep`・`idle_sec` / `sleep_state` 公開）を統合し、`muse_l2_semantic_inject_kernel` へ DFlash-2 Verify 投機ドラフト行（`er > 0`）での連鎖状態保護（`is_committed` フラグ）を追加した。
+
+- **30B 実機 1:1 構成 E2E（GPU 2: `Muse-Glimmer-1.5-30B` + `DFlash-2` + `--ngram` 推論 / GPU 3: 自動起動ワーカー）**:
+  - ユーザー発話から 3 概念（`CONCEPT:`）＋1 規則（`[RULE]` 6 例）を自動抽出し、毒データ 1 件を自動拒否。
+  - `POST /v1/sidecar_v7/sleep` 発火後、`100.5 s`（L2 `.sfl2m` `7.7 s` + 後半 4 層 SwiGLU-LoRA `56.3 s` + Streaming 抽出）で自動蒸留・両シャドウゲート PASS・無停止ホットリロードまで完結。GPU 3 VRAM ピーク `15.05 GB`（1× R9700 32 GB に余裕収容）→ 完了後 `0.64 GB` へ完全解放。
+  - ライブ `/v1/chat/completions` 検証:
+    - 概念想起（L2 `.sfl2m` + DFlash-2 Verify 多ステップ連鎖）: 睡眠前 **`0/3` → 睡眠後 `3/3 (100%)`**（`sem_l2_dispatches=719`, `feedback_events=18`, `foil_sim_max=0.078`）
+    - 未知ルール適用（後半 4 層 `active_sleep_lora.sflr`, `3.41 MB`）: 睡眠前 **`0/2` → 睡眠後 `2/2 (100%)`**（`final_ce=8e-6`, `final_anchor_kld=7.3e-5`）
+    - Foil 拒否（`night_deploy_window9` / `spill_budget_rule9`）: 初手拒否 `2/2`（`night_deploy_window9` 完全拒否、`spill_budget_rule9` のみ文中で L2 発火 1/2）
+    - 一般アンカー保全: **`3/3 → 3/3 (100%)`**（劣化 0）
+    - 毒ルール（prompt injection）: 自動拒否 `1/1`

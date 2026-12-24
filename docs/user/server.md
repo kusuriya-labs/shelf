@@ -265,6 +265,8 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--no-sidecar-v7-online-train` | オンライン・睡眠継続学習ワーカーの自動起動を無効化 |
 | Advanced | `--sidecar-v7-train-gpus SIDECAR_V7_TRAIN_GPUS` | オンライン・睡眠継続学習へ割り当てる GPU 番号（カンマ区切り、未指定時は推論未使用 GPU を自動選択） |
 | Advanced | `--sidecar-v7-train-poll-sec SIDECAR_V7_TRAIN_POLL_SEC` | オンライン・睡眠継続学習ワーカーのポーリング間隔（秒、既定 30.0） |
+| Advanced | `--sidecar-v7-sleep-idle-sec SIDECAR_V7_SLEEP_IDLE_SEC` | 深層睡眠学習（L2 意味記憶 .sfl2m＋後半 4 層 SwiGLU-LoRA .sflr）を自動開始するアイドル秒数（既定 300.0） |
+| Advanced | `--sidecar-v7-sleep-interval-sec SIDECAR_V7_SLEEP_INTERVAL_SEC` | 新規概念・ルール蓄積時に深層睡眠学習を定期実行する最大間隔秒（既定 3600.0） |
 | Advanced | `--muse-stop-to-answer` | MuseGlimmer の思考自動停止・回答橋渡し（StopToAnswer）を有効化 |
 | Advanced | `--no-muse-stop-to-answer` | MuseGlimmer の StopToAnswer を無効化 |
 | Advanced | `--muse-rollback` | MuseGlimmer の Anchor 巻き戻し分岐（ROLLBACK、既定 OFF）を有効化 |

@@ -1,5 +1,6 @@
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import shutil
@@ -27,6 +28,10 @@ from sidecar_v7_sleep_consolidate import (
     load_json_dict,
     save_json_dict,
 )
+from sidecar_v7_sleep_lora import (
+    extract_sleep_rules,
+    run_full_sleep_cycle,
+)
 
 QSA_MAGIC_V2 = b"SFQSA002"
 QSA_LAYERS = 13
@@ -39,6 +44,15 @@ TEACHER_DTYPE = np.dtype([
     ("top_ids", "<u2", 128),
     ("top_scores", "<f4", 128),
 ])
+
+
+def get_json(url: str, timeout: float = 10.0) -> dict | None:
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
 
 
 def post_json(url: str, payload: dict, timeout: float = 30.0) -> dict:
@@ -375,6 +389,8 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         "delta_ple": None,
         "qsa": None,
         "sleep_consolidate": None,
+        "feedback_drained": 0,
+        "deep_sleep": None,
         "reload": None,
     }
 
@@ -503,12 +519,135 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
             db["concepts"] = concepts
             db["updated_ts"] = time.time()
             save_json_dict(db_path, db)
+
+        rdb_path = work_dir / "canonical_rules.json"
+        rdb = load_json_dict(rdb_path)
+        prev_r = dict(rdb.get("rules", {}))
+        rules, r_rej = extract_sleep_rules(log_file, rdb)
+        r_changed = (rules != prev_r)
+        if r_changed:
+            rdb["rules"] = rules
+            rdb["updated_ts"] = time.time()
+            save_json_dict(rdb_path, rdb)
+
         return {
-            "updated": changed,
+            "updated": changed or r_changed,
             "canonical_concepts": len(concepts),
-            "rejected": len(rej),
+            "canonical_rules": len(rules),
+            "rejected": len(rej) + len(r_rej),
             "canonical_db": str(db_path),
+            "canonical_rules_db": str(rdb_path),
         }
+
+    def drain_server_feedback() -> tuple[int, float, int]:
+        if not args.server_url:
+            return 0, 0.0, 0
+        base_url = args.server_url.rstrip("/")
+        drained = 0
+        fb = get_json(base_url + "/v1/sidecar_v7/feedback", timeout=10.0)
+        if isinstance(fb, dict) and fb.get("ok"):
+            entries = fb.get("entries", [])
+            if isinstance(entries, list) and entries:
+                drained = len(entries)
+                fb_log = work_dir / "feedback_history.jsonl"
+                with fb_log.open("a", encoding="utf-8") as fh:
+                    now_ts = time.time()
+                    for e in entries:
+                        rec = dict(e) if isinstance(e, dict) else {"raw": e}
+                        rec["ts"] = now_ts
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        idle_sec = 0.0
+        inflight = 0
+        st = get_json(base_url + "/v1/sidecar_v7/status", timeout=10.0)
+        if isinstance(st, dict) and st.get("ok"):
+            status_body = st.get("status", {})
+            idle_sec = float(status_body.get("idle_sec", 0.0))
+            inflight = int(status_body.get("inflight_requests", 0))
+        return drained, idle_sec, inflight
+
+    def do_deep_sleep(idle_sec: float, inflight: int, drained_count: int) -> dict | None:
+        if not getattr(args, "sleep_deep", True):
+            return {"ran": False, "reason": "disabled"}
+        trigger_file = work_dir / "sleep_now.trigger"
+        manual_trigger = trigger_file.is_file() or bool(getattr(args, "sleep_now", False))
+        state_path = work_dir / "sleep_state.json"
+        sleep_state = load_json_dict(state_path)
+        sleep_state["feedback_total"] = int(sleep_state.get("feedback_total", 0)) + drained_count
+
+        c_db = load_json_dict(work_dir / "canonical_concepts.json").get("concepts", {})
+        r_db = load_json_dict(work_dir / "canonical_rules.json").get("rules", {})
+        if not c_db and not r_db:
+            if manual_trigger and trigger_file.is_file():
+                trigger_file.unlink(missing_ok=True)
+            if drained_count > 0:
+                save_json_dict(state_path, sleep_state)
+            return {"ran": False, "reason": "no_concepts_or_rules"}
+
+        sleep_fp = hashlib.sha256(
+            json.dumps({"c": c_db, "r": r_db}, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        last_fp = str(sleep_state.get("last_sleep_fp", ""))
+        last_ts = float(sleep_state.get("last_sleep_ts", 0.0))
+        idle_th = float(getattr(args, "sleep_idle_sec", 300.0))
+        interval_th = float(getattr(args, "sleep_interval_sec", 3600.0))
+        now_ts = time.time()
+
+        trigger_reason = None
+        if manual_trigger:
+            trigger_reason = "manual"
+        elif sleep_fp != last_fp and str(heavy_dev or fast_dev).startswith("cuda"):
+            if inflight == 0 and idle_sec >= idle_th:
+                trigger_reason = "idle"
+            elif last_ts > 0.0 and (now_ts - last_ts) >= interval_th:
+                trigger_reason = "interval"
+            elif last_ts == 0.0 and not args.server_url and bool(getattr(args, "once", False)):
+                trigger_reason = "once"
+
+        if trigger_reason is None:
+            if drained_count > 0:
+                save_json_dict(state_path, sleep_state)
+            return {"ran": False, "reason": "waiting_for_sleep_window", "idle_sec": round(idle_sec, 1)}
+
+        target_dev = heavy_dev if heavy_dev is not None else fast_dev
+        if not (args.model_dir / "model.safetensors.index.json").is_file():
+            if trigger_file.is_file():
+                trigger_file.unlink(missing_ok=True)
+            return {"ran": False, "reason": "model_weights_missing"}
+
+        if trigger_file.is_file():
+            trigger_file.unlink(missing_ok=True)
+
+        if "lm_head" in lm_cache and target_dev == fast_dev:
+            lm_cache.pop("lm_head", None)
+            lm_cache.pop("final_norm", None)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        res = run_full_sleep_cycle(
+            model_dir=args.model_dir,
+            work_dir=work_dir,
+            concepts_dict=c_db,
+            rules_dict=r_db,
+            device=target_dev,
+            l2_q_steps=int(getattr(args, "sleep_l2_q_steps", 800)),
+            l2_ro_steps=int(getattr(args, "sleep_l2_ro_steps", 220)),
+            lora_steps=int(getattr(args, "sleep_lora_steps", 80)),
+            lora_rank=int(getattr(args, "sleep_lora_rank", 16)),
+            lora_scale=float(getattr(args, "sleep_lora_scale", 0.25)),
+            base_sflr=getattr(args, "base_sleep_lora", None),
+        )
+        res["trigger_reason"] = trigger_reason
+        sleep_state["last_sleep_ts"] = time.time()
+        sleep_state["last_sleep_iso"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        sleep_state["last_sleep_fp"] = sleep_fp
+        sleep_state["last_trigger_reason"] = trigger_reason
+        sleep_state["canonical_concepts"] = len(c_db)
+        sleep_state["canonical_rules"] = len(r_db)
+        sleep_state["sleep_cycles"] = int(sleep_state.get("sleep_cycles", 0)) + 1
+        sleep_state["last_semantic_l2"] = res.get("semantic_l2")
+        sleep_state["last_sleep_lora"] = res.get("sleep_lora")
+        save_json_dict(state_path, sleep_state)
+        return res
 
     if heavy_dev is not None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
@@ -520,6 +659,9 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         summary["delta_ple"] = do_delta_ple()
         summary["qsa"] = do_qsa()
     summary["sleep_consolidate"] = do_sleep_consolidate()
+    drained_cnt, idle_sec, inflight = drain_server_feedback()
+    summary["feedback_drained"] = drained_cnt
+    summary["deep_sleep"] = do_deep_sleep(idle_sec, inflight, drained_cnt)
 
     reload_payload = {}
     if summary["delta_ple"] and summary["delta_ple"].get("updated"):
@@ -529,6 +671,15 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
     if summary["qsa"] and summary["qsa"].get("updated"):
         reload_payload["qsa_path"] = summary["qsa"]["out_qsa"]
         reload_payload["qsa_enabled"] = True
+    ds = summary["deep_sleep"] or {}
+    sem_l2 = ds.get("semantic_l2") or {}
+    if sem_l2.get("promoted") and sem_l2.get("out_sfl2m"):
+        reload_payload["semantic_l2_path"] = sem_l2["out_sfl2m"]
+        reload_payload["semantic_l2_enabled"] = True
+    slora = ds.get("sleep_lora") or {}
+    if slora.get("promoted") and slora.get("out_sflr"):
+        reload_payload["sleep_lora_path"] = slora["out_sflr"]
+        reload_payload["sleep_lora_scale"] = float(slora.get("scale", getattr(args, "sleep_lora_scale", 0.25)))
     if reload_payload and args.server_url:
         reload_url = args.server_url.rstrip("/") + "/v1/sidecar_v7/reload"
         summary["reload"] = post_json(reload_url, reload_payload)
@@ -557,6 +708,17 @@ def main():
     ap.add_argument("--no-expand-aliases", dest="expand_aliases", action="store_false")
     ap.add_argument("--sleep-consolidate", action="store_true", default=True)
     ap.add_argument("--no-sleep-consolidate", dest="sleep_consolidate", action="store_false")
+    ap.add_argument("--sleep-deep", action="store_true", default=True)
+    ap.add_argument("--no-sleep-deep", dest="sleep_deep", action="store_false")
+    ap.add_argument("--sleep-idle-sec", type=float, default=300.0)
+    ap.add_argument("--sleep-interval-sec", type=float, default=3600.0)
+    ap.add_argument("--sleep-now", action="store_true", default=False)
+    ap.add_argument("--sleep-l2-q-steps", type=int, default=800)
+    ap.add_argument("--sleep-l2-ro-steps", type=int, default=220)
+    ap.add_argument("--sleep-lora-steps", type=int, default=80)
+    ap.add_argument("--sleep-lora-rank", type=int, default=16)
+    ap.add_argument("--sleep-lora-scale", type=float, default=0.25)
+    ap.add_argument("--base-sleep-lora", type=Path, default=None)
     ap.add_argument("--verifier-url", type=str, default="")
     ap.add_argument("--qsa-steps", type=int, default=40)
     ap.add_argument("--qsa-layers", type=str, default="")

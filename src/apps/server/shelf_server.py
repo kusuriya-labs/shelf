@@ -1035,18 +1035,61 @@ async def handle_sidecar_v7_status(request: web.Request) -> web.Response:
             out["ple"] = await compute.sidecar_v7("ple_stats")
         except Exception as exc:
             out["ple_error"] = str(exc)
+    last_act = float(request.app.get("last_activity_ts", time.monotonic()))
+    out["idle_sec"] = round(max(0.0, time.monotonic() - last_act), 2)
+    out["inflight_requests"] = int(request.app.get("inflight_requests", 0))
     trainer_info = request.app.get("sidecar_v7_trainer_info")
     if trainer_info is not None:
         proc = trainer_info.get("process")
+        work_dir = trainer_info.get("work_dir")
+        sleep_state = None
+        if work_dir:
+            sp = Path(work_dir) / "sleep_state.json"
+            if sp.is_file():
+                try:
+                    sleep_state = json.loads(sp.read_text(encoding="utf-8"))
+                except Exception:
+                    sleep_state = None
         out["online_trainer"] = {
             "enabled": bool(trainer_info.get("enabled", False)),
             "running": bool(proc is not None and proc.poll() is None),
             "pid": proc.pid if (proc is not None and proc.poll() is None) else None,
             "train_gpus": trainer_info.get("train_gpus", []),
             "telemetry_dir": trainer_info.get("telemetry_dir"),
-            "work_dir": trainer_info.get("work_dir"),
+            "work_dir": work_dir,
+            "sleep_state": sleep_state,
         }
     return web.json_response({"ok": True, "status": out})
+
+
+async def handle_sidecar_v7_feedback(request: web.Request) -> web.Response:
+    compute = request.app["compute"]
+    if not hasattr(compute, "sidecar_v7"):
+        return web.json_response({"ok": False, "error": "sidecar_v7 unavailable"}, status=501)
+    try:
+        res = await compute.sidecar_v7("ple_feedback")
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+    return web.json_response({"ok": True, "entries": res.get("entries", [])})
+
+
+async def handle_sidecar_v7_sleep(request: web.Request) -> web.Response:
+    trainer_info = request.app.get("sidecar_v7_trainer_info")
+    work_dir = trainer_info.get("work_dir") if isinstance(trainer_info, dict) else None
+    if not work_dir:
+        return web.json_response({"ok": False, "error": "sidecar_v7 work_dir not configured"}, status=400)
+    reason = "manual_api"
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("reason"):
+            reason = str(body["reason"])
+    except Exception:
+        pass
+    wd = Path(work_dir)
+    wd.mkdir(parents=True, exist_ok=True)
+    trig = wd / "sleep_now.trigger"
+    trig.write_text(json.dumps({"reason": reason, "ts": time.time()}), encoding="utf-8")
+    return web.json_response({"ok": True, "triggered": True, "trigger_file": str(trig), "reason": reason})
 
 
 async def handle_sidecar_v7_reload(request: web.Request) -> web.Response:
@@ -1162,11 +1205,29 @@ def create_app(service: ChatService, compute,
                systemone_service: SystemOneService | None = None,
                *,
                api_key: str | None = None) -> web.Application:
-    middlewares = [make_api_key_middleware(api_key)] if api_key is not None else []
+    @web.middleware
+    async def activity_middleware(request: web.Request, handler):
+        path = request.path
+        tracked = path in ("/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone")
+        if tracked:
+            request.app["inflight_requests"] = int(request.app.get("inflight_requests", 0)) + 1
+            request.app["last_activity_ts"] = time.monotonic()
+        try:
+            return await handler(request)
+        finally:
+            if tracked:
+                request.app["inflight_requests"] = max(0, int(request.app.get("inflight_requests", 1)) - 1)
+                request.app["last_activity_ts"] = time.monotonic()
+
+    middlewares = [activity_middleware]
+    if api_key is not None:
+        middlewares.append(make_api_key_middleware(api_key))
     app = web.Application(
         client_max_size=_MAX_BODY_BYTES,
         middlewares=middlewares,
     )
+    app["last_activity_ts"] = time.monotonic()
+    app["inflight_requests"] = 0
 
     if systemone_service is None:
         systemone_service = SystemOneService(
@@ -1191,6 +1252,8 @@ def create_app(service: ChatService, compute,
     app.router.add_post("/v1/messages", handle_messages)
     app.router.add_post("/v1/systemone", handle_systemone)
     app.router.add_get("/v1/sidecar_v7/status", handle_sidecar_v7_status)
+    app.router.add_get("/v1/sidecar_v7/feedback", handle_sidecar_v7_feedback)
+    app.router.add_post("/v1/sidecar_v7/sleep", handle_sidecar_v7_sleep)
     app.router.add_post("/v1/sidecar_v7/reload", handle_sidecar_v7_reload)
     app.router.add_route("*", "/{tail:.*}", handle_not_found)
 
@@ -1556,6 +1619,10 @@ def build_server_parser(basic_only: bool = False):
                         help="オンライン・睡眠継続学習へ割り当てる GPU 番号（カンマ区切り、未指定時は推論未使用 GPU を自動選択）")
     parser.add_argument("--sidecar-v7-train-poll-sec", type=float, default=30.0,
                         help="オンライン・睡眠継続学習ワーカーのポーリング間隔（秒、既定 30.0）")
+    parser.add_argument("--sidecar-v7-sleep-idle-sec", type=float, default=300.0,
+                        help="深層睡眠学習（L2 意味記憶 .sfl2m＋後半 4 層 SwiGLU-LoRA .sflr）を自動開始するアイドル秒数（既定 300.0）")
+    parser.add_argument("--sidecar-v7-sleep-interval-sec", type=float, default=3600.0,
+                        help="新規概念・ルール蓄積時に深層睡眠学習を定期実行する最大間隔秒（既定 3600.0）")
     parser.add_argument("--muse-stop-to-answer", action="store_true", default=None,
                         help="MuseGlimmer の思考自動停止・回答橋渡し（StopToAnswer）を有効化")
     parser.add_argument("--no-muse-stop-to-answer", dest="muse_stop_to_answer", action="store_false",
@@ -1749,7 +1816,7 @@ def resolve_muse_sidecar_v7_defaults(
         else:
             sleep_lora_path = _discover_sidecar_file(
                 search_dirs,
-                ("muse_30b_l2_swiglu_lora_4layer.sflr", "sleep_lora.sflr"),
+                ("active_sleep_lora.sflr", "muse_30b_l2_swiglu_lora_4layer.sflr", "sleep_lora.sflr"),
                 ("*sleep*.sflr", "*swiglu*.sflr"),
                 exclude_substrings=("loop", ".bak_"),
             )
@@ -2744,11 +2811,15 @@ async def _serve(opts) -> int:
                 "--train-gpus", ",".join(str(g) for g in sv7_defaults["train_gpus"]),
                 "--server-url", f"http://{loopback_host}:{opts.port}",
                 "--poll-sec", str(float(getattr(opts, "sidecar_v7_train_poll_sec", 30.0))),
+                "--sleep-idle-sec", str(float(getattr(opts, "sidecar_v7_sleep_idle_sec", 300.0))),
+                "--sleep-interval-sec", str(float(getattr(opts, "sidecar_v7_sleep_interval_sec", 3600.0))),
             ]
             if resolved_delta_ple_path:
                 trainer_cmd.extend(["--base-sfdple", str(resolved_delta_ple_path)])
             if resolved_qsa_path:
                 trainer_cmd.extend(["--base-sfqsa", str(resolved_qsa_path)])
+            if resolved_sleep_lora_path:
+                trainer_cmd.extend(["--base-sleep-lora", str(resolved_sleep_lora_path)])
             try:
                 Path(resolved_telemetry_dir).mkdir(parents=True, exist_ok=True)
                 Path(sv7_defaults["work_dir"]).mkdir(parents=True, exist_ok=True)

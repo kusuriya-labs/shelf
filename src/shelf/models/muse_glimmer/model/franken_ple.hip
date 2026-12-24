@@ -486,7 +486,9 @@ void muse_l2_semantic_inject_kernel(
     __shared__ std::uint32_t s_c1;
 
     if (tid == 0u) {
-        if (reset_state != 0u) {
+        const bool do_reset = (reset_state & 1u) != 0u;
+        const bool is_committed = (reset_state & 2u) != 0u;
+        if (do_reset) {
             sem_state[0] = -1;
             sem_state[1] = 0;
             sem_state[2] = -1;
@@ -499,30 +501,35 @@ void muse_l2_semantic_inject_kernel(
         const std::int32_t done_e = sem_state[2];
         if (act_e >= 0 && static_cast<std::uint32_t>(act_e) < num_entries) {
             const std::uint32_t ns = num_steps_arr[act_e];
+            std::int32_t matched_k = -1;
             if (act_st > 0 && static_cast<std::uint32_t>(act_st) < ns) {
-                const std::int32_t exp_tok =
-                    step_toks[static_cast<std::size_t>(act_e) * max_steps + static_cast<std::uint32_t>(act_st - 1)];
-                if (exp_tok == last_tok_id) {
-                    s_chosen_e = act_e;
-                    s_chosen_step = static_cast<std::uint32_t>(act_st);
-                    if (static_cast<std::uint32_t>(act_st + 1) >= ns) {
+                const std::uint32_t start_k = static_cast<std::uint32_t>(act_st - 1);
+                for (std::uint32_t k = start_k; k + 1u < ns; ++k) {
+                    if (step_toks[static_cast<std::size_t>(act_e) * max_steps + k] == last_tok_id) {
+                        matched_k = static_cast<std::int32_t>(k);
+                        break;
+                    }
+                }
+            }
+            if (matched_k >= 0) {
+                const std::uint32_t next_s = static_cast<std::uint32_t>(matched_k + 1);
+                s_chosen_e = act_e;
+                s_chosen_step = next_s;
+                if (is_committed) {
+                    if (next_s + 1u >= ns) {
                         sem_state[0] = -1;
                         sem_state[1] = 0;
                         sem_state[2] = act_e;
                     } else {
-                        sem_state[1] = act_st + 1;
+                        sem_state[1] = static_cast<std::int32_t>(next_s + 1u);
                     }
-                } else {
-                    sem_state[0] = -1;
-                    sem_state[1] = 0;
-                    sem_state[2] = act_e;
                 }
-            } else {
+            } else if (is_committed) {
                 sem_state[0] = -1;
                 sem_state[1] = 0;
                 sem_state[2] = act_e;
             }
-        } else if (done_e < 0) {
+        } else if (done_e < 0 && is_committed) {
             s_need_search = 1;
         }
     }
@@ -3965,7 +3972,8 @@ Status FrankenPleRuntime::apply_readout_injection(
                     const std::uint32_t rpos = (sem_ss.seq_len > back) ? (sem_ss.seq_len - back) : 0u;
                     const std::uint32_t target_row =
                         (rows >= sem_eval_rows) ? (rows - sem_eval_rows + er) : last_row;
-                    const std::uint32_t do_reset = ds.sem_reset_pending ? 1u : 0u;
+                    const std::uint32_t do_reset =
+                        (ds.sem_reset_pending ? 1u : 0u) | ((er == 0u) ? 2u : 0u);
                     ds.sem_reset_pending = false;
                     muse_l2_semantic_inject_kernel<<<dim3(1u), dim3(256u), 0u, stream>>>(
                         hidden_device,

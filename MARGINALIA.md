@@ -17,7 +17,7 @@
 | 外付け長期記憶 | L2 後半 4 層 SwiGLU-LoRA（`*sleep*` / `*swiglu*.sflr`） | **ON** | `--no-sidecar-v7-sleep-lora` / `SHELF_SIDECAR_V7_SLEEP_LORA=0` |
 | 外付け長期記憶 | 浅層 Mip0/Mip1 PLE（`SFMP0001`、Layer 1–4 `conv1d`＋文脈ゲート） | **ON** | `--no-sidecar-v7-shallow-ple` / `SHELF_SIDECAR_V7_SHALLOW_PLE=0` |
 | 継続学習 | テレメトリ書出し（非ストリーム／ストリーム両対応） | **ON** | `--no-sidecar-v7-telemetry` / `SHELF_SIDECAR_V7_TELEMETRY=0` |
-| 継続学習 | オンライン差分蒸留＋安全エイリアス展開＋睡眠概念統合ワーカー | **ON** | `--no-sidecar-v7-online-train` / `SHELF_SIDECAR_V7_ONLINE_TRAIN=0` |
+| 継続学習 | オンライン差分蒸留＋安全エイリアス展開＋自動深層睡眠学習（L2 `.sfl2m`＋後半 4 層 SwiGLU-LoRA `active_sleep_lora.sflr`） | **ON** | `--no-sidecar-v7-online-train` / `SHELF_SIDECAR_V7_ONLINE_TRAIN=0` |
 | 実験枠 | 神経修飾（`.sfsv6`）・分散 Loop-LoRA・`ROLLBACK`・DFlash-2 LoRA（D1）・DStreamer（D2）・Qwen4 ドナー PLE | OFF | 明示フラグ指定時のみ有効 |
 
 ---
@@ -140,8 +140,12 @@ tail -f models/kusuriya-labs/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw/.shelf_sidecar/
 └── work/
     ├── active_online.sfdple      # 自動生成・更新される L1 記憶（4 項目シャドウゲート通過版）
     ├── active_online.sfqsa       # オンライン自己修復された QSA v2
-    ├── active_mip2_l2.sfl2m      # 睡眠 Mipmap 統合された L2 意味記憶
+    ├── active_mip2_l2.sfl2m      # 深層睡眠で自動統合・ホットリロードされる L2 意味記憶
+    ├── active_sleep_lora.sflr    # 深層睡眠で自動蒸留・ホットリロードされる後半 4 層 SwiGLU-LoRA
     ├── canonical_concepts.json   # 睡眠概念統合の正規化データベース
+    ├── canonical_rules.json      # 睡眠ルール蒸留（[RULE]/[POLICY]/[STYLE]/[PROCEDURE]）データベース
+    ├── sleep_state.json          # 深層睡眠サイクルの実行履歴・ゲート評価結果
+    ├── feedback_history.jsonl    # GPU Feedback Ring 回収履歴
     ├── staging_queue.json        # 既存仕様上書きの 2 段階確認隔離キュー
     └── online_trainer.log        # 裏学習ワーカーログ
 ```
@@ -152,6 +156,16 @@ tail -f models/kusuriya-labs/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw/.shelf_sidecar/
 
 - **保存先を変更する**: `--sidecar-v7-data-dir /var/lib/shelf_sidecar`
 - **継続学習のポーリング間隔を変える**: `--sidecar-v7-train-poll-sec 60`（既定 `30.0` 秒）
+- **深層睡眠の自動開始条件を変える**: `--sidecar-v7-sleep-idle-sec 300`（アイドル秒数、既定 `300.0` 秒）・`--sidecar-v7-sleep-interval-sec 3600`（定期実行最大間隔、既定 `3600.0` 秒）
+- **深層睡眠を即時手動トリガーする**:
+
+```bash
+curl -s -X POST http://127.0.0.1:8123/v1/sidecar_v7/sleep \
+  -H 'Content-Type: application/json' \
+  -d '{"reason": "manual"}' | jq
+```
+
+- **GPU Feedback Ring を回収確認する**: `curl -s http://127.0.0.1:8123/v1/sidecar_v7/feedback | jq`
 - **学習 GPU を明示指定する**: `--sidecar-v7-train-gpus 2,3`
 - **裏学習ワーカーだけ止める（テレメトリは残す）**: `--no-sidecar-v7-online-train`
 - **QSA v2 の Sparse Prefill だけ止める**: `--no-sidecar-v7-qsa-sparse-prefill`
