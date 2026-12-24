@@ -15,7 +15,10 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sidecar_v7_sleep_distill import (
-    extract_facts_from_jsonl,
+    DEFAULT_NUM_SLOTS_V2,
+    DEFAULT_RANK_V2,
+    DEFAULT_WAY_COUNT_V2,
+    extract_fact_records_from_jsonl,
     incremental_sleep_distill,
     load_exl3_lm_head,
 )
@@ -341,6 +344,20 @@ def online_qsa_self_heal(
     }
 
 
+def evaluate_delta_shadow_gate(res: dict, max_loss: float = 0.05, max_replay_mse: float = 0.01) -> tuple[bool, list[str]]:
+    failed = []
+    if float(res.get("final_loss", 999.0)) >= max_loss:
+        failed.append(f"loss_high:{res.get('final_loss')}")
+    if float(res.get("final_replay_rel_mse", 999.0)) >= max_replay_mse:
+        failed.append(f"replay_mse_high:{res.get('final_replay_rel_mse')}")
+    safety = res.get("safety_audit", {})
+    if int(safety.get("foil_collisions", 0)) > 0:
+        failed.append(f"foil_collisions:{safety.get('foil_collisions')}")
+    if int(safety.get("anchor_triggers", 0)) > 0:
+        failed.append(f"anchor_triggers:{safety.get('anchor_triggers')}")
+    return len(failed) == 0, failed
+
+
 def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dict:
     tel_dir = args.telemetry_dir
     work_dir = args.work_dir
@@ -359,21 +376,26 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         log_file = tel_dir / "dialog_events.jsonl"
         if not log_file.exists():
             return {"updated": False, "reason": "no_dialog_events"}
-        facts = extract_facts_from_jsonl(log_file)
-        if not facts:
-            return {"updated": False, "reason": "no_extractable_facts"}
+        recs, rej = extract_fact_records_from_jsonl(log_file)
+        if not recs:
+            return {
+                "updated": False,
+                "reason": "no_approved_facts",
+                "rejected_facts": len(rej),
+                "rejected_details": rej[:20],
+            }
         if "lm_head" not in lm_cache:
             lm_head, final_norm = load_exl3_lm_head(args.model_dir, torch.device(fast_dev))
             lm_cache["lm_head"] = lm_head
             lm_cache["final_norm"] = final_norm
-        out_dp = work_dir / "active_online.sfdple"
-        base_dp = out_dp if out_dp.exists() else args.base_sfdple
-        if base_dp is not None and base_dp.exists():
-            shutil.copy2(base_dp, work_dir / f"delta_ple.bak_{int(time.time())}.sfdple")
+        active_dp = work_dir / "active_online.sfdple"
+        cand_dp = work_dir / "candidate_online.sfdple"
+        base_dp = active_dp if active_dp.exists() else args.base_sfdple
+        staging_q = work_dir / "staging_queue.json"
         res = incremental_sleep_distill(
             args.model_dir,
             log_file,
-            out_dp,
+            cand_dp,
             base_dp,
             device=fast_dev,
             steps=args.delta_steps,
@@ -381,10 +403,37 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
             max_active_slots=args.max_active_slots,
             cached_lm_head=lm_cache["lm_head"],
             cached_final_norm=lm_cache["final_norm"],
+            fmt=args.delta_format,
+            num_slots=args.delta_num_slots,
+            rank=args.delta_rank,
+            way_count=args.delta_way_count,
+            gate_bank_path=args.gate_bank,
+            expand_aliases=args.expand_aliases,
+            staging_queue_path=staging_q,
+            verifier_url=args.verifier_url,
         )
-        gate_ok = (res["final_loss"] < 0.05) and (res["final_replay_rel_mse"] < 0.01)
+        if res.get("no_approved_updates"):
+            res["shadow_gate_ok"] = True
+            res["updated"] = False
+            res["reason"] = "quarantined_or_no_updates"
+            return res
+        gate_ok, failed_checks = evaluate_delta_shadow_gate(res)
         res["shadow_gate_ok"] = gate_ok
-        res["updated"] = gate_ok
+        res["shadow_gate_failed"] = failed_checks
+        if gate_ok:
+            if active_dp.exists():
+                shutil.copy2(active_dp, work_dir / f"delta_ple.bak_{int(time.time())}.sfdple")
+            cand_dp.replace(active_dp)
+            cand_mf = Path(str(cand_dp) + ".manifest.json")
+            if cand_mf.exists():
+                cand_mf.replace(Path(str(active_dp) + ".manifest.json"))
+            res["out_sfdple"] = str(active_dp)
+            res["updated"] = True
+        else:
+            if cand_dp.exists():
+                cand_dp.unlink()
+            res["updated"] = False
+            res["reason"] = "shadow_gate_rejected"
         return res
 
     def do_qsa():
@@ -440,7 +489,14 @@ def main():
     ap.add_argument("--qsa-anchor-val-dir", type=Path, default=None)
     ap.add_argument("--delta-steps", type=int, default=160)
     ap.add_argument("--delta-alpha", type=float, default=2.5)
-    ap.add_argument("--max-active-slots", type=int, default=12288)
+    ap.add_argument("--max-active-slots", type=int, default=100000)
+    ap.add_argument("--delta-format", type=str, choices=("v1", "v2"), default="v2")
+    ap.add_argument("--delta-num-slots", type=int, default=DEFAULT_NUM_SLOTS_V2)
+    ap.add_argument("--delta-rank", type=int, default=DEFAULT_RANK_V2)
+    ap.add_argument("--delta-way-count", type=int, default=DEFAULT_WAY_COUNT_V2)
+    ap.add_argument("--gate-bank", type=Path, default=None)
+    ap.add_argument("--expand-aliases", action="store_true")
+    ap.add_argument("--verifier-url", type=str, default="")
     ap.add_argument("--qsa-steps", type=int, default=40)
     ap.add_argument("--qsa-layers", type=str, default="")
     ap.add_argument("--once", action="store_true")

@@ -20,6 +20,10 @@ inline constexpr std::uint32_t kFrankenPleDim = 2048u;
 inline constexpr std::uint32_t kFrankenHiddenDim = 6656u;
 inline constexpr std::uint32_t kFrankenGateRank = 64u;
 inline constexpr std::uint32_t kDeltaPleRank = 64u;
+inline constexpr std::uint32_t kDeltaPleMaxRank = 512u;
+inline constexpr std::uint32_t kDeltaPleMaxGateDim = 64u;
+inline constexpr std::uint32_t kDeltaPleMaxAttrCands = 4u;
+inline constexpr std::uint32_t kDeltaPleRecentEntCap = 16u;
 inline constexpr std::uint32_t kDeltaPleMaxSlots = 65536u;
 
 enum class FrankenPleMode : std::uint8_t {
@@ -124,6 +128,11 @@ public:
     bool has_staged_step(int device_id) const noexcept;
     bool has_prepared_step(int device_id) const noexcept;
     void clear_staged_step(int device_id) noexcept;
+    std::uint64_t delta_num_slots() const noexcept;
+    std::uint32_t delta_rank() const noexcept;
+    std::uint32_t delta_gate_dim() const noexcept;
+    std::uint32_t delta_way_count() const noexcept;
+    bool delta_is_mmap() const noexcept;
 
     static std::uint32_t primary_chain_rows(
         const std::uint32_t* h_rope_positions,
@@ -152,13 +161,25 @@ private:
         std::uint64_t sig = 0u;
         std::uint32_t pos = 0u;
     };
+    struct RecentEnt {
+        std::uint64_t sig = 0u;
+        std::uint32_t pos = 0u;
+    };
     struct DeltaDeviceState {
         bf16_t* d_delta_w_out = nullptr;
+        std::size_t d_delta_w_out_elems = 0u;
+        bf16_t* d_delta_w_gate = nullptr;
+        std::size_t d_delta_w_gate_elems = 0u;
         float* d_delta_vec = nullptr;
+        float* d_delta_key = nullptr;
+        std::uint32_t* d_delta_meta = nullptr;
         std::vector<std::int32_t> tok_history;
         std::vector<CompletedEnt> completed_ents;
+        std::vector<RecentEnt> recent_ents;
         std::uint32_t seq_len = 0u;
-        std::array<float, static_cast<std::size_t>(kMaxVerifyRows) * kDeltaPleRank> h_delta_stage{};
+        std::vector<float> h_delta_stage;
+        std::vector<float> h_delta_key_stage;
+        std::array<std::uint32_t, static_cast<std::size_t>(kMaxVerifyRows) * 2u> h_delta_meta{};
         std::uint32_t staged_hit_mask = 0u;
         std::uint32_t staged_eval_rows = 0u;
         std::uint32_t staged_total_rows = 0u;
@@ -168,7 +189,9 @@ private:
     };
 
     void update_active_locked();
+    void close_delta_mmap_locked() noexcept;
     Status ensure_delta_device_locked(int device_id);
+    bool delta_loaded_locked() const noexcept;
     void sync_tokens_for_step_locked(
         int device_id,
         const std::int32_t* h_toks,
@@ -210,6 +233,17 @@ private:
 
     std::vector<DeltaPleSlot> host_delta_slots_;
     std::vector<bf16_t> host_delta_w_out_;
+    std::vector<bf16_t> host_delta_w_gate_;
+    void* delta_mmap_ptr_ = nullptr;
+    std::size_t delta_mmap_size_ = 0u;
+    const std::uint8_t* delta_table_bytes_ = nullptr;
+    std::uint64_t delta_num_slots_ = 0u;
+    std::uint32_t delta_rank_ = kDeltaPleRank;
+    std::uint32_t delta_gate_dim_ = 0u;
+    std::uint32_t delta_way_count_ = 1u;
+    std::uint32_t delta_slot_stride_ = 0u;
+    float delta_gate_tau_ = 0.45f;
+    bool delta_is_v2_ = false;
     std::array<DeltaDeviceState, kMaxDevices> delta_devs_{};
 };
 

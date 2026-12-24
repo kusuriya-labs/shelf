@@ -79,6 +79,81 @@ bool write_synthetic_sfdple(const std::string& path, const std::int32_t ent[2], 
     return static_cast<bool>(ofs);
 }
 
+struct TestSfdpleV2Header {
+    char magic[8];
+    std::uint32_t version;
+    std::uint32_t rank;
+    std::uint32_t hidden_size;
+    std::uint32_t gate_dim;
+    std::uint32_t way_count;
+    float default_alpha;
+    std::uint64_t num_slots;
+    float gate_tau;
+    std::uint32_t flags;
+    std::uint64_t table_offset;
+    std::uint32_t reserved[2];
+};
+
+bool write_synthetic_sfdple_v2(
+    const std::string& path,
+    std::uint64_t num_slots,
+    const std::int32_t ent[2],
+    const std::int32_t ent_col[2]) {
+    constexpr std::uint32_t kRank = 256u;
+    constexpr std::uint32_t kGate = 64u;
+    constexpr std::uint32_t kWays = 4u;
+    constexpr std::uint32_t kStride = ((16u + kRank + kGate + 7u) & ~7u);
+    const std::size_t w_bytes = static_cast<std::size_t>(shelf::muse_glimmer::kFrankenHiddenDim) * kRank * sizeof(shelf::bf16_t);
+    const std::size_t g_bytes = static_cast<std::size_t>(kGate) * shelf::muse_glimmer::kFrankenHiddenDim * sizeof(shelf::bf16_t);
+    const std::uint64_t tbl_off = ((sizeof(TestSfdpleV2Header) + w_bytes + g_bytes + 63u) & ~std::uint64_t{63u});
+
+    TestSfdpleV2Header hdr{};
+    std::memcpy(hdr.magic, "SFDPLE02", 8u);
+    hdr.version = 2u;
+    hdr.rank = kRank;
+    hdr.hidden_size = shelf::muse_glimmer::kFrankenHiddenDim;
+    hdr.gate_dim = kGate;
+    hdr.way_count = kWays;
+    hdr.default_alpha = 2.5f;
+    hdr.num_slots = num_slots;
+    hdr.gate_tau = 0.45f;
+    hdr.flags = 1u;
+    hdr.table_offset = tbl_off;
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    std::vector<char> zeros(tbl_off - sizeof(hdr), 0);
+    ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    const std::uint64_t tbl_bytes = num_slots * kStride;
+    ofs.seekp(static_cast<std::streamoff>(tbl_off + tbl_bytes - 1u));
+    const char z = 0;
+    ofs.write(&z, 1);
+
+    const std::uint64_t n_buckets = num_slots / kWays;
+    auto write_slot = [&](std::uint64_t slot_idx, std::uint64_t sig, float vsc, float gsc, std::int8_t v0, std::int8_t k0) {
+        std::vector<char> rec(kStride, 0);
+        std::memcpy(rec.data(), &sig, sizeof(sig));
+        std::memcpy(rec.data() + 8u, &vsc, sizeof(vsc));
+        std::memcpy(rec.data() + 12u, &gsc, sizeof(gsc));
+        rec[16u] = static_cast<char>(v0);
+        rec[16u + kRank] = static_cast<char>(k0);
+        ofs.seekp(static_cast<std::streamoff>(tbl_off + slot_idx * kStride));
+        ofs.write(rec.data(), static_cast<std::streamsize>(rec.size()));
+    };
+
+    const std::uint64_t ent_sig = test_hash_ngram(ent, 2u);
+    const std::uint64_t b0 = (ent_sig % n_buckets) * kWays;
+    write_slot(b0 + 0u, ent_sig, 0.5f, 0.5f, 4, 100);
+    write_slot(b0 + 1u, ent_sig, 0.5f, 0.5f, 8, -100);
+    write_slot(b0 + 2u, ent_sig, 0.5f, 0.5f, 12, 50);
+
+    const std::uint64_t col_sig = test_hash_ngram(ent_col, 2u);
+    const std::uint64_t bc = (col_sig % n_buckets) * kWays;
+    write_slot(bc + 3u, col_sig, 0.5f, 0.0f, 6, 0);
+    return static_cast<bool>(ofs);
+}
+
 }
 
 int main() {
@@ -200,6 +275,62 @@ int main() {
         const std::int32_t cached_tail[1] = {40};
         if (!rt.prepare_host_step_for_test(0, cached_tail, 1u, 5u, 1u, 1u, nullptr, false, false)) {
             return fail("prefix-cache hit tail must preserve seeded entity hit");
+        }
+        rt.clear_staged_step(0);
+    }
+
+    {
+        const std::string v2_path =
+            "/tmp/test_franken_ple_v2_" + std::to_string(static_cast<long>(getpid())) + ".sfdple";
+        const std::int32_t ent[2] = {8101, 8102};
+        const std::int32_t ent_col[2] = {8201, 8202};
+        constexpr std::uint64_t kBigSlots = 1048576u;
+        if (!write_synthetic_sfdple_v2(v2_path, kBigSlots, ent, ent_col)) {
+            return fail("failed to write synthetic SFDPLE02");
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        auto lst = rt.load_delta_ple_file(v2_path, -1);
+        const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::filesystem::remove(v2_path);
+        if (!lst.ok()) return fail("load_delta_ple_file SFDPLE02 failed");
+        if (!rt.delta_is_mmap() || rt.delta_num_slots() != kBigSlots ||
+            rt.delta_rank() != 256u || rt.delta_gate_dim() != 64u || rt.delta_way_count() != 4u) {
+            return fail("SFDPLE02 metadata mismatch");
+        }
+        if (dt_ms > 500) {
+            return fail("1M-slot SFDPLE02 mmap load exceeded 500ms");
+        }
+
+        rt.reset_sequence();
+        const std::int32_t e_toks[4] = {8101, 8102, 50, 51};
+        if (!rt.prepare_host_step_for_test(0, e_toks, 4u, 0u, 4u, 1u, nullptr, false, false)) {
+            return fail("SFDPLE02 multi-attribute entity must hit");
+        }
+        rt.clear_staged_step(0);
+
+        std::vector<std::int32_t> filler(40u, 333);
+        rt.sync_tokens_for_step(0, filler.data(), 40u, 4u);
+        const std::int32_t pronoun_q[2] = {600, 601};
+        if (!rt.prepare_host_step_for_test(0, pronoun_q, 2u, 44u, 2u, 1u, nullptr, false, false)) {
+            return fail("SFDPLE02 session entity cache must keep gated entity active beyond 32-token window");
+        }
+        rt.clear_staged_step(0);
+
+        const std::int32_t col_toks[4] = {8201, 8202, 70, 71};
+        if (!rt.prepare_host_step_for_test(0, col_toks, 4u, 46u, 4u, 1u, nullptr, false, false)) {
+            return fail("SFDPLE02 way-3 slot must hit");
+        }
+        rt.clear_staged_step(0);
+
+        rt.reset_sequence();
+        std::vector<std::int32_t> long_prompt(64u, 444);
+        long_prompt[2] = 8101;
+        long_prompt[3] = 8102;
+        rt.seed_prompt_tokens(long_prompt.data(), static_cast<std::uint32_t>(long_prompt.size()));
+        const std::int32_t follow_tok[1] = {444};
+        if (!rt.prepare_host_step_for_test(0, follow_tok, 1u, 63u, 1u, 1u, nullptr, false, false)) {
+            return fail("seed_prompt_tokens must populate recent_ents beyond 32-token window");
         }
         rt.clear_staged_step(0);
     }
