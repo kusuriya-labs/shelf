@@ -210,8 +210,11 @@ public:
     Status load_weights_file(const std::string& path);
     Status load_loop_lora_file(const std::string& path, int device_id);
     Status load_sleep_lora_file(const std::string& path, int device_id);
+    Status load_loop_lora_files(const std::string& path, const std::vector<int>& device_ids);
+    Status load_sleep_lora_files(const std::string& path, const std::vector<int>& device_ids);
 
     void set_config(const SidecarV6ControlConfig& cfg);
+    SidecarV6ControlConfig config() const;
     void set_neuromod_state(const SidecarV6NeuromodState& st);
     void reset_episode(bool keep_inertia);
     void reset_all();

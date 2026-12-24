@@ -237,6 +237,12 @@ bool parse_generate(shelf::engine::ServeController& serve,
         }
     }
 
+    if (shelf::muse_glimmer::global_muse_franken_ple().fast_active() &&
+        !serve.has_inflight() && !serve.has_mtp_active() && !spec.input_ids.empty()) {
+        shelf::muse_glimmer::global_muse_franken_ple().seed_prompt_tokens(
+            spec.input_ids.data(), static_cast<std::uint32_t>(spec.input_ids.size()));
+    }
+
     MtpPrefillCancel prefill_cancel;
     prefill_cancel.input = &input;
     prefill_cancel.external_id = external_request_id;
@@ -590,26 +596,58 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 if (action == "set") {
-                    shelf::muse_glimmer::SidecarV6ControlConfig cfg{};
+                    if (request.contains("weights_path") && request["weights_path"].is_string()) {
+                        const std::string wp = request["weights_path"].get<std::string>();
+                        if (!wp.empty()) {
+                            const auto st = sv6.load_weights_file(wp);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    std::vector<int> target_devs = runtime.config().devices;
+                    if (target_devs.empty()) target_devs.push_back(0);
+                    if (request.contains("loop_lora_path") && request["loop_lora_path"].is_string()) {
+                        const std::string lp = request["loop_lora_path"].get<std::string>();
+                        if (!lp.empty()) {
+                            const auto st = sv6.load_loop_lora_files(lp, target_devs);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    if (request.contains("sleep_lora_path") && request["sleep_lora_path"].is_string()) {
+                        const std::string sp = request["sleep_lora_path"].get<std::string>();
+                        if (!sp.empty()) {
+                            const auto st = sv6.load_sleep_lora_files(sp, target_devs);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    shelf::muse_glimmer::SidecarV6ControlConfig cfg = sv6.config();
                     cfg.enabled = request.value("enabled", true);
-                    cfg.neuromod_auto = request.value("neuromod_auto", false);
-                    cfg.trace_capture = request.value("trace_capture", false);
-                    cfg.dynamic_loop_auto = request.value("dynamic_loop_auto", false);
-                    cfg.autonomous_fsm = request.value("autonomous_fsm", false);
-                    cfg.harness_guard = request.value("harness_guard", false);
-                    cfg.budget_tokens = request.value("budget_tokens", 1024u);
-                    cfg.min_think_steps_for_stop = request.value("min_think_steps_for_stop", 64u);
-                    cfg.max_rewind_events = request.value("max_rewind_events", 2u);
-                    cfg.global_attn_scale_mult = request.value("global_attn_scale_mult", 1.0f);
-                    cfg.ach_prompt_bias = request.value("ach_prompt_bias", 0.0f);
-                    cfg.ach_prompt_end = request.value("ach_prompt_end", 0u);
-                    cfg.loop_extra_passes = request.value("loop_extra_passes", 0u);
-                    cfg.loop_lora_scale = request.value("loop_lora_scale", 0.0f);
-                    cfg.sleep_lora_scale = request.value("sleep_lora_scale", 0.0f);
-                    cfg.loop_trigger_th = request.value("loop_trigger_th", 0.65f);
-                    cfg.fork_trigger_th = request.value("fork_trigger_th", 0.60f);
-                    cfg.stop_trigger_th = request.value("stop_trigger_th", 0.85f);
-                    cfg.abstain_trigger_th = request.value("abstain_trigger_th", 0.88f);
+                    cfg.neuromod_auto = request.value("neuromod_auto", cfg.neuromod_auto);
+                    cfg.trace_capture = request.value("trace_capture", cfg.trace_capture);
+                    cfg.dynamic_loop_auto = request.value("dynamic_loop_auto", cfg.dynamic_loop_auto);
+                    cfg.autonomous_fsm = request.value("autonomous_fsm", cfg.autonomous_fsm);
+                    cfg.harness_guard = request.value("harness_guard", cfg.harness_guard);
+                    cfg.budget_tokens = request.value("budget_tokens", cfg.budget_tokens);
+                    cfg.min_think_steps_for_stop = request.value("min_think_steps_for_stop", cfg.min_think_steps_for_stop);
+                    cfg.max_rewind_events = request.value("max_rewind_events", cfg.max_rewind_events);
+                    cfg.global_attn_scale_mult = request.value("global_attn_scale_mult", cfg.global_attn_scale_mult);
+                    cfg.ach_prompt_bias = request.value("ach_prompt_bias", cfg.ach_prompt_bias);
+                    cfg.ach_prompt_end = request.value("ach_prompt_end", cfg.ach_prompt_end);
+                    cfg.loop_extra_passes = request.value("loop_extra_passes", cfg.loop_extra_passes);
+                    cfg.loop_lora_scale = request.value("loop_lora_scale", cfg.loop_lora_scale);
+                    cfg.sleep_lora_scale = request.value("sleep_lora_scale", cfg.sleep_lora_scale);
+                    cfg.loop_trigger_th = request.value("loop_trigger_th", cfg.loop_trigger_th);
+                    cfg.fork_trigger_th = request.value("fork_trigger_th", cfg.fork_trigger_th);
+                    cfg.stop_trigger_th = request.value("stop_trigger_th", cfg.stop_trigger_th);
+                    cfg.abstain_trigger_th = request.value("abstain_trigger_th", cfg.abstain_trigger_th);
                     if (request.contains("kv_mask_spans") && request["kv_mask_spans"].is_array()) {
                         std::uint32_t cnt = 0u;
                         for (const auto& sp : request["kv_mask_spans"]) {
@@ -621,37 +659,6 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                             }
                         }
                         cfg.kv_mask_span_count = cnt;
-                    }
-                    if (request.contains("weights_path") && request["weights_path"].is_string()) {
-                        const std::string wp = request["weights_path"].get<std::string>();
-                        if (!wp.empty()) {
-                            const auto st = sv6.load_weights_file(wp);
-                            if (!st.ok()) {
-                                emit_error_with_code(nullptr, "invalid_argument", st.message());
-                                continue;
-                            }
-                        }
-                    }
-                    const int dev_id = runtime.config().devices.empty() ? 0 : runtime.config().devices.front();
-                    if (request.contains("loop_lora_path") && request["loop_lora_path"].is_string()) {
-                        const std::string lp = request["loop_lora_path"].get<std::string>();
-                        if (!lp.empty()) {
-                            const auto st = sv6.load_loop_lora_file(lp, dev_id);
-                            if (!st.ok()) {
-                                emit_error_with_code(nullptr, "invalid_argument", st.message());
-                                continue;
-                            }
-                        }
-                    }
-                    if (request.contains("sleep_lora_path") && request["sleep_lora_path"].is_string()) {
-                        const std::string sp = request["sleep_lora_path"].get<std::string>();
-                        if (!sp.empty()) {
-                            const auto st = sv6.load_sleep_lora_file(sp, dev_id);
-                            if (!st.ok()) {
-                                emit_error_with_code(nullptr, "invalid_argument", st.message());
-                                continue;
-                            }
-                        }
                     }
                     sv6.set_config(cfg);
                     if (request.contains("init_neuromod") && request["init_neuromod"].is_object()) {
@@ -830,11 +837,18 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     if (request.contains("delta_ple_path") && request["delta_ple_path"].is_string()) {
                         const std::string dp = request["delta_ple_path"].get<std::string>();
                         if (!dp.empty()) {
-                            const auto st = ple.load_delta_ple_file(dp, dev_id);
-                            if (!st.ok()) {
-                                emit_error_with_code(nullptr, "invalid_argument", st.message());
-                                continue;
+                            std::vector<int> ple_devs = runtime.config().devices;
+                            if (ple_devs.empty()) ple_devs.push_back(0);
+                            bool ok_dev = true;
+                            for (int d : ple_devs) {
+                                const auto st = ple.load_delta_ple_file(dp, d);
+                                if (!st.ok()) {
+                                    emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                    ok_dev = false;
+                                    break;
+                                }
                             }
+                            if (!ok_dev) continue;
                         }
                     }
                     auto pcfg = ple.config();

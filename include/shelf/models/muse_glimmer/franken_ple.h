@@ -91,11 +91,44 @@ public:
     void reset_stats();
     void reset_sequence();
     void push_token(std::int32_t muse_token_id);
+    void seed_prompt_tokens(const std::int32_t* toks, std::uint32_t count);
     void sync_tokens_for_step(
         int device_id,
         const std::int32_t* h_toks,
         std::uint32_t rows,
         std::uint32_t first_pos);
+
+    bool prepare_step_for_mcu(
+        int device_id,
+        const std::int32_t* dev_token_ids,
+        const std::uint32_t* dev_row_positions,
+        const std::uint32_t* dev_rope_positions,
+        std::uint32_t rows,
+        std::uint32_t out_row_count,
+        std::uint32_t num_requests,
+        bool has_tree_mask,
+        bool abstain_triggered,
+        hipStream_t stream);
+
+    bool prepare_host_step_for_test(
+        int device_id,
+        const std::int32_t* h_toks,
+        std::uint32_t rows,
+        std::uint32_t first_pos,
+        std::uint32_t out_row_count,
+        std::uint32_t num_requests,
+        const std::uint32_t* h_rope_positions,
+        bool has_tree_mask,
+        bool abstain_triggered);
+
+    bool has_staged_step(int device_id) const noexcept;
+    bool has_prepared_step(int device_id) const noexcept;
+    void clear_staged_step(int device_id) noexcept;
+
+    static std::uint32_t primary_chain_rows(
+        const std::uint32_t* h_rope_positions,
+        std::uint32_t rows,
+        bool has_tree_mask) noexcept;
 
     bool fast_active() const noexcept {
         return active_flag_.load(std::memory_order_acquire);
@@ -112,6 +145,9 @@ public:
     Status shutdown() noexcept;
 
 private:
+    static constexpr std::size_t kMaxDevices = 8u;
+    static constexpr std::uint32_t kMaxVerifyRows = 32u;
+
     struct CompletedEnt {
         std::uint64_t sig = 0u;
         std::uint32_t pos = 0u;
@@ -122,12 +158,31 @@ private:
         std::vector<std::int32_t> tok_history;
         std::vector<CompletedEnt> completed_ents;
         std::uint32_t seq_len = 0u;
+        std::array<float, static_cast<std::size_t>(kMaxVerifyRows) * kDeltaPleRank> h_delta_stage{};
+        std::uint32_t staged_hit_mask = 0u;
+        std::uint32_t staged_eval_rows = 0u;
+        std::uint32_t staged_total_rows = 0u;
+        bool staged_valid = false;
+        bool staged_prepared = false;
+        bool staged_needs_l2 = false;
     };
-    static constexpr std::size_t kMaxDevices = 8u;
-    static constexpr std::uint32_t kMaxVerifyRows = 32u;
 
     void update_active_locked();
     Status ensure_delta_device_locked(int device_id);
+    void sync_tokens_for_step_locked(
+        int device_id,
+        const std::int32_t* h_toks,
+        std::uint32_t rows,
+        std::uint32_t first_pos);
+    std::uint32_t eval_delta_ple_locked(
+        DeltaDeviceState& ds,
+        std::uint32_t rows,
+        std::uint32_t out_row_count,
+        std::uint32_t& out_eval_rows);
+    static std::uint32_t compute_primary_chain_rows(
+        const std::uint32_t* h_rope_positions,
+        std::uint32_t rows,
+        bool has_tree_mask) noexcept;
     static std::uint64_t splitmix64(std::uint64_t x) noexcept;
     static std::uint64_t hash_muse_ngram(const std::int32_t* toks, std::uint32_t n) noexcept;
 
@@ -151,6 +206,7 @@ private:
     bf16_t* d_gate_u_ = nullptr;
     bf16_t* d_gate_v_ = nullptr;
     bf16_t* d_ple_in_ = nullptr;
+    std::array<bf16_t, kFrankenPleDim> h_ple_stage_{};
 
     std::vector<DeltaPleSlot> host_delta_slots_;
     std::vector<bf16_t> host_delta_w_out_;

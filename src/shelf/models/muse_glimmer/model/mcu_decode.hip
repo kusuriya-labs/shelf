@@ -1030,6 +1030,64 @@ Status try_muse_glimmer_mcu(
         }
     }
 
+    const auto& embw = ctx.weights[st.embed_weight];
+    const bool embed_bf16_ok =
+        embw.format == quantization::WeightFormat::Bf16 &&
+        embw.payload.bf16.data != nullptr &&
+        embw.cols == kMuseMcuHidden && embw.rows > 0u;
+    const bool embed_i8_ok =
+        embw.format == quantization::WeightFormat::Int8W32 &&
+        embw.payload.block.codes != nullptr &&
+        embw.payload.block.scales != nullptr &&
+        embw.cols == kMuseMcuHidden && embw.k_padded == kMuseMcuHidden && embw.rows > 0u;
+    const bool use_fused_embed = (token_ids != nullptr) && (embed_bf16_ok || embed_i8_ok);
+    if (!use_fused_embed && input_hidden == nullptr) return decline(false);
+
+    for (std::size_t tp = 0u; tp < st.hidden_taps.size(); ++tp) {
+        if (ctx.external_outputs[4u + tp] == nullptr) {
+            if (has_tp_barrier) (void)tp_barrier->agree_on_megakernel(false);
+            return Status::invalid_state("muse_glimmer mcu: null hidden tap", __FILE__, __LINE__);
+        }
+    }
+
+    if (has_tp_barrier) {
+        auto ag = tp_barrier->agree_on_megakernel(true);
+        if (!ag.ok()) return ag.status();
+        if (!ag.value()) return pause_if_running();
+    }
+
+    struct StagedPleGuard {
+        int dev = -1;
+        bool active = false;
+        ~StagedPleGuard() {
+            if (active && dev >= 0) {
+                global_muse_franken_ple().clear_staged_step(dev);
+            }
+        }
+    } ple_guard{device, false};
+
+    bool ple_needs_tail = false;
+    if (global_muse_franken_ple().fast_active()) {
+        const auto sv6_snap = global_muse_sidecar_v6().snapshot();
+        const bool ple_abst =
+            (sv6_snap.last_action == SidecarV6AutonomousAction::FlagAbstain) ||
+            (sv6_snap.scores.abstain >= 0.85f);
+        const bool ple_has_tree =
+            (ctx.spec.tree_anc_offsets != nullptr && ctx.spec.tree_anc_positions != nullptr);
+        ple_needs_tail = global_muse_franken_ple().prepare_step_for_mcu(
+            device,
+            token_ids,
+            ctx.row_positions,
+            ctx.rope_positions,
+            ctx.actual_rows,
+            ctx.actual_outputs,
+            ctx.num_requests,
+            ple_has_tree,
+            ple_abst,
+            stream);
+        ple_guard.active = global_muse_franken_ple().has_prepared_step(device);
+    }
+
     const auto& lmw = ctx.weights[st.lm_head_weight];
     const auto* final_norm =
         static_cast<const bf16_t*>(ctx.host_parameters[st.final_norm_param].device_ptr);
@@ -1042,7 +1100,7 @@ Status try_muse_glimmer_mcu(
     const bool can_run_lm =
         outputs_ok &&
         lm_tp_ok &&
-        !global_muse_franken_ple().fast_active() &&
+        !ple_needs_tail &&
         ctx.actual_outputs == ctx.actual_rows &&
         final_norm != nullptr &&
         lmw.format == quantization::WeightFormat::Exl3Mul24 &&
@@ -1072,19 +1130,6 @@ Status try_muse_glimmer_mcu(
     const std::uint32_t hs_max_unique = use_head_screen
         ? std::min(std::min(rows * hs_hot, lm_groups), kMuseMcuHsMaxUnique)
         : 0u;
-
-    const auto& embw = ctx.weights[st.embed_weight];
-    const bool embed_bf16_ok =
-        embw.format == quantization::WeightFormat::Bf16 &&
-        embw.payload.bf16.data != nullptr &&
-        embw.cols == kMuseMcuHidden && embw.rows > 0u;
-    const bool embed_i8_ok =
-        embw.format == quantization::WeightFormat::Int8W32 &&
-        embw.payload.block.codes != nullptr &&
-        embw.payload.block.scales != nullptr &&
-        embw.cols == kMuseMcuHidden && embw.k_padded == kMuseMcuHidden && embw.rows > 0u;
-    const bool use_fused_embed = (token_ids != nullptr) && (embed_bf16_ok || embed_i8_ok);
-    if (!use_fused_embed && input_hidden == nullptr) return decline(false);
 
     MuseMcuDynamicArgs dyn{};
     dyn.workspace = rt->dev_workspace;
@@ -1151,10 +1196,6 @@ Status try_muse_glimmer_mcu(
     for (std::size_t tp = 0u; tp < st.hidden_taps.size(); ++tp) {
         dyn.tap_layers[tp] = st.hidden_taps[tp];
         dyn.tap_outputs[tp] = static_cast<bf16_t*>(ctx.external_outputs[4u + tp]);
-        if (dyn.tap_outputs[tp] == nullptr) {
-            if (has_tp_barrier) (void)tp_barrier->agree_on_megakernel(false);
-            return Status::invalid_state("muse_glimmer mcu: null hidden tap", __FILE__, __LINE__);
-        }
     }
     if (st.sparse_state.initialized() && muse_glimmer_sparse_env_enabled()) {
         dyn.sparse_k_min_fp8 = st.sparse_state.k_min_fp8();
@@ -1206,32 +1247,35 @@ Status try_muse_glimmer_mcu(
 
     auto& sv6 = global_muse_sidecar_v6();
     const bool sv6_active = sv6.fast_active();
+    const bool sv6_single_stream = sv6_active && (ctx.num_requests <= 1u);
     std::uint32_t want_loop_passes = 0u;
     bool want_sleep_lora = false;
     if (sv6_active) {
         const SidecarV6AppliedParams sp6 = sv6.resolve_step_params(rt->device);
-        dyn.global_attn_scale_mult = sp6.global_attn_scale_mult;
-        dyn.ach_prompt_bias = sp6.ach_prompt_bias;
-        dyn.ach_prompt_end = sp6.ach_prompt_end;
-        dyn.kv_mask_span_count = sp6.kv_mask_span_count;
-        for (std::uint32_t i = 0u; i < sp6.kv_mask_span_count; ++i) {
-            dyn.kv_mask_begin[i] = sp6.kv_mask_begin[i];
-            dyn.kv_mask_end[i] = sp6.kv_mask_end[i];
+        if (sv6_single_stream) {
+            dyn.global_attn_scale_mult = sp6.global_attn_scale_mult;
+            dyn.ach_prompt_bias = sp6.ach_prompt_bias;
+            dyn.ach_prompt_end = sp6.ach_prompt_end;
+            dyn.kv_mask_span_count = sp6.kv_mask_span_count;
+            for (std::uint32_t i = 0u; i < sp6.kv_mask_span_count; ++i) {
+                dyn.kv_mask_begin[i] = sp6.kv_mask_begin[i];
+                dyn.kv_mask_end[i] = sp6.kv_mask_end[i];
+            }
+            dyn.tap_telemetry_enabled = sp6.tap_telemetry_enabled;
+            dyn.loop_lora_a = sp6.loop_lora_a;
+            dyn.loop_lora_b = sp6.loop_lora_b;
+            dyn.loop_lora_rank = sp6.loop_lora_rank;
+            dyn.loop_lora_slots = sp6.loop_lora_slots;
+            dyn.loop_lora_scale = sp6.loop_lora_scale;
+            if (rt->has_loop_plan) {
+                want_loop_passes = std::min(sp6.loop_extra_passes, kMuseMcuMaxLoopExtraPasses);
+            }
         }
-        dyn.tap_telemetry_enabled = sp6.tap_telemetry_enabled;
-        dyn.loop_lora_a = sp6.loop_lora_a;
-        dyn.loop_lora_b = sp6.loop_lora_b;
-        dyn.loop_lora_rank = sp6.loop_lora_rank;
-        dyn.loop_lora_slots = sp6.loop_lora_slots;
-        dyn.loop_lora_scale = sp6.loop_lora_scale;
         dyn.sleep_lora_a = sp6.sleep_lora_a;
         dyn.sleep_lora_b = sp6.sleep_lora_b;
         dyn.sleep_lora_rank = sp6.sleep_lora_rank;
         dyn.sleep_lora_slots = sp6.sleep_lora_slots;
         dyn.sleep_lora_scale = sp6.sleep_lora_scale;
-        if (rt->has_loop_plan) {
-            want_loop_passes = std::min(sp6.loop_extra_passes, kMuseMcuMaxLoopExtraPasses);
-        }
         want_sleep_lora = (sp6.sleep_lora_a != nullptr && sp6.sleep_lora_b != nullptr &&
                            sp6.sleep_lora_rank > 0u && sp6.sleep_lora_slots < 8u &&
                            sp6.sleep_lora_scale != 0.0f);
@@ -1277,12 +1321,6 @@ Status try_muse_glimmer_mcu(
                 dyn.qsa_force_full_ga = qv.force_full_ga;
             }
         }
-    }
-
-    if (has_tp_barrier) {
-        auto ag = tp_barrier->agree_on_megakernel(true);
-        if (!ag.ok()) return ag.status();
-        if (!ag.value()) return pause_if_running();
     }
 
     bool bindings_reloaded = false;
@@ -1491,7 +1529,7 @@ Status try_muse_glimmer_mcu(
         return err;
     }
 
-    if (sv6_active && rt->host_ctrl != nullptr && (!is_tp2 || dyn.tp_rank == 0u)) {
+    if (sv6_single_stream && can_run_lm && rt->host_ctrl != nullptr && (!is_tp2 || dyn.tp_rank == 0u)) {
         std::atomic_thread_fence(std::memory_order_acquire);
         sv6.on_step_completed(*rt->host_ctrl);
     }
@@ -1507,6 +1545,9 @@ Status try_muse_glimmer_mcu(
     execution::record_optimized_op();
     executed = true;
     tail_completed = can_run_lm;
+    if (!tail_completed) {
+        ple_guard.active = false;
+    }
     return Status::make_ok();
 }
 

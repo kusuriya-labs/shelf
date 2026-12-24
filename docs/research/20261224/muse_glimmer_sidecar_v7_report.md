@@ -422,3 +422,24 @@ L1（厳密固有名詞・値記憶）と L2（抽象的・手続き的ルール
   - `pytest tests/python -q`: **`110 passed, 1 skipped, 41 subtests passed`**
   - `tools/gen_cli_docs.py --check`: **`cli docs are in sync`**
   - 既定ポリシー（`docs/developer/default_policies.md`）: 全機能オプトイン（既定 OFF）のため **見直し不要**。
+
+### 10.8 結合境界ハードニング（監査修正＋9 件の境界バグ根絶＋実機マトリクス＆200 ターン耐久）
+
+Phase A〜C 完了後、別セッションによる `Delta-PLE` 監査修正（非ヒット時の MCU `lm_head` 高速経路維持・HIP Graph キャプチャ回避・`num_requests > 1` 回避・DFlash-2 ツリー主鎖保護・バッチ H2D 化）に加え、全 5 モジュール × `TP=1/2` × `DFlash-2 Tree` × `c >= 2` × `temp > 0` × `HIP Graph` × `Prefix Cache` の総当たり監査・実機マトリクス検証を行い、計 **9 件の実境界バグ** を検出・修正した。
+
+- **検出・修正した主な実境界バグ**:
+  1. `TP=2 + temp>0 + DFlash-2 tree_mask` 時の Delta-PLE 二重同期・ツリー分岐汚染（`staged_prepared` 分離＋`direct_tail` 側の `primary_chain_rows` 適用）。
+  2. `try_muse_glimmer_mcu` 早期 return 時の `staged` 状態リーク（RAII `StagedPleGuard` で全経路自動解放）。
+  3. `c >= 2` 連続バッチ時の単一ストリーム SidecarV6 混線および `can_run_lm=false` 時の古いテレメトリ読込み（`sv6_single_stream` 分離＋無状態 L2 SwiGLU-LoRA は `c >= 2` でも継続活性）。
+  4. `TP=2` ランク間での SidecarV6 動的ループ数（`want_loop_passes`）レース条件（`tp_barrier->agree_on_megakernel(true)` を `resolve_step_params` より前へ移動）。
+  5. 非整列マルチターン／連続バッチ時の QSA Prefill `k_partial` データレース（整列 4-token 並列カーネル＋非整列端数専用単一 CTA カーネルへ分離）および `direct_forward.hip` / `qsa_sidecar.hip` の HIP Graph キャプチャ保護追加。
+  6. `stdio_server.hip` `sidecar_v6 set` での `loop_lora_scale` / `sleep_lora_scale` 上書き消失（`0.0f` 初期化による無音化および部分リロード時の設定消失）。
+  7. `TP=2` での `SidecarV6LoraBuffer::load_file()` による先行ランク GPU メモリ解放バグ（`load_loop_lora_files` / `load_sleep_lora_files` 一括マルチデバイス転送＋`resolve_step_params` 遅延補完）。
+  8. **Prefix Cache ヒット時の Delta-PLE 履歴欠落**（同一質問再利用時に `first_pos = N-1` のみ渡され `post_endurance_night2_recall` が `3/8` へ低下 → `seed_prompt_tokens` によりキャッシュヒット時も完全プロンプト履歴を保持し **`7/8` へ完全回復**）。
+- **30B 実機マトリクス＆耐久検証結果（4× R9700、`rotg4:k5v4`）**:
+  - **`TP=1`＋DFlash-2 Tree (budget=16)＋全 5 モジュール同時 ON**: `c=1` greedy で Delta-PLE **`19/20`**・Foil **`0/12`**・アンカー **`6/6`**、`temp=0.7` で `12/12` 完了（Delta-PLE `4/4`）、`c=4` 混合温度で `24/24` 完了（`83.03 agg tok/s`）。
+  - **非整列 16K マルチターン QSA＋Prefix Cache（3 ターン連続）**: **`3/3 (100%)`** パス＋行範囲完全一致（Turn 1 `11.50s` → Turn 2 `0.24s` → Turn 3 `0.21s`）。
+  - **`TP=1` 200 ターン連続稼働＋20 回ライブホットリロード**: **`200/200` 完了・`20/20` リロード OK**、VRAM 推移 `mid 31979.7 MB → end 31979.9 MB`（`+0.2 MB`、**リーク 0**）、速度 `50.72 → 55.80 tok/s`（劣化 0）、耐久後 Night 2 想起 **`7/8`** 完全維持。
+  - **`TP=2`＋DFlash-2 Tree＋全 5 モジュール同時 ON**: `c=1` greedy で Delta-PLE **`19/20`**・Foil **`0/12`**・アンカー **`6/6`**、`temp=0.7` で `12/12` 完了（Delta-PLE `4/4`）、`c=4` 混合温度で `24/24` 完了（アンカー **`8/8`**, `109.58 agg tok/s`）。
+  - **`TP=2` AR 動的ループ `k=0↔1↔2` レース耐久＋`c=4` 10 回リロード＋Direct HIP Graph**: 動的ループ `20/20`（デッドロック 0）・`c=4` `40/40`＋リロード `10/10`・Direct+HIP Graph `6/6` 全通過。
+  - **`TP=2`＋DFlash-2＋L2 4 層 SwiGLU-LoRA（`default_scale=0.25`）**: greedy **`6/6 (100%)`**・`temp=0.7` **`4/4 (100%)`**・`c=4` 同時並列 **`4/4 (100%)`**。

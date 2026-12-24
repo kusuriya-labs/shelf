@@ -101,6 +101,22 @@ void muse_qsa_prefill_hbar_kernel(
     }
 }
 
+__device__ __forceinline__ bool qsa_is_full_aligned_start(
+    const std::uint32_t* row_slots,
+    const std::uint32_t* row_positions,
+    std::uint32_t rows,
+    std::uint32_t r0,
+    std::uint32_t max_sequences) {
+    if (r0 + 3u >= rows) return false;
+    const std::uint32_t slot = row_slots[r0];
+    const std::uint32_t pos0 = row_positions[r0];
+    return (slot < max_sequences) &&
+           ((pos0 & 3u) == 0u) &&
+           (row_slots[r0 + 1u] == slot) && (row_slots[r0 + 2u] == slot) && (row_slots[r0 + 3u] == slot) &&
+           (row_positions[r0 + 1u] == pos0 + 1u) && (row_positions[r0 + 2u] == pos0 + 2u) &&
+           (row_positions[r0 + 3u] == pos0 + 3u);
+}
+
 __global__ __launch_bounds__(256u)
 void muse_qsa_prefill_k_blocks_i8_kernel(
     const bf16_t* norm_h,
@@ -114,108 +130,134 @@ void muse_qsa_prefill_k_blocks_i8_kernel(
     std::uint32_t max_sequences,
     std::uint32_t max_blocks,
     std::int8_t* k_cache_i8,
-    float* k_cache_scale,
-    float* k_partial) {
+    float* k_cache_scale) {
     const std::uint32_t b_idx = blockIdx.x;
-    const std::uint32_t r0 = b_idx * kMuseQsaCompressRatio;
+    const std::uint32_t win_begin = b_idx * kMuseQsaCompressRatio;
+    if (win_begin >= rows) return;
+    const std::uint32_t win_end = min(rows, win_begin + kMuseQsaCompressRatio);
+    std::uint32_t r0 = rows;
+    for (std::uint32_t r = win_begin; r < win_end; ++r) {
+        if (qsa_is_full_aligned_start(row_slots, row_positions, rows, r, max_sequences)) {
+            r0 = r;
+            break;
+        }
+    }
     if (r0 >= rows) return;
+
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t wave = tid >> 5u;
     const std::uint32_t lane = tid & 31u;
-
     const std::uint32_t slot = row_slots[r0];
     const std::uint32_t pos0 = row_positions[r0];
-    if (slot >= max_sequences) return;
-
-    const bool full_aligned_block =
-        ((pos0 & 3u) == 0u) && (r0 + 3u < rows) &&
-        (row_slots[r0 + 1u] == slot) && (row_slots[r0 + 2u] == slot) && (row_slots[r0 + 3u] == slot) &&
-        (row_positions[r0 + 1u] == pos0 + 1u) && (row_positions[r0 + 2u] == pos0 + 2u) &&
-        (row_positions[r0 + 3u] == pos0 + 3u);
+    const std::uint32_t blk = pos0 >> 2u;
+    if (blk >= max_blocks) return;
 
     __shared__ alignas(16) std::int8_t s_hi8[kMuseQsaHiddenSize];
     __shared__ float s_wmax[8];
     __shared__ float s_val[128];
     __shared__ float s_red[128];
 
-    if (full_aligned_block) {
-        const std::uint32_t blk = pos0 >> 2u;
-        if (blk >= max_blocks) return;
-        const bf16_t* h0 = norm_h + static_cast<std::size_t>(r0 + 0u) * kMuseQsaHiddenSize;
-        const bf16_t* h1 = norm_h + static_cast<std::size_t>(r0 + 1u) * kMuseQsaHiddenSize;
-        const bf16_t* h2 = norm_h + static_cast<std::size_t>(r0 + 2u) * kMuseQsaHiddenSize;
-        const bf16_t* h3 = norm_h + static_cast<std::size_t>(r0 + 3u) * kMuseQsaHiddenSize;
+    const bf16_t* h0 = norm_h + static_cast<std::size_t>(r0 + 0u) * kMuseQsaHiddenSize;
+    const bf16_t* h1 = norm_h + static_cast<std::size_t>(r0 + 1u) * kMuseQsaHiddenSize;
+    const bf16_t* h2 = norm_h + static_cast<std::size_t>(r0 + 2u) * kMuseQsaHiddenSize;
+    const bf16_t* h3 = norm_h + static_cast<std::size_t>(r0 + 3u) * kMuseQsaHiddenSize;
 
-        float lmax = 0.0f;
-        for (std::uint32_t k = tid; k < kMuseQsaHiddenSize; k += 256u) {
-            const float hv = 0.25f * (bf16_to_f32_qsa(h0[k]) + bf16_to_f32_qsa(h1[k]) +
-                                      bf16_to_f32_qsa(h2[k]) + bf16_to_f32_qsa(h3[k]));
-            lmax = fmaxf(lmax, fabsf(hv));
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off));
-        if (lane == 0u) s_wmax[wave] = lmax;
-        __syncthreads();
-        float amax = 0.0f;
-        #pragma unroll
-        for (std::uint32_t wi = 0u; wi < 8u; ++wi) amax = fmaxf(amax, s_wmax[wi]);
-        const float h_sc = fmaxf(amax / 127.0f, 1e-8f);
-        const float inv_hsc = 1.0f / h_sc;
-        for (std::uint32_t k = tid; k < kMuseQsaHiddenSize; k += 256u) {
-            const float hv = 0.25f * (bf16_to_f32_qsa(h0[k]) + bf16_to_f32_qsa(h1[k]) +
-                                      bf16_to_f32_qsa(h2[k]) + bf16_to_f32_qsa(h3[k]));
-            s_hi8[k] = static_cast<std::int8_t>(static_cast<int>(
-                rintf(fmaxf(-127.0f, fminf(127.0f, hv * inv_hsc)))));
-        }
-        __syncthreads();
-
-        for (std::uint32_t d = wave; d < kMuseQsaHeadDim; d += 8u) {
-            const std::int8_t* wk_row = w_k_i8_layer + static_cast<std::size_t>(d) * kMuseQsaHiddenSize;
-            std::int32_t acc = 0;
-            for (std::uint32_t k8 = lane; k8 < kMuseQsaHiddenSize / 8u; k8 += 32u) {
-                const uint2 h8 = *reinterpret_cast<const uint2*>(s_hi8 + k8 * 8u);
-                const uint2 w8 = *reinterpret_cast<const uint2*>(wk_row + k8 * 8u);
-                acc = __builtin_amdgcn_sudot4(true, static_cast<std::int32_t>(h8.x), true, static_cast<std::int32_t>(w8.x), acc, false);
-                acc = __builtin_amdgcn_sudot4(true, static_cast<std::int32_t>(h8.y), true, static_cast<std::int32_t>(w8.y), acc, false);
-            }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
-            if (lane == 0u) s_val[d] = static_cast<float>(acc) * (h_sc * w_k_sc_layer[d]);
-        }
-        __syncthreads();
-        if (tid < 128u) s_red[tid] = s_val[tid] * s_val[tid];
-        __syncthreads();
-        for (std::uint32_t off = 64u; off > 0u; off >>= 1u) {
-            if (tid < off) s_red[tid] += s_red[tid + off];
-            __syncthreads();
-        }
-        const float inv_rms = rsqrtf(s_red[0] * (1.0f / 128.0f) + 1e-5f);
-        if (tid < 128u) {
-            const float kn = s_val[tid] * inv_rms * k_ln_layer[tid];
-            s_val[tid] = kn;
-            s_red[tid] = fabsf(kn);
-        }
-        __syncthreads();
-        for (std::uint32_t off = 64u; off > 0u; off >>= 1u) {
-            if (tid < off) s_red[tid] = fmaxf(s_red[tid], s_red[tid + off]);
-            __syncthreads();
-        }
-        if (tid < 128u) {
-            const float sc = fmaxf(s_red[0] / 127.0f, 1e-8f);
-            const std::size_t base_blk =
-                (static_cast<std::size_t>(slot) * kMuseQsaGlobalLayers + global_layer_idx) * max_blocks + blk;
-            if (tid == 0u) k_cache_scale[base_blk] = sc;
-            k_cache_i8[base_blk * kMuseQsaHeadDim + tid] = static_cast<std::int8_t>(static_cast<int>(
-                rintf(fmaxf(-127.0f, fminf(127.0f, s_val[tid] / sc)))));
-        }
-        return;
+    float lmax = 0.0f;
+    for (std::uint32_t k = tid; k < kMuseQsaHiddenSize; k += 256u) {
+        const float hv = 0.25f * (bf16_to_f32_qsa(h0[k]) + bf16_to_f32_qsa(h1[k]) +
+                                  bf16_to_f32_qsa(h2[k]) + bf16_to_f32_qsa(h3[k]));
+        lmax = fmaxf(lmax, fabsf(hv));
     }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off));
+    if (lane == 0u) s_wmax[wave] = lmax;
+    __syncthreads();
+    float amax = 0.0f;
+    #pragma unroll
+    for (std::uint32_t wi = 0u; wi < 8u; ++wi) amax = fmaxf(amax, s_wmax[wi]);
+    const float h_sc = fmaxf(amax / 127.0f, 1e-8f);
+    const float inv_hsc = 1.0f / h_sc;
+    for (std::uint32_t k = tid; k < kMuseQsaHiddenSize; k += 256u) {
+        const float hv = 0.25f * (bf16_to_f32_qsa(h0[k]) + bf16_to_f32_qsa(h1[k]) +
+                                  bf16_to_f32_qsa(h2[k]) + bf16_to_f32_qsa(h3[k]));
+        s_hi8[k] = static_cast<std::int8_t>(static_cast<int>(
+            rintf(fmaxf(-127.0f, fminf(127.0f, hv * inv_hsc)))));
+    }
+    __syncthreads();
 
-    const std::uint32_t r_end = min(rows, r0 + kMuseQsaCompressRatio);
-    for (std::uint32_t r = r0; r < r_end; ++r) {
+    for (std::uint32_t d = wave; d < kMuseQsaHeadDim; d += 8u) {
+        const std::int8_t* wk_row = w_k_i8_layer + static_cast<std::size_t>(d) * kMuseQsaHiddenSize;
+        std::int32_t acc = 0;
+        for (std::uint32_t k8 = lane; k8 < kMuseQsaHiddenSize / 8u; k8 += 32u) {
+            const uint2 h8 = *reinterpret_cast<const uint2*>(s_hi8 + k8 * 8u);
+            const uint2 w8 = *reinterpret_cast<const uint2*>(wk_row + k8 * 8u);
+            acc = __builtin_amdgcn_sudot4(true, static_cast<std::int32_t>(h8.x), true, static_cast<std::int32_t>(w8.x), acc, false);
+            acc = __builtin_amdgcn_sudot4(true, static_cast<std::int32_t>(h8.y), true, static_cast<std::int32_t>(w8.y), acc, false);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+        if (lane == 0u) s_val[d] = static_cast<float>(acc) * (h_sc * w_k_sc_layer[d]);
+    }
+    __syncthreads();
+    if (tid < 128u) s_red[tid] = s_val[tid] * s_val[tid];
+    __syncthreads();
+    for (std::uint32_t off = 64u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] += s_red[tid + off];
+        __syncthreads();
+    }
+    const float inv_rms = rsqrtf(s_red[0] * (1.0f / 128.0f) + 1e-5f);
+    if (tid < 128u) {
+        const float kn = s_val[tid] * inv_rms * k_ln_layer[tid];
+        s_val[tid] = kn;
+        s_red[tid] = fabsf(kn);
+    }
+    __syncthreads();
+    for (std::uint32_t off = 64u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] = fmaxf(s_red[tid], s_red[tid + off]);
+        __syncthreads();
+    }
+    if (tid < 128u) {
+        const float sc = fmaxf(s_red[0] / 127.0f, 1e-8f);
+        const std::size_t base_blk =
+            (static_cast<std::size_t>(slot) * kMuseQsaGlobalLayers + global_layer_idx) * max_blocks + blk;
+        if (tid == 0u) k_cache_scale[base_blk] = sc;
+        k_cache_i8[base_blk * kMuseQsaHeadDim + tid] = static_cast<std::int8_t>(static_cast<int>(
+            rintf(fmaxf(-127.0f, fminf(127.0f, s_val[tid] / sc)))));
+    }
+}
+
+__global__ __launch_bounds__(256u)
+void muse_qsa_prefill_k_unaligned_i8_kernel(
+    const bf16_t* norm_h,
+    const std::int8_t* w_k_i8_layer,
+    const float* w_k_sc_layer,
+    const float* k_ln_layer,
+    const std::uint32_t* row_slots,
+    const std::uint32_t* row_positions,
+    std::uint32_t rows,
+    std::uint32_t global_layer_idx,
+    std::uint32_t max_sequences,
+    std::uint32_t max_blocks,
+    std::int8_t* k_cache_i8,
+    float* k_cache_scale,
+    float* k_partial) {
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+
+    __shared__ alignas(16) std::int8_t s_hi8[kMuseQsaHiddenSize];
+    __shared__ float s_wmax[8];
+    __shared__ float s_val[128];
+    __shared__ float s_red[128];
+
+    for (std::uint32_t r = 0u; r < rows; ++r) {
         const std::uint32_t sl = row_slots[r];
         const std::uint32_t pos = row_positions[r];
         if (sl >= max_sequences) continue;
+        const std::uint32_t sub = pos & 3u;
+        if (r >= sub && qsa_is_full_aligned_start(row_slots, row_positions, rows, r - sub, max_sequences)) {
+            continue;
+        }
         const bf16_t* hr = norm_h + static_cast<std::size_t>(r) * kMuseQsaHiddenSize;
         float lmax = 0.0f;
         for (std::uint32_t k = tid; k < kMuseQsaHiddenSize; k += 256u) {
@@ -251,7 +293,6 @@ void muse_qsa_prefill_k_blocks_i8_kernel(
         __syncthreads();
         float* part = k_partial +
             (static_cast<std::size_t>(sl) * kMuseQsaGlobalLayers + global_layer_idx) * kMuseQsaHeadDim;
-        const std::uint32_t sub = pos & 3u;
         if (tid < 128u) {
             const float a = (sub == 0u) ? s_val[tid] : (part[tid] + s_val[tid]);
             part[tid] = a;
@@ -1023,7 +1064,13 @@ Status MuseQsaSidecarRuntime::update_prefill_k_cache(
     float rms_norm_eps,
     const ::shelf::execution::HostExecutionContext& ctx,
     hipStream_t stream) {
-    if (!fast_active() || global_layer_idx >= kMuseQsaGlobalLayers || ctx.actual_rows == 0u) {
+    if (!fast_active() || global_layer_idx >= kMuseQsaGlobalLayers || ctx.actual_rows == 0u ||
+        ctx.capturing_graph) {
+        return Status::make_ok();
+    }
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    if (stream != nullptr && hipStreamIsCapturing(stream, &cap_st) == hipSuccess &&
+        cap_st != hipStreamCaptureStatusNone) {
         return Status::make_ok();
     }
     int dev_id = 0;
@@ -1065,6 +1112,13 @@ Status MuseQsaSidecarRuntime::update_prefill_k_cache(
         v.w_k_scale + wk_row_off,
         v.k_ln + wk_row_off,
         ctx.row_sequence_slots, ctx.row_positions, rows, global_layer_idx,
+        v.max_sequences, v.max_blocks, v.k_cache_i8, v.k_cache_scale);
+    muse_qsa_prefill_k_unaligned_i8_kernel<<<dim3(1u), dim3(256u), 0u, stream>>>(
+        d_norm,
+        v.w_k + wk_row_off * kMuseQsaHiddenSize,
+        v.w_k_scale + wk_row_off,
+        v.k_ln + wk_row_off,
+        ctx.row_sequence_slots, ctx.row_positions, rows, global_layer_idx,
         v.max_sequences, v.max_blocks, v.k_cache_i8, v.k_cache_scale, v.k_partial);
     const hipError_t err = hipGetLastError();
     if (err != hipSuccess) {
@@ -1088,7 +1142,12 @@ Status MuseQsaSidecarRuntime::try_sparse_prefill(
     hipStream_t stream,
     bool& executed) {
     executed = false;
-    if (!fast_active() || global_layer_idx >= kMuseQsaGlobalLayers) return Status::make_ok();
+    if (!fast_active() || global_layer_idx >= kMuseQsaGlobalLayers || ctx.capturing_graph) return Status::make_ok();
+    hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+    if (stream != nullptr && hipStreamIsCapturing(stream, &cap_st) == hipSuccess &&
+        cap_st != hipStreamCaptureStatusNone) {
+        return Status::make_ok();
+    }
     const MuseQsaConfig cfg = config();
     if (!cfg.enabled || !cfg.sparse_prefill || cfg.force_full_ga) return Status::make_ok();
     if (head_dim != kMuseQsaHeadDim || ctx.actual_rows < kMuseQsaPrefillTileRows ||

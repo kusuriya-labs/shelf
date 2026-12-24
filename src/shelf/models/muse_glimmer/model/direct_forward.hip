@@ -273,6 +273,12 @@ Status run_muse_glimmer_body(
         (reduce_dtype == RT::ValueDType::F32) ? kernel::RmsNormDataType::F32
                                               : kernel::RmsNormDataType::BF16;
 
+    hipStreamCaptureStatus body_cap_st = hipStreamCaptureStatusNone;
+    const bool body_capturing =
+        ctx.capturing_graph ||
+        (stream != nullptr && hipStreamIsCapturing(stream, &body_cap_st) == hipSuccess &&
+         body_cap_st != hipStreamCaptureStatusNone);
+
     const MuseGlimmerSparseConfig sparse_cfg = read_sparse_config_from_env();
     const bool sparse_active =
         sparse_cfg.enabled &&
@@ -585,7 +591,7 @@ Status run_muse_glimmer_body(
                     s = direct_kv_append(kv_layer, k_ready, kv, v, kv, kv, d, ctx, stream);
                     if (!s.ok()) return s;
 
-                    if (l.global_layer_index != UINT32_MAX &&
+                    if (!body_capturing && l.global_layer_index != UINT32_MAX &&
                         global_muse_qsa_sidecar().fast_active()) {
                         int dev_id = 0;
                         (void)hipGetDevice(&dev_id);
@@ -605,7 +611,7 @@ Status run_muse_glimmer_body(
                         if (!s.ok()) return s;
                     }
 
-                    if ((!tp_on || ctx.tp_rank == 0u) && l.global_layer_index != UINT32_MAX &&
+                    if (!body_capturing && (!tp_on || ctx.tp_rank == 0u) && l.global_layer_index != UINT32_MAX &&
                         muse_qsa_teacher_dump_enabled()) {
                         s = maybe_dump_muse_qsa_teacher_layer(
                             l.global_layer_index, kv_layer,
@@ -627,7 +633,7 @@ Status run_muse_glimmer_body(
                     }
 
                     bool sparse_prefill_done = false;
-                    if (l.global_layer_index != UINT32_MAX &&
+                    if (!body_capturing && l.global_layer_index != UINT32_MAX &&
                         global_muse_qsa_sidecar().fast_active()) {
                         s = global_muse_qsa_sidecar().try_sparse_prefill(
                             kv_layer, l.global_layer_index,
@@ -1000,17 +1006,34 @@ Status run_muse_glimmer_direct_tail(
     namespace RT = ::shelf::runtime;
     const std::uint32_t mo = ctx.actual_outputs;
     int ple_dev_id = 0;
-    const bool ple_active = global_muse_franken_ple().fast_active();
+    hipStreamCaptureStatus ple_cap = hipStreamCaptureStatusNone;
+    const bool ple_capturing =
+        ctx.capturing_graph ||
+        (stream != nullptr && hipStreamIsCapturing(stream, &ple_cap) == hipSuccess &&
+         ple_cap != hipStreamCaptureStatusNone);
+    const bool ple_active =
+        !ple_capturing && ctx.num_requests <= 1u && global_muse_franken_ple().fast_active();
     if (ple_active && ctx.actual_rows > 0u && ctx.row_positions != nullptr &&
         ctx.external_input_count >= 1u && ctx.external_inputs[0] != nullptr) {
         (void)hipGetDevice(&ple_dev_id);
-        const auto* tok_ids = static_cast<const std::int32_t*>(ctx.external_inputs[0]);
-        std::vector<std::int32_t> h_toks(ctx.actual_rows, 0);
-        std::uint32_t first_pos = 1u;
-        if (hipMemcpyAsync(h_toks.data(), tok_ids, ctx.actual_rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
-            hipMemcpyAsync(&first_pos, ctx.row_positions, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
-            hipStreamSynchronize(stream) == hipSuccess) {
-            global_muse_franken_ple().sync_tokens_for_step(ple_dev_id, h_toks.data(), ctx.actual_rows, first_pos);
+        if (!global_muse_franken_ple().has_prepared_step(ple_dev_id)) {
+            const auto* tok_ids = static_cast<const std::int32_t*>(ctx.external_inputs[0]);
+            std::vector<std::int32_t> h_toks(ctx.actual_rows, 0);
+            std::uint32_t first_pos = 1u;
+            const bool has_tree =
+                (ctx.spec.tree_anc_offsets != nullptr && ctx.spec.tree_anc_positions != nullptr &&
+                 ctx.rope_positions != nullptr && ctx.actual_rows > 1u);
+            std::vector<std::uint32_t> h_rope;
+            if (has_tree) h_rope.resize(ctx.actual_rows, 0u);
+            if (hipMemcpyAsync(h_toks.data(), tok_ids, ctx.actual_rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                hipMemcpyAsync(&first_pos, ctx.row_positions, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                (!has_tree || hipMemcpyAsync(h_rope.data(), ctx.rope_positions, ctx.actual_rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess) &&
+                hipStreamSynchronize(stream) == hipSuccess) {
+                const std::uint32_t sync_rows = has_tree
+                    ? FrankenPleRuntime::primary_chain_rows(h_rope.data(), ctx.actual_rows, true)
+                    : ctx.actual_rows;
+                global_muse_franken_ple().sync_tokens_for_step(ple_dev_id, h_toks.data(), sync_rows, first_pos);
+            }
         }
     }
     if (mo == 0u) return Status::make_ok();

@@ -227,12 +227,13 @@ Status SidecarV6Controller::load_weights_file(const std::string& path) {
     return Status::make_ok();
 }
 
-Status SidecarV6Controller::load_loop_lora_file(const std::string& path, int device_id) {
+Status SidecarV6Controller::load_loop_lora_files(const std::string& path, const std::vector<int>& device_ids) {
     std::lock_guard<std::mutex> lock(mu_);
     Status st = loop_lora_.load_file(path);
     if (!st.ok()) return st;
-    if (device_id >= 0) {
-        st = loop_lora_.upload_device(device_id);
+    for (int d : device_ids) {
+        if (d < 0) continue;
+        st = loop_lora_.upload_device(d);
         if (!st.ok()) return st;
     }
     if (cfg_.loop_lora_scale == 0.0f) {
@@ -242,12 +243,13 @@ Status SidecarV6Controller::load_loop_lora_file(const std::string& path, int dev
     return Status::make_ok();
 }
 
-Status SidecarV6Controller::load_sleep_lora_file(const std::string& path, int device_id) {
+Status SidecarV6Controller::load_sleep_lora_files(const std::string& path, const std::vector<int>& device_ids) {
     std::lock_guard<std::mutex> lock(mu_);
     Status st = sleep_lora_.load_file(path);
     if (!st.ok()) return st;
-    if (device_id >= 0) {
-        st = sleep_lora_.upload_device(device_id);
+    for (int d : device_ids) {
+        if (d < 0) continue;
+        st = sleep_lora_.upload_device(d);
         if (!st.ok()) return st;
     }
     if (cfg_.sleep_lora_scale == 0.0f) {
@@ -255,6 +257,18 @@ Status SidecarV6Controller::load_sleep_lora_file(const std::string& path, int de
     }
     update_active_flag_locked();
     return Status::make_ok();
+}
+
+Status SidecarV6Controller::load_loop_lora_file(const std::string& path, int device_id) {
+    std::vector<int> devs;
+    if (device_id >= 0) devs.push_back(device_id);
+    return load_loop_lora_files(path, devs);
+}
+
+Status SidecarV6Controller::load_sleep_lora_file(const std::string& path, int device_id) {
+    std::vector<int> devs;
+    if (device_id >= 0) devs.push_back(device_id);
+    return load_sleep_lora_files(path, devs);
 }
 
 void SidecarV6Controller::update_active_flag_locked() {
@@ -267,6 +281,11 @@ void SidecarV6Controller::update_active_flag_locked() {
                          (sleep_lora_.rank > 0u && cfg_.sleep_lora_scale != 0.0f);
     active_flag_.store(has_mod, std::memory_order_release);
     route_flag_.store(has_mod, std::memory_order_release);
+}
+
+SidecarV6ControlConfig SidecarV6Controller::config() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return cfg_;
 }
 
 void SidecarV6Controller::set_config(const SidecarV6ControlConfig& cfg) {
@@ -423,6 +442,9 @@ SidecarV6AppliedParams SidecarV6Controller::resolve_step_params(int device_id) {
     active_scale_mult_ = out.global_attn_scale_mult;
     active_ach_bias_ = out.ach_prompt_bias;
 
+    if (loop_lora_.rank > 0u && device_id >= 0 && loop_lora_.device_copy(device_id).dev_a == nullptr) {
+        (void)loop_lora_.upload_device(device_id);
+    }
     const auto loop_dc = loop_lora_.device_copy(device_id);
     if (loop_dc.dev_a != nullptr && loop_dc.dev_b != nullptr &&
         loop_lora_.rank > 0u && cfg_.loop_lora_scale != 0.0f) {
@@ -431,6 +453,9 @@ SidecarV6AppliedParams SidecarV6Controller::resolve_step_params(int device_id) {
         out.loop_lora_rank = loop_lora_.rank;
         out.loop_lora_slots = loop_lora_.num_slots;
         out.loop_lora_scale = cfg_.loop_lora_scale;
+    }
+    if (sleep_lora_.rank > 0u && device_id >= 0 && sleep_lora_.device_copy(device_id).dev_a == nullptr) {
+        (void)sleep_lora_.upload_device(device_id);
     }
     const auto sleep_dc = sleep_lora_.device_copy(device_id);
     if (sleep_dc.dev_a != nullptr && sleep_dc.dev_b != nullptr &&
