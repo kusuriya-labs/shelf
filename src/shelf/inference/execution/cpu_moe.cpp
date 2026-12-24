@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include <pthread.h>
+#include <sched.h>
 #include <shelf/inference/execution/cpu_moe.h>
 #include <shelf/kernels/fused/moe/router.h>
 
@@ -26,9 +28,18 @@ size_t align(size_t x) { return (x + 63) & ~size_t(63); }
 
 }
 
-CpuMoe::CpuMoe(unsigned threads) : engine_(threads) {
-    profile_ = false;
+CpuMoe::CpuMoe(unsigned threads, std::vector<int> pinned_cpus, int coord_cpu)
+    : engine_(threads, std::move(pinned_cpus)), coord_cpu_(coord_cpu) {
+    const char* penv = std::getenv("SHELF_CPU_MOE_PROFILE");
+    profile_ = (penv && std::strcmp(penv, "1") == 0);
     set_split_policy(0.25f, 32u);
+}
+void CpuMoe::warm_up() {
+    engine_.warm_up();
+    if (coordinator_.joinable()) {
+        while (!coord_ready_.load(std::memory_order_acquire))
+            _mm_pause();
+    }
 }
 CpuMoe::~CpuMoe() { (void)shutdown(); }
 
@@ -46,13 +57,16 @@ Status CpuMoe::shutdown() {
         coordinator_.join();
     }
     if (calls_) {
+        const double eff_gbps = cpu_ms_ > 1e-6 ? (double(weight_bytes_) / 1e9) / (cpu_ms_ * 1e-3) : 0.0;
         std::fprintf(stderr,
-                     "CPU_MOE_PROFILE layers=%llu cold_routes=%llu cpu_ms=%.3f gap_ms=%.3f gpu_overlap_ms=%.3f "
-                     "gpu_wait_ms=%.3f gpu_serial_ms=%.3f cpu_experts=%llu gpu_experts=%llu gpu_share=%.3f\n",
-                     calls_, cold_routes_, cpu_ms_, gap_ms_, bell_ ? bell_->overlap_ticks * 1e-5 : 0.,
-                     bell_ ? bell_->wait_ticks * 1e-5 : 0., bell_ ? bell_->serial_ticks * 1e-5 : 0.,
-                     cpu_experts_, gpu_experts_, gpu_share_);
-        calls_ = cold_routes_ = cpu_experts_ = gpu_experts_ = 0;
+                     "CPU_MOE_PROFILE isa=%s threads=%u coord_cpu=%d layers=%llu cold_routes=%llu cpu_ms=%.3f "
+                     "gap_ms=%.3f gpu_overlap_ms=%.3f gpu_wait_ms=%.3f gpu_serial_ms=%.3f cpu_experts=%llu "
+                     "gpu_experts=%llu weight_mb=%.2f eff_gbps=%.2f gpu_share=%.3f\n",
+                     engine_.isa_name(), engine_.threads(), coord_cpu_, calls_, cold_routes_, cpu_ms_, gap_ms_,
+                     bell_ ? bell_->overlap_ticks * 1e-5 : 0., bell_ ? bell_->wait_ticks * 1e-5 : 0.,
+                     bell_ ? bell_->serial_ticks * 1e-5 : 0., cpu_experts_, gpu_experts_,
+                     double(weight_bytes_) / (1024.0 * 1024.0), eff_gbps, gpu_share_);
+        calls_ = cold_routes_ = cpu_experts_ = gpu_experts_ = weight_bytes_ = 0;
         cpu_ms_ = gap_ms_ = 0;
     }
     auto st = checked(buffer_ ? hipHostFree(buffer_) : hipSuccess, "CPU MoE doorbell release");
@@ -225,6 +239,13 @@ Status CpuMoe::drain(hipStream_t stream) {
 }
 
 void CpuMoe::worker_loop() {
+    if (coord_cpu_ >= 0) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(coord_cpu_, &mask);
+        pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+    }
+    coord_ready_.store(true, std::memory_order_release);
     uint32_t seen = 0;  // initialize が設定した初期値。起床時には最初の要求が届いている場合がある。
     auto idle_since = Clock::now();
     auto last_done = Clock::time_point{};
@@ -342,8 +363,17 @@ Status CpuMoe::serve(uint32_t ticket) {
         ++calls_;
         cold_routes_ += routes->size();
         gpu_experts_ += gpu;
+        unsigned long long uniq = 0;
         for (size_t i = 0; i < routes->size(); ++i)
-            cpu_experts_ += i == 0 || (*routes)[i - 1].expert != (*routes)[i].expert;
+            uniq += i == 0 || (*routes)[i - 1].expert != (*routes)[i].expert;
+        cpu_experts_ += uniq;
+        auto mbytes = [](const cpu_moe::Matrix& m) -> unsigned long long {
+            if (!m.tiles) return 0;
+            const unsigned r = m.rate_x2 ? m.rate_x2 : m.bits * 2u;
+            return (unsigned long long)(m.n) * m.k * r / 16ULL + (unsigned long long)(m.k + m.n) * 2ULL;
+        };
+        const unsigned long long per_exp = mbytes(j.planes.gate) + (j.two_matrix ? 0ULL : mbytes(j.planes.up)) + mbytes(j.planes.down);
+        weight_bytes_ += uniq * per_exp;
         cpu_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     }
     return st;

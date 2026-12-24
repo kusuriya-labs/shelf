@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 #include <shelf/core/status.h>
 
 namespace shelf::cpu_moe {
@@ -31,9 +32,11 @@ struct Route {
 
 class Engine {
   public:
-    explicit Engine(unsigned threads);
+    explicit Engine(unsigned threads, std::vector<int> pinned_cpus = {});
     ~Engine();
     unsigned threads() const;
+    void warm_up();
+    const char* isa_name() const;
     // routes は expert 昇順であること。同一 expert の全ルートを 1 バッチとして重みを 1 回だけ読む。
     Status run(const Expert& planes, unsigned expert_count, const Route* routes, unsigned count,
                const std::uint16_t* input, unsigned tokens, float* output, float swiglu_limit = 0.f,

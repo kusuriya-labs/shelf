@@ -923,6 +923,78 @@ bool check_gpu_host_weight_slot_mapping() {
                      hipMemcpyDeviceToHost) == hipSuccess && actual == expected;
 }
 
+
+bool check_two_matrix_rate7_isa_exact() {
+    // NemoChonk-Nano dimensions: LD=768, H_local=2048, w1 rate_x2=6 (3.0bpw), w2 rate_x2=7 (3.5bpw)
+    const unsigned h = 768, f = 2048, experts = 3, tokens = 4;
+    auto fill_rand_u16 = [](size_t n, uint64_t seed) {
+        std::vector<uint16_t> v(n);
+        uint64_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            v[i] = uint16_t(s >> 48);
+        }
+        return v;
+    };
+    auto fill_sign_fp16 = [](size_t n, uint64_t seed) {
+        std::vector<uint16_t> v(n);
+        uint64_t s = seed;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            v[i] = ((s >> 63) ? 0xbc00u : 0x3c00u); // -1.0 or +1.0 fp16
+        }
+        return v;
+    };
+    const size_t w1_tiles_per = size_t(f) * h * 6 / 32;
+    const size_t w2_tiles_per = size_t(h) * f * 7 / 32;
+    auto w1_tiles = fill_rand_u16(experts * w1_tiles_per, 101);
+    auto w2_tiles = fill_rand_u16(experts * w2_tiles_per, 202);
+    auto w1_suh = fill_sign_fp16(experts * h, 303);
+    auto w1_svh = fill_sign_fp16(experts * f, 404);
+    auto w2_suh = fill_sign_fp16(experts * f, 505);
+    auto w2_svh = fill_sign_fp16(experts * h, 606);
+    std::vector<uint16_t> input(tokens * h);
+    for (size_t i = 0; i < input.size(); ++i) {
+        float val = float(int(i % 19) - 9) * 0.05f;
+        uint32_t bits = std::bit_cast<uint32_t>(val);
+        input[i] = uint16_t(bits >> 16);
+    }
+    shelf::cpu_moe::Matrix mw1{w1_tiles.data(), w1_suh.data(), w1_svh.data(), f, h, 3, 6};
+    shelf::cpu_moe::Matrix mw2{w2_tiles.data(), w2_suh.data(), w2_svh.data(), h, f, 4, 7};
+    std::vector<shelf::cpu_moe::Route> routes = {
+        {0, 0, 0.35f, 0}, {0, 1, 0.25f, 0}, {0, 2, 0.15f, 0},
+        {1, 0, 0.40f, 1}, {1, 3, 0.50f, 0},
+        {2, 0, 0.25f, 2}, {2, 1, 0.75f, 1}, {2, 2, 0.85f, 1}, {2, 3, 0.50f, 1}
+    };
+    const char* saved = std::getenv("SHELF_CPU_MOE_ISA");
+    std::string saved_str = saved ? saved : "";
+    setenv("SHELF_CPU_MOE_ISA", "avx2", 1);
+    shelf::cpu_moe::Engine eng_avx2(4, {0, 1, 2, 3});
+    eng_avx2.warm_up();
+    std::vector<float> out_avx2(tokens * h, 0.f);
+    if (!eng_avx2.run_two_matrix(mw1, mw2, experts, routes.data(), routes.size(), input.data(), tokens, out_avx2.data(), 7.f).ok())
+        return false;
+
+    setenv("SHELF_CPU_MOE_ISA", "avx512", 1);
+    shelf::cpu_moe::Engine eng_avx512(4, {8, 9, 10, 11});
+    eng_avx512.warm_up();
+    std::vector<float> out_avx512(tokens * h, 0.f), out_avx512_r2(tokens * h, 0.f);
+    if (!eng_avx512.run_two_matrix(mw1, mw2, experts, routes.data(), routes.size(), input.data(), tokens, out_avx512.data(), 7.f).ok())
+        return false;
+    if (!eng_avx512.run_two_matrix(mw1, mw2, experts, routes.data(), routes.size(), input.data(), tokens, out_avx512_r2.data(), 7.f).ok())
+        return false;
+
+    if (saved) setenv("SHELF_CPU_MOE_ISA", saved_str.c_str(), 1); else unsetenv("SHELF_CPU_MOE_ISA");
+    size_t mis_isa = 0, mis_det = 0;
+    for (size_t i = 0; i < out_avx2.size(); ++i) {
+        if (std::bit_cast<uint32_t>(out_avx2[i]) != std::bit_cast<uint32_t>(out_avx512[i])) ++mis_isa;
+        if (std::bit_cast<uint32_t>(out_avx512[i]) != std::bit_cast<uint32_t>(out_avx512_r2[i])) ++mis_det;
+    }
+    std::printf("two_matrix rate6+rate7 isa(%s vs %s) mismatches=%zu/%zu det_mismatches=%zu/%zu\n",
+                eng_avx512.isa_name(), eng_avx2.isa_name(), mis_isa, out_avx2.size(), mis_det, out_avx2.size());
+    return mis_isa == 0 && mis_det == 0;
+}
+
 int main(int argc, char**) {
     const bool gpu = argc > 1;
     if (gpu) {
@@ -930,7 +1002,7 @@ int main(int argc, char**) {
             setenv("HSA_USE_SVM", "0", 0) != 0)
             return 1;
     }
-    bool ok = true;
+    bool ok = check_two_matrix_rate7_isa_exact();
     for (unsigned bits : {3u, 4u})
         for (unsigned rows : {1u, 2u, 3u, 7u, 8u, 16u, 37u, 127u, 128u, 129u, 512u, 2048u})
             ok = run(gpu, bits, rows) && ok;

@@ -1972,6 +1972,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
         res->moe_offload_enabled = cfg.moe.enabled && hot_experts < cfg.moe.num_experts;
     }
 
+    std::vector<std::vector<std::vector<std::int32_t>>> rank_layer_slot_maps(tp_size);
     for (std::uint32_t r = 0u; r < tp_size; ++r) {
         const auto& tp = rank_tp[r];
         const auto& dcp = rank_dcp[r];
@@ -2070,10 +2071,32 @@ Result<std::unique_ptr<Residency>> Residency::load(
         }
         if (res->moe_offload_enabled) {
             const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-            const unsigned t_per_rank = options.moe_cpu_threads ? options.moe_cpu_threads : std::max(1u, hw / tp_size);
-            rr.cpu_moe = std::make_unique<execution::CpuMoe>(t_per_rank);
+            unsigned t_per_rank = options.moe_cpu_threads ? options.moe_cpu_threads : std::max(1u, hw / tp_size);
+            bool ccd_pin = (tp_size == 2u && hw >= 16u);
+            if (const char* pin_env = std::getenv("SHELF_CPU_MOE_CCD_PIN")) {
+                ccd_pin = (std::strcmp(pin_env, "0") != 0);
+            }
+            if (const char* tr_env = std::getenv("SHELF_CPU_MOE_THREADS_PER_RANK")) {
+                const long v = std::strtol(tr_env, nullptr, 10);
+                if (v >= 1 && v <= 16) t_per_rank = static_cast<unsigned>(v);
+            } else if (ccd_pin && !options.moe_cpu_threads) {
+                t_per_rank = 4u;
+            }
+            std::vector<int> pinned_cpus;
+            int coord_cpu = -1;
+            if (ccd_pin && tp_size == 2u) {
+                const unsigned n_pin = std::min(t_per_rank, 7u);
+                const int base_cpu = (r == 0u) ? 0 : 8;
+                coord_cpu = base_cpu;
+                for (unsigned ci = 0u; ci < n_pin; ++ci) pinned_cpus.push_back(base_cpu + static_cast<int>(ci));
+                t_per_rank = n_pin;
+            }
+            rr.cpu_moe = std::make_unique<execution::CpuMoe>(t_per_rank, std::move(pinned_cpus), coord_cpu);
             Status cst = rr.cpu_moe->initialize(cfg.moe.expert_latent_dim);
             if (!cst.ok()) { (void)res->shutdown(); return cst; }
+            rr.cpu_moe->warm_up();
+            std::fprintf(stderr, "mistral5: rank %u cpu_moe initialized (isa=%s, threads=%u, ccd_pin=%s, coord_cpu=%d)\n",
+                         r, rr.cpu_moe->isa_name(), t_per_rank, ccd_pin ? "on" : "off", coord_cpu);
             std::vector<std::int32_t> slot_map(cfg.moe.num_experts);
             for (std::uint32_t e = 0u; e < cfg.moe.num_experts; ++e) {
                 slot_map[e] = e < hot_experts ? static_cast<std::int32_t>(e)
@@ -2236,6 +2259,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
                         std::vector<std::int32_t> l_slot_map;
                         const std::uint32_t layer_hot = (moe_layer_ord < layer_hot_budget.size()) ? layer_hot_budget[moe_layer_ord] : hot_experts;
                         build_layer_slot_partition(cfg.moe.num_experts, layer_hot, frow, hot_order, cold_order, l_slot_map);
+                        rank_layer_slot_maps[r].push_back(l_slot_map);
                         st = upload_exl3_plane_slice(*rr.arena, rr.stream, hb.moe.routed.w1_exl3, hot_order, db.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                         st = upload_exl3_plane_slice(*rr.arena, rr.stream, hb.moe.routed.w2_exl3, hot_order, db.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                         st = build_host_cold_exl3(hb.moe.routed.w1_exl3, hb.moe.routed.w2_exl3, layer_hot, cold_order, l_slot_map, moe_layer_ord, rr, wbytes, cfg.squared_relu_tanh_clamp_scale, db.moe.routed); if (!st.ok()) { (void)res->shutdown(); return st; }
@@ -2320,6 +2344,7 @@ Result<std::unique_ptr<Residency>> Residency::load(
                             std::vector<std::int32_t> l_slot_map;
                             const std::uint32_t layer_hot = (moe_layer_ord < layer_hot_budget.size()) ? layer_hot_budget[moe_layer_ord] : hot_experts;
                             build_layer_slot_partition(cfg.moe.num_experts, layer_hot, frow, hot_order, cold_order, l_slot_map);
+                            rank_layer_slot_maps[r].push_back(l_slot_map);
                             st = upload_exl3_plane_slice(*rr.arena, rr.stream, hml.moe.routed.w1_exl3, hot_order, dml.moe.routed.w1_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                             st = upload_exl3_plane_slice(*rr.arena, rr.stream, hml.moe.routed.w2_exl3, hot_order, dml.moe.routed.w2_exl3, wbytes); if (!st.ok()) { (void)res->shutdown(); return st; }
                             st = build_host_cold_exl3(hml.moe.routed.w1_exl3, hml.moe.routed.w2_exl3, layer_hot, cold_order, l_slot_map, moe_layer_ord, rr, wbytes, cfg.squared_relu_tanh_clamp_scale, dml.moe.routed); if (!st.ok()) { (void)res->shutdown(); return st; }
@@ -2539,6 +2564,18 @@ Result<std::unique_ptr<Residency>> Residency::load(
             return Status::hip_error("mistral5: upload sync failed",
                                      hipGetErrorString(sync_err), __FILE__, __LINE__);
         }
+    }
+
+    if (res->moe_offload_enabled && tp_size > 1u) {
+        const auto& ref_maps = rank_layer_slot_maps[0];
+        for (std::uint32_t r = 1u; r < tp_size; ++r) {
+            if (rank_layer_slot_maps[r] != ref_maps) {
+                (void)res->shutdown();
+                return Status::invalid_state("mistral5: asymmetric slot_map across TP ranks", __FILE__, __LINE__);
+            }
+        }
+        std::fprintf(stderr, "mistral5: slot_map inter-rank symmetry verified (layers=%zu, ranks=%u)\n",
+                     ref_maps.size(), tp_size);
     }
 
     if (tp_size > 1u) {

@@ -817,14 +817,23 @@ Status Executor::run_rank_chunk(
                 if (!sst.ok()) return sst;
             }
         }
+        const bool use_cpu_decode_hot_mk =
+            (routed.has_cpu_offload && rr.cpu_moe != nullptr && pf_mode == 0 && rows <= 16u);
         Status gst = hip_check(
-            launch_moe_routed_exl3_forward(
-                routed.w1_exl3, routed.w2_exl3,
-                ws.latent_in, ws.topk_ids, ws.topk_weights,
-                ws.latent_acc, ws, rows,
-                cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
-                cfg.squared_relu_tanh_clamp_scale, target_stream,
-                0u, nullptr, false, l_slot_map, false),
+            use_cpu_decode_hot_mk
+                ? q103_launch_routed_offload(
+                      routed.w1_exl3, routed.w2_exl3,
+                      ws.latent_in, ws.topk_ids, ws.topk_weights,
+                      ws.latent_acc, ws, rows, cfg.moe.num_experts_per_tok, LD,
+                      tp.local_expert_hidden, cfg.squared_relu_tanh_clamp_scale,
+                      target_stream, 0u, l_slot_map, false, false)
+                : launch_moe_routed_exl3_forward(
+                      routed.w1_exl3, routed.w2_exl3,
+                      ws.latent_in, ws.topk_ids, ws.topk_weights,
+                      ws.latent_acc, ws, rows,
+                      cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                      cfg.squared_relu_tanh_clamp_scale, target_stream,
+                      0u, nullptr, false, l_slot_map, false),
             "mistral5: moe routed exl3", __FILE__, __LINE__);
         if (!gst.ok()) return gst;
         if (pf_mode == 2) {
@@ -2069,6 +2078,7 @@ Status Executor::forward_chunk(
         Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
             cap_devs[rank] = rr.device_id;
+            if (rr.cpu_moe) rr.cpu_moe->warm_up();
             cap_exec[rank] = capture_graph(rr.stream, [&] {
                 return run_rank_chunk(
                     rank, rows, base_pos, all_logits, include_argmax,
@@ -2194,6 +2204,7 @@ Status Executor::forward_batch(
         Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
             cap_devs[rank] = rr.device_id;
+            if (rr.cpu_moe) rr.cpu_moe->warm_up();
             cap_exec[rank] = capture_graph(rr.stream, [&] {
                 return run_rank_chunk(
                     rank, rows, 0u, all_logits, include_argmax,
@@ -2862,14 +2873,23 @@ Status Executor::run_mtp_rank_chunk(
                         if (!sst.ok()) return sst;
                     }
                 }
+                const bool use_cpu_decode_hot_mk =
+                    (m.routed.has_cpu_offload && rr.cpu_moe != nullptr && pf_mode == 0 && work_rows <= 16u);
                 Status gst = hip_check(
-                    launch_moe_routed_exl3_forward(
-                        m.routed.w1_exl3, m.routed.w2_exl3,
-                        ws.latent_in, ws.topk_ids, ws.topk_weights,
-                        ws.latent_acc, ws, work_rows,
-                        cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
-                        cfg.squared_relu_tanh_clamp_scale, target_stream,
-                        0u, nullptr, false, l_slot_map, false),
+                    use_cpu_decode_hot_mk
+                        ? q103_launch_routed_offload(
+                              m.routed.w1_exl3, m.routed.w2_exl3,
+                              ws.latent_in, ws.topk_ids, ws.topk_weights,
+                              ws.latent_acc, ws, work_rows, cfg.moe.num_experts_per_tok, LD,
+                              tp.local_expert_hidden, cfg.squared_relu_tanh_clamp_scale,
+                              target_stream, 0u, l_slot_map, false, false)
+                        : launch_moe_routed_exl3_forward(
+                              m.routed.w1_exl3, m.routed.w2_exl3,
+                              ws.latent_in, ws.topk_ids, ws.topk_weights,
+                              ws.latent_acc, ws, work_rows,
+                              cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                              cfg.squared_relu_tanh_clamp_scale, target_stream,
+                              0u, nullptr, false, l_slot_map, false),
                     "mistral5: mtp moe routed exl3", __FILE__, __LINE__);
                 if (!gst.ok()) return gst;
                 if (pf_mode == 2) {
@@ -3299,6 +3319,7 @@ Status Executor::forward_mtp_chunk(
         Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
             cap_devs[rank] = rr.device_id;
+            if (rr.cpu_moe) rr.cpu_moe->warm_up();
             cap_exec[rank] = capture_graph(rr.stream, [&] {
                 return run_mtp_rank_chunk(
                     rank, rows, base_mtp_pos, compute_last_logits, compute_last_top2,
@@ -3429,6 +3450,7 @@ Status Executor::forward_mtp_batch(
         Status cap_run = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
             cap_devs[rank] = rr.device_id;
+            if (rr.cpu_moe) rr.cpu_moe->warm_up();
             cap_exec[rank] = capture_graph(rr.stream, [&] {
                 return run_mtp_rank_chunk(
                     rank, rows, 0u, compute_last_logits, compute_last_top2,
