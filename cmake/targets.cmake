@@ -887,6 +887,7 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/franken_ple.hip
     src/shelf/models/muse_glimmer/model/dstreamer.hip
     src/shelf/models/muse_glimmer/model/qsa_sidecar.hip
+    src/shelf/models/muse_glimmer/model/kv_bank.hip
     src/shelf/models/muse_glimmer/model/sidecar_v6.cpp
     src/shelf/models/muse_glimmer/model/verify_mk_dispatch.hip
     src/shelf/models/muse_glimmer/kernels/sparse_attention.hip

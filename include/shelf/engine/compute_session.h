@@ -282,6 +282,9 @@ class ComputeSession {
     Status cancel(uint64_t id);
     Status retire(uint64_t id);
     Status cancel_all();
+    Status mount_muse_kv_bank();
+    Status unmount_muse_kv_bank();
+    Status clear_muse_kv_bank();
     Status shutdown();
 
     bool is_shutdown() const noexcept;

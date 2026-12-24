@@ -8,6 +8,7 @@
 #include <shelf/engine/serve.h>
 #include <shelf/models/muse_glimmer/dstreamer.h>
 #include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/kv_bank.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/sidecar_v6.h>
 #include <shelf/components/sampling/muse_reasoning_guard.h>
@@ -1234,6 +1235,58 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     continue;
                 }
                 emit_error(nullptr, "unknown sidecar_v7 action");
+                continue;
+            }
+            if (op == "kv_bank") {
+                const std::string action = request.value("action", std::string{"status"});
+                auto& bank = shelf::muse_glimmer::global_muse_kv_bank();
+                if (action == "arm_capture") {
+                    const std::uint32_t sp = request.value("start_page", 1u);
+                    const std::uint32_t np = request.value("num_pages", 0u);
+                    const bool append = request.value("append", true);
+                    bank.arm_capture(sp, np, append);
+                } else if (action == "disarm") {
+                    bank.disarm_capture();
+                } else if (action == "mount") {
+                    const auto st = runtime.mount_muse_kv_bank();
+                    if (!st.ok()) {
+                        emit_error_with_code(nullptr, "internal", st.message());
+                        continue;
+                    }
+                } else if (action == "unmount") {
+                    const auto st = runtime.unmount_muse_kv_bank();
+                    if (!st.ok()) {
+                        emit_error_with_code(nullptr, "internal", st.message());
+                        continue;
+                    }
+                } else if (action == "clear") {
+                    const auto st = runtime.clear_muse_kv_bank();
+                    if (!st.ok()) {
+                        emit_error_with_code(nullptr, "internal", st.message());
+                        continue;
+                    }
+                } else if (action == "tombstone") {
+                    const std::uint64_t cid = request.value("chunk_id", 0ull);
+                    const bool tomb = request.value("tombstone", true);
+                    if (!bank.set_tombstone(cid, tomb)) {
+                        emit_error_with_code(nullptr, "invalid_argument", "kv_bank: unknown chunk_id");
+                        continue;
+                    }
+                } else if (action != "status") {
+                    emit_error(nullptr, "unknown kv_bank action");
+                    continue;
+                }
+                const auto snap = bank.snapshot();
+                emit_json(nlohmann::json{
+                    {"event", "kv_bank"}, {"action", action}, {"ok", true},
+                    {"capture_armed", snap.capture_armed},
+                    {"mounted", snap.mounted},
+                    {"total_chunks", snap.total_chunks},
+                    {"live_chunks", snap.live_chunks},
+                    {"mounted_pages", snap.mounted_pages},
+                    {"mounted_tokens", snap.mounted_tokens},
+                    {"last_captured_chunk_id", snap.last_captured_chunk_id},
+                    {"captures_completed", snap.captures_completed}});
                 continue;
             }
             if (op == "generate") {

@@ -11,6 +11,7 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
+#include <shelf/models/muse_glimmer/kv_bank.h>
 #include <shelf/models/private_target_weights.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/tp_group.h>
@@ -1424,6 +1425,40 @@ Status ComputeSession::cancel_all() {
     return impl_->batcher_->cancel_all();
 }
 
+Status ComputeSession::mount_muse_kv_bank() {
+    Impl& state = *impl_;
+    if (!state.local_.kv_pool_ready()) {
+        return Status::invalid_state("kv_bank: kv_pool not ready", __FILE__, __LINE__);
+    }
+    if (state.local_.executor_ready()) {
+        const Status rst = state.local_.executor().release_resident_decode();
+        if (!rst.ok()) return rst;
+    }
+    const int dev = state.config_.devices.empty() ? 0 : state.config_.devices.front();
+    return shelf::muse_glimmer::global_muse_kv_bank().mount(
+        state.local_.kv_pool(), dev, state.stream_);
+}
+
+Status ComputeSession::unmount_muse_kv_bank() {
+    Impl& state = *impl_;
+    if (state.local_.executor_ready()) {
+        const Status rst = state.local_.executor().release_resident_decode();
+        if (!rst.ok()) return rst;
+    }
+    auto* pool = state.local_.kv_pool_ready() ? &state.local_.kv_pool() : nullptr;
+    return shelf::muse_glimmer::global_muse_kv_bank().unmount(pool);
+}
+
+Status ComputeSession::clear_muse_kv_bank() {
+    Impl& state = *impl_;
+    if (state.local_.executor_ready()) {
+        const Status rst = state.local_.executor().release_resident_decode();
+        if (!rst.ok()) return rst;
+    }
+    auto* pool = state.local_.kv_pool_ready() ? &state.local_.kv_pool() : nullptr;
+    return shelf::muse_glimmer::global_muse_kv_bank().clear(pool);
+}
+
 Status ComputeSession::cancel(uint64_t id) {
     Impl& state = *impl_;
     if (state.batcher_ == nullptr) {
@@ -1473,6 +1508,13 @@ Status ComputeSession::shutdown() {
         if (!st.ok()) return st;
     }
     first_error = release_requests();
+    if (state.local_.kv_pool_ready()) {
+        const Status kbst = shelf::muse_glimmer::global_muse_kv_bank().clear(&state.local_.kv_pool());
+        if (!kbst.ok() && first_error.ok()) first_error = kbst;
+    } else {
+        const Status kbst = shelf::muse_glimmer::global_muse_kv_bank().clear(nullptr);
+        if (!kbst.ok() && first_error.ok()) first_error = kbst;
+    }
     state.vision_encoder_.reset();
     state.vision_available_ = false;
 

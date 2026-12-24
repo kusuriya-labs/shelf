@@ -691,7 +691,8 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
         const auto& rkv = is_swa ? d.swa_kv_rotg4 : d.kv_rotg4;
         const auto& bkv = is_swa ? d.swa_kv_bf16 : d.kv_bf16;
         const std::uint32_t max_pages = kIsRotG4 ? rkv.num_pages : bkv.num_pages;
-        const std::uint32_t lp = pos_b / kPageTokens;
+        const std::uint32_t kv_pos_b = is_swa ? pos_b : (pos_b + d.global_pos_offset);
+        const std::uint32_t lp = kv_pos_b / kPageTokens;
         const std::uint32_t phys = is_swa
             ? (slot * d.swa_ring_pages + (lp % d.swa_ring_pages))
             : ((lp < d.table.block_table_stride) ? table[lp] : UINT32_MAX);
@@ -744,9 +745,9 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
                 const bf16_t* kv_k = w.k_ready[b] + kvh * kMuseMcuHeadDim;
                 const bf16_t* kv_v = w.v_buf[b] + kvh * kMuseMcuHeadDim;
                 if constexpr (kIsRotG4) {
-                    kv_append_rotg4_warp<kKBits>(rkv, l.kv_layer_index, phys, pos_b, kvh, kv_heads, kv_k, kv_v);
+                    kv_append_rotg4_warp<kKBits>(rkv, l.kv_layer_index, phys, kv_pos_b, kvh, kv_heads, kv_k, kv_v);
                 } else {
-                    kv_append_bf16_warp(bkv, l.kv_layer_index, phys, pos_b, kvh, kv_k, kv_v);
+                    kv_append_bf16_warp(bkv, l.kv_layer_index, phys, kv_pos_b, kvh, kv_k, kv_v);
                 }
             } else if (lane == 0u && d.error_word != nullptr) {
                 atomicOr(d.error_word, 1u);
@@ -769,12 +770,12 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
                     std::uint32_t m = 0u;
                     while (m < rows) {
                         const std::uint32_t sm = static_cast<std::uint32_t>(d.slots[m]);
-                        const std::uint32_t pm = d.positions[m];
+                        const std::uint32_t pm = d.positions[m] + d.global_pos_offset;
                         const std::uint32_t lpm = pm / kPageTokens;
                         std::uint32_t end_m = m + 1u;
                         while (end_m < rows &&
                                static_cast<std::uint32_t>(d.slots[end_m]) == sm &&
-                               (d.positions[end_m] / kPageTokens) == lpm) {
+                               ((d.positions[end_m] + d.global_pos_offset) / kPageTokens) == lpm) {
                             ++end_m;
                         }
                         const std::uint32_t* tbl_m =
@@ -844,7 +845,8 @@ __device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t* table =
         d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride;
 
-    const std::uint32_t q_pos = static_cast<std::uint32_t>(d.positions[row]);
+    const std::uint32_t g_off = (l.sliding_window == 0u) ? d.global_pos_offset : 0u;
+    const std::uint32_t q_pos = static_cast<std::uint32_t>(d.positions[row]) + g_off;
     const std::uint32_t min_pos =
         (l.sliding_window != 0u && q_pos + 1u > l.sliding_window)
             ? (q_pos + 1u - l.sliding_window)
@@ -856,12 +858,12 @@ __device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
     std::uint32_t anc_beg = 0u;
     std::uint32_t anc_end = 0u;
     if (has_tree) {
-        cend = (d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[row] : d.tree_committed_end;
+        cend = ((d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[row] : d.tree_committed_end) + g_off;
         anc_beg = d.tree_anc_offsets[row];
         anc_end = d.tree_anc_offsets[row + 1u];
         visible = cend;
         for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
-            const std::uint32_t av = d.tree_anc_positions[ai] + 1u;
+            const std::uint32_t av = d.tree_anc_positions[ai] + g_off + 1u;
             if (av > visible) visible = av;
         }
     }
@@ -1192,7 +1194,7 @@ __device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
                 tvis = true;
             } else {
                 for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
-                    if (d.tree_anc_positions[ai] == pos) {
+                    if (d.tree_anc_positions[ai] + g_off == pos) {
                         tvis = true;
                         break;
                     }
@@ -1334,11 +1336,12 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
         ? nullptr
         : (d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride);
 
-    std::uint32_t min_row_pos = d.positions[row_begin];
+    const std::uint32_t g_off = (l.sliding_window == 0u) ? d.global_pos_offset : 0u;
+    std::uint32_t min_row_pos = d.positions[row_begin] + g_off;
     std::uint32_t max_row_pos = min_row_pos;
     for (std::uint32_t r = 1u; r < row_count; ++r) {
         if ((row_begin + r) >= d.rows) break;
-        const std::uint32_t rp = d.positions[row_begin + r];
+        const std::uint32_t rp = d.positions[row_begin + r] + g_off;
         if (rp < min_row_pos) min_row_pos = rp;
         if (rp > max_row_pos) max_row_pos = rp;
     }
@@ -1370,7 +1373,7 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
     __shared__ float key_scale[16];
     __shared__ float value_scale[16];
 
-    const std::uint32_t row_pos = d.positions[row];
+    const std::uint32_t row_pos = d.positions[row] + g_off;
     const std::uint32_t visible = row_pos + 1u;
     const std::uint32_t row_min_pos =
         (l.sliding_window != 0u && visible > l.sliding_window) ? (visible - l.sliding_window) : 0u;
@@ -1378,7 +1381,7 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
         (d.has_tree_mask != 0u && d.tree_anc_offsets != nullptr && d.tree_anc_positions != nullptr &&
          (d.has_tree_mask_dev == nullptr || *d.has_tree_mask_dev != 0u));
     const std::uint32_t cend =
-        (d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[row] : d.tree_committed_end;
+        ((d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[row] : d.tree_committed_end) + g_off;
     const std::uint32_t anc_beg = has_tree ? d.tree_anc_offsets[row] : 0u;
     const std::uint32_t anc_end = has_tree ? d.tree_anc_offsets[row + 1u] : 0u;
 
@@ -1574,7 +1577,7 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
                         tok_ok = true;
                     } else {
                         for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
-                            if (d.tree_anc_positions[ai] == pos) {
+                            if (d.tree_anc_positions[ai] + g_off == pos) {
                                 tok_ok = true;
                                 break;
                             }
@@ -1672,7 +1675,8 @@ __device__ void attn_split_bf16_impl(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t qh = kvh * kMuseMcuQPerKv + q_half * 8u + wave;
     const std::uint32_t part_idx = (m * kMuseMcuQHeads + qh) * splits + split;
 
-    const std::uint32_t pm = static_cast<std::uint32_t>(d.positions[m]);
+    const std::uint32_t g_off = (l.sliding_window == 0u) ? d.global_pos_offset : 0u;
+    const std::uint32_t pm = static_cast<std::uint32_t>(d.positions[m]) + g_off;
     const std::uint32_t rmin =
         (l.sliding_window > 0u && pm >= l.sliding_window) ? (pm - l.sliding_window + 1u) : 0u;
     const bool has_tree = (d.has_tree_mask != 0u) &&
@@ -1682,12 +1686,12 @@ __device__ void attn_split_bf16_impl(const MuseMcuLayerNodeArgs* na) {
     std::uint32_t anc_beg = 0u;
     std::uint32_t anc_end = 0u;
     if (has_tree) {
-        cend = (d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[m] : d.tree_committed_end;
+        cend = ((d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[m] : d.tree_committed_end) + g_off;
         anc_beg = d.tree_anc_offsets[m];
         anc_end = d.tree_anc_offsets[m + 1u];
         max_vis_tokens = cend;
         for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
-            const std::uint32_t av = d.tree_anc_positions[ai] + 1u;
+            const std::uint32_t av = d.tree_anc_positions[ai] + g_off + 1u;
             if (av > max_vis_tokens) max_vis_tokens = av;
         }
     }
@@ -1761,7 +1765,7 @@ __device__ void attn_split_bf16_impl(const MuseMcuLayerNodeArgs* na) {
                 tree_page_mask = (cnt >= kPageTokens) ? 0xFFFFu : ((1u << cnt) - 1u);
             }
             for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
-                const std::uint32_t ap = d.tree_anc_positions[ai];
+                const std::uint32_t ap = d.tree_anc_positions[ai] + g_off;
                 if (ap >= page_base && ap < page_base + kPageTokens) {
                     tree_page_mask |= (1u << (ap - page_base));
                 }
@@ -4064,7 +4068,7 @@ void shelf_muse_mcu_qsa_score(const MuseMcuLayerNodeArgs* ap) {
         if (cta == 0u && warp == 0u && d.rows == 1u && d.slots[0] < d.qsa_max_sequences &&
             d.qsa_k_partial != nullptr && d.qsa_k_cache_i8 != nullptr) {
             const std::uint32_t slot = d.slots[0];
-            const std::uint32_t pos = d.positions[0];
+            const std::uint32_t pos = d.positions[0] + d.global_pos_offset;
             float* part = d.qsa_k_partial +
                 (static_cast<std::size_t>(slot) * kMuseMcuQsaGlobalLayers + gl) * kMuseMcuQsaHeadDim;
             const std::uint32_t sub = pos & 3u;
@@ -4106,7 +4110,7 @@ void shelf_muse_mcu_qsa_score(const MuseMcuLayerNodeArgs* ap) {
             }
         }
 
-        const std::uint32_t pos = (d.rows == 1u) ? d.positions[0] : 0u;
+        const std::uint32_t pos = (d.rows == 1u) ? (d.positions[0] + d.global_pos_offset) : 0u;
         const std::uint32_t visible = pos + 1u;
         const std::uint32_t cur_blocks = min(visible >> 2u, d.qsa_max_blocks);
         const std::uint32_t far_end =
@@ -4233,7 +4237,7 @@ void shelf_muse_mcu_qsa_select(const MuseMcuLayerNodeArgs* ap) {
     const std::uint32_t gl = l.global_layer_index;
     if (d.qsa_active != 0u && gl < kMuseMcuQsaGlobalLayers && blockIdx.x == 0u &&
         d.qsa_fallback_flags != nullptr && d.qsa_sel_pages != nullptr) {
-        const std::uint32_t pos = (d.rows == 1u) ? d.positions[0] : 0u;
+        const std::uint32_t pos = (d.rows == 1u) ? (d.positions[0] + d.global_pos_offset) : 0u;
         const std::uint32_t visible = pos + 1u;
         const std::uint32_t cur_blocks = min(visible >> 2u, d.qsa_max_blocks);
         const std::uint32_t far_end =

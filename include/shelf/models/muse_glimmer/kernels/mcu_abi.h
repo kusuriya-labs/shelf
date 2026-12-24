@@ -337,6 +337,7 @@ struct alignas(64) MuseMcuDynamicArgs {
     std::uint32_t dstreamer_cond_rank = 0u;
     std::int32_t dstreamer_mask_token_id = 201818;
     float dstreamer_alpha = 1.0f;
+    std::uint32_t global_pos_offset = 0u;
 };
 
 struct alignas(64) MuseMcuLayerNodeArgs {

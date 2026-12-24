@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/kv_bank.h>
 #include <shelf/models/muse_glimmer/kernels/qsa_teacher_dump.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/sidecar_v6.h>
@@ -383,6 +384,14 @@ Status run_muse_glimmer_body(
         }
         const std::size_t combine_bytes = static_cast<std::size_t>(rows) * h *
             (reduce_dtype == RT::ValueDType::F32 ? sizeof(float) : sizeof(bf16_t));
+        MuseKvBankStepView kv_bank_view{};
+        int kv_bank_dev = 0;
+        if (!body_capturing && ctx.num_requests == 1u && global_muse_kv_bank().mount_active()) {
+            (void)hipGetDevice(&kv_bank_dev);
+            const Status bst = global_muse_kv_bank().prepare_step_view(
+                ctx, kv_bank_dev, true, stream, kv_bank_view);
+            if (!bst.ok()) return bst;
+        }
         for (std::uint32_t i = 0u; i < num_layers; ++i) {
             const auto& l = st.layers[i];
             DirectWorkspace::Scope layer_scope(ws);
@@ -587,6 +596,33 @@ Status run_muse_glimmer_body(
                     s = direct_paged_attention(attn_req, ctx, stream);
                     if (!s.ok()) return s;
                 } else {
+                    struct ScopedGlobalBankGuard {
+                        HostExecutionContext& c;
+                        ::shelf::state::SequenceBlockTableDeviceView saved_bt;
+                        const std::uint32_t* saved_pos;
+                        std::uint32_t saved_vis;
+                        bool active;
+                        ScopedGlobalBankGuard(HostExecutionContext& ctx_ref, const MuseKvBankStepView& v) noexcept
+                            : c(ctx_ref),
+                              saved_bt(ctx_ref.model_state.block_table),
+                              saved_pos(ctx_ref.row_positions),
+                              saved_vis(ctx_ref.spec.max_visible_tokens),
+                              active(v.active) {
+                            if (active) {
+                                c.model_state.block_table = v.table;
+                                c.row_positions = v.shifted_positions;
+                                c.spec.max_visible_tokens = saved_vis + v.pos_offset;
+                            }
+                        }
+                        ~ScopedGlobalBankGuard() noexcept {
+                            if (active) {
+                                c.model_state.block_table = saved_bt;
+                                c.row_positions = saved_pos;
+                                c.spec.max_visible_tokens = saved_vis;
+                            }
+                        }
+                    } global_bank_guard(ctx, kv_bank_view);
+
                     const std::uint32_t kv_layer = st.uses_swa_ring ? l.global_layer_index : i;
                     s = direct_kv_append(kv_layer, k_ready, kv, v, kv, kv, d, ctx, stream);
                     if (!s.ok()) return s;
@@ -951,6 +987,13 @@ Status run_muse_glimmer_body(
                 }
             }
         }
+    }
+
+    if (!body_capturing && global_muse_kv_bank().capture_armed()) {
+        int cap_dev = 0;
+        (void)hipGetDevice(&cap_dev);
+        const Status cst = global_muse_kv_bank().maybe_capture_prefill(ctx, cap_dev, stream);
+        if (!cst.ok()) return cst;
     }
 
     return run_muse_glimmer_direct_tail(st, ws, token_hidden, ctx, stream, tp);

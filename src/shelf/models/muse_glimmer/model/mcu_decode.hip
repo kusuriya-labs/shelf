@@ -17,6 +17,7 @@
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/kv_bank.h>
 #include <shelf/models/muse_glimmer/dstreamer.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/sidecar_v6.h>
@@ -965,7 +966,8 @@ bool muse_glimmer_mcu_context_eligible(
     const bool needs_sidecar_mcu =
         global_muse_sidecar_v6().needs_mcu_route() ||
         global_muse_franken_ple().fast_active() ||
-        global_muse_qsa_sidecar().fast_active();
+        global_muse_qsa_sidecar().fast_active() ||
+        global_muse_kv_bank().mount_active();
     if (!needs_sidecar_mcu &&
         tp_size <= 1u && has_verify && num_requests == 1u &&
         (rows == 16u || max_visible_tokens > 8192u)) {
@@ -1283,6 +1285,16 @@ Status try_muse_glimmer_mcu(
     dyn.has_tree_mask_dev = ctx.spec.tree_has_mask_dev;
     dyn.slots = ctx.row_sequence_slots;
     dyn.table = ctx.model_state.block_table;
+    MuseKvBankStepView bank_view{};
+    if (global_muse_kv_bank().mount_active() && ctx.num_requests == 1u) {
+        const Status bst = global_muse_kv_bank().prepare_step_view(
+            ctx, rt->device, false, stream, bank_view);
+        if (!bst.ok()) return bst;
+        if (bank_view.active) {
+            dyn.table = bank_view.table;
+            dyn.global_pos_offset = bank_view.pos_offset;
+        }
+    }
     dyn.kv_rotg4 = ctx.model_state.kv_rotg4;
     dyn.kv_bf16 = ctx.model_state.kv_bf16;
     if (swa_view != nullptr) {
@@ -1300,10 +1312,11 @@ Status try_muse_glimmer_mcu(
 
     const std::uint32_t vis_tok = std::max(ctx.spec.max_visible_tokens, rows);
     const std::uint32_t swa_vis_tok = (rt->swa_window != 0u) ? std::min(vis_tok, rt->swa_window) : vis_tok;
+    const std::uint32_t global_vis_tok = vis_tok + dyn.global_pos_offset;
     const std::uint32_t attn_splits_swa =
         choose_mcu_attn_splits(rows, swa_vis_tok, is_rotg4, use_verify_shared, verify_groups, expected_kv_heads);
     const std::uint32_t attn_splits_global =
-        choose_mcu_attn_splits(rows, vis_tok, is_rotg4, use_verify_shared, verify_groups, expected_kv_heads);
+        choose_mcu_attn_splits(rows, global_vis_tok, is_rotg4, use_verify_shared, verify_groups, expected_kv_heads);
 
     dyn.kv_is_rotg4 = is_rotg4 ? 1u : 0u;
     dyn.kv_k_bits = is_rotg4 ? ctx.model_state.kv_rotg4.format.k_bits : 4u;
