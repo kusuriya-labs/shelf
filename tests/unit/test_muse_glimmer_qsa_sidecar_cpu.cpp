@@ -43,10 +43,12 @@ int main() {
 
     shelf::muse_glimmer::MuseQsaConfig cfg{};
     cfg.enabled = true;
+    cfg.local_blocks = 99999u;
     cfg.budget_blocks = 99999u;
     cfg.fallback_mass_th = 2.5f;
     rt.set_config(cfg);
     const auto clamped = rt.config();
+    if (clamped.local_blocks != 3072u) return fail("local_blocks clamp failed");
     if (clamped.budget_blocks != 2048u) return fail("budget_blocks clamp failed");
     if (clamped.fallback_mass_th != 1.0f) return fail("fallback_mass_th clamp failed");
     if (rt.fast_active()) return fail("active must remain false without loaded weights");

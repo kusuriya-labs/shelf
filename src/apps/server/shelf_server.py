@@ -1364,6 +1364,10 @@ def build_server_parser(basic_only: bool = False):
                         help="QSA 遠距離ブロック予算（4 トークン/ブロック、既定 512 = 2048 tok）")
     parser.add_argument("--sidecar-v7-qsa-fallback-th", type=float, default=0.88,
                         help="QSA 層別 GA ロールバック閾値（Top-K 質量比、既定 0.88）")
+    parser.add_argument("--sidecar-v7-qsa-pin-recent", type=int, default=0,
+                        help="QSA 生成ウィンドウの直近ピン留めトークン数（例: 4096〜12288、0 で既定 512）")
+    parser.add_argument("--sidecar-v7-qsa-sparse-prefill", action="store_true",
+                        help="QSA ガイド付き Sparse Prefill を有効化（16K 超の Prefill 高速化、既定 OFF）")
     parser.add_argument("--sidecar-v7-ple-dir", default=None,
                         help="Qwen4 PLE ドナーモデルディレクトリ（オプトイン知識移植）")
     parser.add_argument("--sidecar-v7-ple-bridge", default=None,
@@ -1920,6 +1924,8 @@ async def _serve(opts) -> int:
                 qsa_path=opts.sidecar_v7_qsa,
                 budget_blocks=int(getattr(opts, "sidecar_v7_qsa_budget", 512)),
                 fallback_mass_th=float(getattr(opts, "sidecar_v7_qsa_fallback_th", 0.88)),
+                pin_recent_tokens=int(getattr(opts, "sidecar_v7_qsa_pin_recent", 0)),
+                sparse_prefill=bool(getattr(opts, "sidecar_v7_qsa_sparse_prefill", False)),
             )
             _log(
                 f"MuseGlimmer QSA sidecar enabled (qsa={opts.sidecar_v7_qsa}, "

@@ -1248,7 +1248,9 @@ Status try_muse_glimmer_mcu(
                 want_qsa = true;
                 dyn.qsa_active = 1u;
                 dyn.qsa_w_q = qv.w_q;
+                dyn.qsa_w_q_scale = qv.w_q_scale;
                 dyn.qsa_w_k = qv.w_k;
+                dyn.qsa_w_k_scale = qv.w_k_scale;
                 dyn.qsa_q_ln = qv.q_ln;
                 dyn.qsa_k_ln = qv.k_ln;
                 dyn.qsa_head_scale = qv.head_scale;

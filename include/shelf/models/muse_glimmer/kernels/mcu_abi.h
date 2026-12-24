@@ -85,7 +85,7 @@ inline constexpr const char* kMuseMcuSymQsaSelect = "shelf_muse_mcu_qsa_select";
 inline constexpr std::uint32_t kMuseMcuQsaGlobalLayers = 13u;
 inline constexpr std::uint32_t kMuseMcuQsaQHeads = 4u;
 inline constexpr std::uint32_t kMuseMcuQsaHeadDim = 128u;
-inline constexpr std::uint32_t kMuseMcuQsaMaxSelPages = 1024u;
+inline constexpr std::uint32_t kMuseMcuQsaMaxSelPages = 2048u;
 inline constexpr std::uint32_t kMuseMcuQsaScoreCtas = 16u;
 
 inline constexpr std::uint32_t kMuseMcuMaxKvMaskSpans = 8u;
@@ -291,8 +291,10 @@ struct alignas(64) MuseMcuDynamicArgs {
     std::uint32_t sleep_lora_rank = 0u;
     float sleep_lora_scale = 0.0f;
     std::uint32_t qsa_active = 0u;
-    const bf16_t* qsa_w_q = nullptr;
-    const bf16_t* qsa_w_k = nullptr;
+    const std::int8_t* qsa_w_q = nullptr;
+    const float* qsa_w_q_scale = nullptr;
+    const std::int8_t* qsa_w_k = nullptr;
+    const float* qsa_w_k_scale = nullptr;
     const float* qsa_q_ln = nullptr;
     const float* qsa_k_ln = nullptr;
     const float* qsa_head_scale = nullptr;

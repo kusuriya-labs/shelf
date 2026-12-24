@@ -17,9 +17,10 @@ inline constexpr std::uint32_t kMuseQsaHiddenSize = 6656u;
 inline constexpr std::uint32_t kMuseQsaQHeads = 4u;
 inline constexpr std::uint32_t kMuseQsaHeadDim = 128u;
 inline constexpr std::uint32_t kMuseQsaCompressRatio = 4u;
-inline constexpr std::uint32_t kMuseQsaMaxSelPages = 1024u;
+inline constexpr std::uint32_t kMuseQsaMaxSelPages = 2048u;
 inline constexpr std::uint32_t kMuseQsaMaxScoreBlocks = 262144u;
 inline constexpr std::uint32_t kMuseQsaMaxCtas = 16u;
+inline constexpr std::uint32_t kMuseQsaPrefillTileRows = 64u;
 
 struct MuseQsaConfig {
     bool enabled = false;
@@ -40,8 +41,10 @@ struct MuseQsaStats {
 };
 
 struct MuseQsaDeviceView {
-    const bf16_t* w_q = nullptr;
-    const bf16_t* w_k = nullptr;
+    const std::int8_t* w_q = nullptr;
+    const float* w_q_scale = nullptr;
+    const std::int8_t* w_k = nullptr;
+    const float* w_k_scale = nullptr;
     const float* q_ln = nullptr;
     const float* k_ln = nullptr;
     const float* head_scale = nullptr;
@@ -99,6 +102,21 @@ public:
         const ::shelf::execution::HostExecutionContext& ctx,
         hipStream_t stream);
 
+    Status try_sparse_prefill(
+        std::uint32_t kv_layer_idx,
+        std::uint32_t global_layer_idx,
+        const bf16_t* q_ready,
+        std::uint32_t q_row_stride,
+        float* output,
+        std::uint32_t output_row_stride,
+        std::uint32_t q_heads,
+        std::uint32_t kv_heads,
+        std::uint32_t head_dim,
+        float scale,
+        const ::shelf::execution::HostExecutionContext& ctx,
+        hipStream_t stream,
+        bool& executed);
+
     Status shutdown() noexcept;
 
 private:
@@ -111,8 +129,10 @@ private:
     MuseQsaConfig cfg_{};
     std::string loaded_path_;
 
-    std::vector<bf16_t> host_w_q_;
-    std::vector<bf16_t> host_w_k_;
+    std::vector<std::int8_t> host_w_q_i8_;
+    std::vector<float> host_w_q_scale_;
+    std::vector<std::int8_t> host_w_k_i8_;
+    std::vector<float> host_w_k_scale_;
     std::vector<float> host_q_ln_;
     std::vector<float> host_k_ln_;
     std::vector<float> host_head_scale_;
@@ -122,10 +142,20 @@ private:
     std::uint32_t alloc_max_seq_ = 0u;
     std::uint32_t alloc_max_blocks_ = 0u;
     std::uint32_t alloc_prefill_rows_ = 0u;
+    std::uint32_t alloc_pf_tiles_ = 0u;
+    std::uint32_t alloc_pf_pages_ = 0u;
     bf16_t* d_prefill_norm_ = nullptr;
+    float* d_pf_tile_q_ = nullptr;
+    float* d_pf_tile_scores_ = nullptr;
+    float* d_pf_chunk_scores_ = nullptr;
+    std::uint32_t* d_pf_chunk_pages_ = nullptr;
+    std::uint32_t* d_pf_active_k_ = nullptr;
+    std::uint32_t* d_pf_tile_bits_ = nullptr;
 
-    bf16_t* d_w_q_ = nullptr;
-    bf16_t* d_w_k_ = nullptr;
+    std::int8_t* d_w_q_ = nullptr;
+    float* d_w_q_scale_ = nullptr;
+    std::int8_t* d_w_k_ = nullptr;
+    float* d_w_k_scale_ = nullptr;
     float* d_q_ln_ = nullptr;
     float* d_k_ln_ = nullptr;
     float* d_head_scale_ = nullptr;

@@ -573,7 +573,16 @@ Status run_muse_glimmer_body(
                     }
 
                     bool sparse_prefill_done = false;
-                    if (sparse_active &&
+                    if (!tp_on && l.global_layer_index != UINT32_MAX &&
+                        global_muse_qsa_sidecar().fast_active()) {
+                        s = global_muse_qsa_sidecar().try_sparse_prefill(
+                            kv_layer, l.global_layer_index,
+                            q_ready, q, context, q,
+                            st.num_attention_heads, st.num_key_value_heads, d,
+                            st.sm_scale, ctx, stream, sparse_prefill_done);
+                        if (!s.ok()) return s;
+                    }
+                    if (!sparse_prefill_done && sparse_active &&
                         l.global_layer_index != UINT32_MAX && st.sparse_state.initialized()) {
                         s = try_muse_glimmer_sparse_prefill(
                             st.sparse_state, sparse_cfg, kv_layer, l.global_layer_index,

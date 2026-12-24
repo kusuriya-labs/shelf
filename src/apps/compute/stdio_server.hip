@@ -766,6 +766,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     cfg.force_full_ga = request.value("force_full_ga", cfg.force_full_ga);
                     cfg.sink_blocks = request.value("sink_blocks", cfg.sink_blocks);
                     cfg.local_blocks = request.value("local_blocks", cfg.local_blocks);
+                    if (request.contains("pin_recent_tokens") && request["pin_recent_tokens"].is_number_unsigned()) {
+                        const std::uint32_t pin_toks = request["pin_recent_tokens"].get<std::uint32_t>();
+                        if (pin_toks > 0u) {
+                            cfg.local_blocks = std::max<std::uint32_t>(128u, (pin_toks + 3u) >> 2u);
+                        }
+                    }
                     cfg.budget_blocks = request.value("budget_blocks", cfg.budget_blocks);
                     cfg.min_sparse_tokens = request.value("min_sparse_tokens", cfg.min_sparse_tokens);
                     cfg.fallback_mass_th = request.value("fallback_mass_th", cfg.fallback_mass_th);

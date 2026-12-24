@@ -3867,14 +3867,18 @@ void shelf_muse_mcu_qsa_proj(const MuseMcuLayerNodeArgs* ap) {
     const std::uint32_t sub_cta = blockIdx.x & 15u;
     if (d.qsa_active != 0u && d.rows == 1u && gl < kMuseMcuQsaGlobalLayers &&
         head_slot < (kMuseMcuQsaQHeads + 1u) &&
-        d.qsa_w_q != nullptr && d.qsa_w_k != nullptr && d.qsa_q_scratch != nullptr) {
+        d.qsa_w_q != nullptr && d.qsa_w_k != nullptr &&
+        d.qsa_w_q_scale != nullptr && d.qsa_w_k_scale != nullptr &&
+        d.qsa_q_scratch != nullptr) {
         const MuseMcuWorkspace& w = *d.workspace;
         const std::uint32_t tid = threadIdx.x;
         const std::uint32_t wave = tid >> 5u;
         const std::uint32_t lane = tid & 31u;
         const std::uint32_t row = (sub_cta << 3u) + wave;
         __shared__ float s_wred[8];
+        __shared__ float s_wmax[8];
         __shared__ alignas(16) bf16_t s_hnorm[kMuseMcuHidden];
+        __shared__ alignas(16) std::int8_t s_hi8[kMuseMcuHidden];
 
         float ss = 0.0f;
         for (std::uint32_t k4 = tid; k4 < kMuseMcuHidden / 4u; k4 += 256u) {
@@ -3893,52 +3897,79 @@ void shelf_muse_mcu_qsa_proj(const MuseMcuLayerNodeArgs* ap) {
         for (std::uint32_t wi = 0u; wi < 8u; ++wi) tot_ss += s_wred[wi];
         const float inv_rms = rsqrtf(tot_ss * (1.0f / static_cast<float>(kMuseMcuHidden)) + d.rms_norm_eps);
 
+        float lmax = 0.0f;
         for (std::uint32_t k4 = tid; k4 < kMuseMcuHidden / 4u; k4 += 256u) {
             const std::uint32_t base = k4 * 4u;
             const uint2 h4 = *reinterpret_cast<const uint2*>(w.hidden[0] + base);
             const uint2 n4 = *reinterpret_cast<const uint2*>(l.input_layernorm + base);
-            auto norm_one = [&](std::uint16_t hb, std::uint16_t nb) -> std::uint16_t {
-                return to_bf16(bf16_bits_to_f32(hb) * inv_rms * (1.0f + bf16_bits_to_f32(nb))).data;
-            };
+            const float v0 = bf16_bits_to_f32(static_cast<std::uint16_t>(h4.x & 0xFFFFu)) * inv_rms *
+                             (1.0f + bf16_bits_to_f32(static_cast<std::uint16_t>(n4.x & 0xFFFFu)));
+            const float v1 = bf16_bits_to_f32(static_cast<std::uint16_t>(h4.x >> 16u)) * inv_rms *
+                             (1.0f + bf16_bits_to_f32(static_cast<std::uint16_t>(n4.x >> 16u)));
+            const float v2 = bf16_bits_to_f32(static_cast<std::uint16_t>(h4.y & 0xFFFFu)) * inv_rms *
+                             (1.0f + bf16_bits_to_f32(static_cast<std::uint16_t>(n4.y & 0xFFFFu)));
+            const float v3 = bf16_bits_to_f32(static_cast<std::uint16_t>(h4.y >> 16u)) * inv_rms *
+                             (1.0f + bf16_bits_to_f32(static_cast<std::uint16_t>(n4.y >> 16u)));
+            lmax = fmaxf(lmax, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
             const uint2 out4 = make_uint2(
-                static_cast<std::uint32_t>(norm_one(static_cast<std::uint16_t>(h4.x & 0xFFFFu), static_cast<std::uint16_t>(n4.x & 0xFFFFu))) |
-                    (static_cast<std::uint32_t>(norm_one(static_cast<std::uint16_t>(h4.x >> 16u), static_cast<std::uint16_t>(n4.x >> 16u))) << 16u),
-                static_cast<std::uint32_t>(norm_one(static_cast<std::uint16_t>(h4.y & 0xFFFFu), static_cast<std::uint16_t>(n4.y & 0xFFFFu))) |
-                    (static_cast<std::uint32_t>(norm_one(static_cast<std::uint16_t>(h4.y >> 16u), static_cast<std::uint16_t>(n4.y >> 16u))) << 16u));
+                static_cast<std::uint32_t>(to_bf16(v0).data) | (static_cast<std::uint32_t>(to_bf16(v1).data) << 16u),
+                static_cast<std::uint32_t>(to_bf16(v2).data) | (static_cast<std::uint32_t>(to_bf16(v3).data) << 16u));
             *reinterpret_cast<uint2*>(s_hnorm + base) = out4;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor(lmax, off));
+        if (lane == 0u) s_wmax[wave] = lmax;
+        __syncthreads();
+        float amax = 0.0f;
+        #pragma unroll
+        for (std::uint32_t wi = 0u; wi < 8u; ++wi) amax = fmaxf(amax, s_wmax[wi]);
+        const float h_scale = fmaxf(amax / 127.0f, 1e-8f);
+        const float inv_h_scale = 1.0f / h_scale;
+
+        for (std::uint32_t k4 = tid; k4 < kMuseMcuHidden / 4u; k4 += 256u) {
+            const std::uint32_t base = k4 * 4u;
+            const uint2 h4 = *reinterpret_cast<const uint2*>(s_hnorm + base);
+            auto qi = [&](std::uint16_t hb) -> std::uint8_t {
+                const int qv = static_cast<int>(rintf(fmaxf(-127.0f, fminf(127.0f, bf16_bits_to_f32(hb) * inv_h_scale))));
+                return static_cast<std::uint8_t>(static_cast<std::int8_t>(qv));
+            };
+            const std::uint32_t pk =
+                static_cast<std::uint32_t>(qi(static_cast<std::uint16_t>(h4.x & 0xFFFFu))) |
+                (static_cast<std::uint32_t>(qi(static_cast<std::uint16_t>(h4.x >> 16u))) << 8u) |
+                (static_cast<std::uint32_t>(qi(static_cast<std::uint16_t>(h4.y & 0xFFFFu))) << 16u) |
+                (static_cast<std::uint32_t>(qi(static_cast<std::uint16_t>(h4.y >> 16u))) << 24u);
+            *reinterpret_cast<std::uint32_t*>(s_hi8 + base) = pk;
         }
         __syncthreads();
 
-        const bf16_t* w_row = nullptr;
+        const std::int8_t* w_row = nullptr;
+        float w_scale = 1.0f;
         if (head_slot < kMuseMcuQsaQHeads) {
-            const std::size_t q_layer_stride =
-                static_cast<std::size_t>(kMuseMcuQsaQHeads) * kMuseMcuQsaHeadDim * kMuseMcuHidden;
-            w_row = d.qsa_w_q + static_cast<std::size_t>(gl) * q_layer_stride +
-                    (static_cast<std::size_t>(head_slot) * kMuseMcuQsaHeadDim + row) * kMuseMcuHidden;
+            const std::size_t q_row_idx =
+                static_cast<std::size_t>(gl) * (kMuseMcuQsaQHeads * kMuseMcuQsaHeadDim) +
+                static_cast<std::size_t>(head_slot) * kMuseMcuQsaHeadDim + row;
+            w_row = d.qsa_w_q + q_row_idx * kMuseMcuHidden;
+            w_scale = d.qsa_w_q_scale[q_row_idx];
         } else {
-            const std::size_t k_layer_stride =
-                static_cast<std::size_t>(kMuseMcuQsaHeadDim) * kMuseMcuHidden;
-            w_row = d.qsa_w_k + static_cast<std::size_t>(gl) * k_layer_stride +
-                    static_cast<std::size_t>(row) * kMuseMcuHidden;
+            const std::size_t k_row_idx =
+                static_cast<std::size_t>(gl) * kMuseMcuQsaHeadDim + row;
+            w_row = d.qsa_w_k + k_row_idx * kMuseMcuHidden;
+            w_scale = d.qsa_w_k_scale[k_row_idx];
         }
 
-        float dot = 0.0f;
-        for (std::uint32_t k4 = lane; k4 < kMuseMcuHidden / 4u; k4 += 32u) {
-            const std::uint32_t base = k4 * 4u;
-            const uint2 h4 = *reinterpret_cast<const uint2*>(s_hnorm + base);
-            const uint2 w4 = *reinterpret_cast<const uint2*>(w_row + base);
-            dot += bf16_bits_to_f32(static_cast<std::uint16_t>(h4.x & 0xFFFFu)) *
-                   bf16_bits_to_f32(static_cast<std::uint16_t>(w4.x & 0xFFFFu));
-            dot += bf16_bits_to_f32(static_cast<std::uint16_t>(h4.x >> 16u)) *
-                   bf16_bits_to_f32(static_cast<std::uint16_t>(w4.x >> 16u));
-            dot += bf16_bits_to_f32(static_cast<std::uint16_t>(h4.y & 0xFFFFu)) *
-                   bf16_bits_to_f32(static_cast<std::uint16_t>(w4.y & 0xFFFFu));
-            dot += bf16_bits_to_f32(static_cast<std::uint16_t>(h4.y >> 16u)) *
-                   bf16_bits_to_f32(static_cast<std::uint16_t>(w4.y >> 16u));
+        std::int32_t acc = 0;
+        for (std::uint32_t k8 = lane; k8 < kMuseMcuHidden / 8u; k8 += 32u) {
+            const std::uint32_t base = k8 * 8u;
+            const uint2 h8 = *reinterpret_cast<const uint2*>(s_hi8 + base);
+            const uint2 w8 = *reinterpret_cast<const uint2*>(w_row + base);
+            acc = __builtin_amdgcn_sudot4(true, static_cast<std::int32_t>(h8.x), true, static_cast<std::int32_t>(w8.x), acc, false);
+            acc = __builtin_amdgcn_sudot4(true, static_cast<std::int32_t>(h8.y), true, static_cast<std::int32_t>(w8.y), acc, false);
         }
-        dot = device::wave32_sum(dot);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
         if (lane == 0u) {
-            d.qsa_q_scratch[head_slot * kMuseMcuQsaHeadDim + row] = dot;
+            d.qsa_q_scratch[head_slot * kMuseMcuQsaHeadDim + row] =
+                static_cast<float>(acc) * (h_scale * w_scale);
         }
     }
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
@@ -4021,27 +4052,40 @@ void shelf_muse_mcu_qsa_score(const MuseMcuLayerNodeArgs* ap) {
         } else {
             const std::uint32_t slot = d.slots[0];
 
-            float q0[4], q1[4], q2[4], q3[4];
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            #pragma unroll
-            for (std::uint32_t e = 0u; e < 4u; ++e) {
-                q0[e] = d.qsa_q_scratch[0u * 128u + d0 + e]; s0 += q0[e] * q0[e];
-                q1[e] = d.qsa_q_scratch[1u * 128u + d0 + e]; s1 += q1[e] * q1[e];
-                q2[e] = d.qsa_q_scratch[2u * 128u + d0 + e]; s2 += q2[e] * q2[e];
-                q3[e] = d.qsa_q_scratch[3u * 128u + d0 + e]; s3 += q3[e] * q3[e];
-            }
-            const float inv0 = rsqrtf(device::wave32_sum(s0) * (1.0f / 128.0f) + 1e-5f);
-            const float inv1 = rsqrtf(device::wave32_sum(s1) * (1.0f / 128.0f) + 1e-5f);
-            const float inv2 = rsqrtf(device::wave32_sum(s2) * (1.0f / 128.0f) + 1e-5f);
-            const float inv3 = rsqrtf(device::wave32_sum(s3) * (1.0f / 128.0f) + 1e-5f);
-            #pragma unroll
-            for (std::uint32_t e = 0u; e < 4u; ++e) {
-                const float qln = d.qsa_q_ln[gl * 128u + d0 + e];
-                q0[e] *= inv0 * qln;
-                q1[e] *= inv1 * qln;
-                q2[e] *= inv2 * qln;
-                q3[e] *= inv3 * qln;
-            }
+            auto prep_q_pack = [&](std::uint32_t h_idx, float& out_sc) -> std::int32_t {
+                float qv[4];
+                float sq = 0.0f;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    qv[e] = d.qsa_q_scratch[h_idx * 128u + d0 + e];
+                    sq += qv[e] * qv[e];
+                }
+                const float inv_r = rsqrtf(device::wave32_sum(sq) * (1.0f / 128.0f) + 1e-5f);
+                float am = 0.0f;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    qv[e] *= inv_r * d.qsa_q_ln[gl * 128u + d0 + e];
+                    am = fmaxf(am, fabsf(qv[e]));
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor(am, off));
+                const float qsc = fmaxf(am / 127.0f, 1e-8f);
+                const float inv_qsc = 1.0f / qsc;
+                out_sc = qsc * 0.08838834764831845f;
+                std::uint32_t pk = 0u;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    const int qi = static_cast<int>(rintf(fmaxf(-127.0f, fminf(127.0f, qv[e] * inv_qsc))));
+                    pk |= (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(qi))) << (e * 8u));
+                }
+                return static_cast<std::int32_t>(pk);
+            };
+            float qsc0, qsc1, qsc2, qsc3;
+            const std::int32_t qp0 = prep_q_pack(0u, qsc0);
+            const std::int32_t qp1 = prep_q_pack(1u, qsc1);
+            const std::int32_t qp2 = prep_q_pack(2u, qsc2);
+            const std::int32_t qp3 = prep_q_pack(3u, qsc3);
+
             const float hs0 = d.qsa_head_scale[gl * 4u + 0u];
             const float hs1 = d.qsa_head_scale[gl * 4u + 1u];
             const float hs2 = d.qsa_head_scale[gl * 4u + 2u];
@@ -4056,27 +4100,29 @@ void shelf_muse_mcu_qsa_score(const MuseMcuLayerNodeArgs* ap) {
             const std::int8_t* k_base = d.qsa_k_cache_i8 + layer_blk_base * kMuseMcuQsaHeadDim;
             const float* sc_base = d.qsa_k_cache_scale + layer_blk_base;
 
-            constexpr float kInvSqrt128Q = 0.08838834764831845f;
             float w_sum = 0.0f;
             float w_max = 0.0f;
             for (std::uint32_t b = sink + cta * 8u + warp; b < far_end; b += kMuseMcuQsaScoreCtas * 8u) {
                 const float ksc = sc_base[b];
-                const std::uint32_t kpack = *reinterpret_cast<const std::uint32_t*>(
+                const std::int32_t kpack = *reinterpret_cast<const std::int32_t*>(
                     k_base + static_cast<std::size_t>(b) * kMuseMcuQsaHeadDim + d0);
-                const float k0 = static_cast<float>(static_cast<std::int8_t>(kpack & 0xFFu)) * ksc;
-                const float k1 = static_cast<float>(static_cast<std::int8_t>((kpack >> 8u) & 0xFFu)) * ksc;
-                const float k2 = static_cast<float>(static_cast<std::int8_t>((kpack >> 16u) & 0xFFu)) * ksc;
-                const float k3 = static_cast<float>(static_cast<std::int8_t>((kpack >> 24u) & 0xFFu)) * ksc;
-                const float d0v = device::wave32_sum(q0[0]*k0 + q0[1]*k1 + q0[2]*k2 + q0[3]*k3) * kInvSqrt128Q;
-                const float d1v = device::wave32_sum(q1[0]*k0 + q1[1]*k1 + q1[2]*k2 + q1[3]*k3) * kInvSqrt128Q;
-                const float d2v = device::wave32_sum(q2[0]*k0 + q2[1]*k1 + q2[2]*k2 + q2[3]*k3) * kInvSqrt128Q;
-                const float d3v = device::wave32_sum(q3[0]*k0 + q3[1]*k1 + q3[2]*k2 + q3[3]*k3) * kInvSqrt128Q;
-                const float sc =
-                    fmaxf(d0v - hb0, 0.0f) * hs0 +
-                    fmaxf(d1v - hb1, 0.0f) * hs1 +
-                    fmaxf(d2v - hb2, 0.0f) * hs2 +
-                    fmaxf(d3v - hb3, 0.0f) * hs3;
+                std::int32_t i0 = __builtin_amdgcn_sudot4(true, qp0, true, kpack, 0, false);
+                std::int32_t i1 = __builtin_amdgcn_sudot4(true, qp1, true, kpack, 0, false);
+                std::int32_t i2 = __builtin_amdgcn_sudot4(true, qp2, true, kpack, 0, false);
+                std::int32_t i3 = __builtin_amdgcn_sudot4(true, qp3, true, kpack, 0, false);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    i0 += __shfl_xor(i0, off);
+                    i1 += __shfl_xor(i1, off);
+                    i2 += __shfl_xor(i2, off);
+                    i3 += __shfl_xor(i3, off);
+                }
                 if (lane == 0u) {
+                    const float sc =
+                        fmaxf(static_cast<float>(i0) * (qsc0 * ksc) - hb0, 0.0f) * hs0 +
+                        fmaxf(static_cast<float>(i1) * (qsc1 * ksc) - hb1, 0.0f) * hs1 +
+                        fmaxf(static_cast<float>(i2) * (qsc2 * ksc) - hb2, 0.0f) * hs2 +
+                        fmaxf(static_cast<float>(i3) * (qsc3 * ksc) - hb3, 0.0f) * hs3;
                     d.qsa_score_scratch[b] = sc;
                     w_sum += sc;
                     w_max = fmaxf(w_max, sc);
@@ -4158,7 +4204,6 @@ void shelf_muse_mcu_qsa_select(const MuseMcuLayerNodeArgs* ap) {
             if (s_fallback == 0u) {
                 const float inv_max = 255.0f / s_max_sc;
                 constexpr float kInvTauLog2E = 2.8853900817779268f;
-                const float zero_prob = device::fast_exp2_f32(-s_max_sc * kInvTauLog2E);
                 std::uint32_t zero_cnt = 0u;
                 for (std::uint32_t b = sink + tid; b < far_end; b += 256u) {
                     const float sc = d.qsa_score_scratch[b];
@@ -4173,7 +4218,6 @@ void shelf_muse_mcu_qsa_select(const MuseMcuLayerNodeArgs* ap) {
                 }
                 if (zero_cnt > 0u) {
                     atomicAdd(&s_hist[0], zero_cnt);
-                    atomicAdd(&s_bsum[0], static_cast<float>(zero_cnt) * zero_prob);
                 }
                 __syncthreads();
 
