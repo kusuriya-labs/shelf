@@ -1759,6 +1759,7 @@ Result<PendingBatch> submit_co_batch(
     const bool needs_qsa_for_graph = executor.direct_needs_qsa_workspace;
     const bool graph_eligible =
         !resident_decode &&
+        (!custom_decode.disable_graph_capture || !custom_decode.disable_graph_capture(ctx)) &&
         !eager_adaptive_verify && !executor.graph_failed &&
         capture_count == 0u &&
         (qsa_graph_enabled || !needs_qsa_for_graph) &&

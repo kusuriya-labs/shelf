@@ -267,6 +267,7 @@ struct ExecutorConfig {
         ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
         ::shelf::execution::CustomProgramEligibleFn resident_eligible = nullptr;
+        ::shelf::execution::CustomProgramEligibleFn disable_graph_capture = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn release_resident = nullptr;
         ::shelf::execution::CustomVerifyBatchRowBudgetFn verify_batch_row_budget = nullptr;
         const DFlash2AdaptiveCostProfile* dflash2_adaptive_profile = nullptr;

@@ -962,7 +962,11 @@ bool muse_glimmer_mcu_context_eligible(
         return false;
     }
     const bool has_verify = (rows > num_requests);
-    if (!global_muse_sidecar_v6().needs_mcu_route() &&
+    const bool needs_sidecar_mcu =
+        global_muse_sidecar_v6().needs_mcu_route() ||
+        global_muse_franken_ple().fast_active() ||
+        global_muse_qsa_sidecar().fast_active();
+    if (!needs_sidecar_mcu &&
         tp_size <= 1u && has_verify && num_requests == 1u &&
         (rows == 16u || max_visible_tokens > 8192u)) {
         return false;

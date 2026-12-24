@@ -1,6 +1,7 @@
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/dstreamer.h>
 #include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
@@ -41,6 +42,12 @@ bool muse_glimmer_mcu_resident_eligible(
            ctx.num_prefill_requests == 0u &&
            ctx.mm_embed_count == 0u &&
            !ctx.value_trace;
+}
+
+bool muse_glimmer_disable_graph_capture(
+    const ::shelf::execution::HostExecutionContext&) {
+    return global_muse_franken_ple().fast_active() ||
+           global_muse_qsa_sidecar().fast_active();
 }
 
 Status muse_glimmer_release_resident_opaque(void* opaque) noexcept {
@@ -144,6 +151,7 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
     resolved.custom_decode.graph_compatible = &muse_glimmer_verify_mk_graph_compatible;
     resolved.custom_decode.verify_batch_row_budget = &muse_glimmer_verify_batch_row_budget;
     resolved.custom_decode.require_zero_target_taps = false;
+    resolved.custom_decode.disable_graph_capture = &muse_glimmer_disable_graph_capture;
     if (mcu_shape_ok) {
         resolved.custom_decode.resident_eligible = &muse_glimmer_mcu_resident_eligible;
         if (tp_active) {
