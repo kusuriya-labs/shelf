@@ -761,11 +761,8 @@ Status Executor::run_rank_chunk(
         if (std::strcmp(v, "cpu") == 0 || std::strcmp(v, "0") == 0) return 0;
         return 1;
     };
-    auto decode_split_mode = []() -> int {
-        const char* v = std::getenv("SHELF_MISTRAL5_DECODE_SPLIT");
-        if (!v || !*v || std::strcmp(v, "gpu") == 0) return 1;
-        if (std::strcmp(v, "cpu") == 0 || std::strcmp(v, "0") == 0) return 0;
-        return 1;
+    auto decode_split_mode = [&]() -> int {
+        return residency_->decode_split_mode;
     };
 
     auto run_routed_exl3 = [&](const RoutedExpertsDevicePayload& routed, hipStream_t target_stream) -> Status {
@@ -2834,13 +2831,12 @@ Status Executor::run_mtp_rank_chunk(
                 }
                 const std::size_t assign_total = static_cast<std::size_t>(work_rows) * cfg.moe.num_experts_per_tok;
                 const char* pf_env = std::getenv("SHELF_MISTRAL5_PREFILL_SPLIT");
-                const char* dc_env = std::getenv("SHELF_MISTRAL5_DECODE_SPLIT");
                 const int pf_mode = (m.routed.has_cpu_offload && rr.cpu_moe != nullptr && m.routed.has_cold_host_gpu &&
                                      assign_total <= 65535u)
                                         ? (work_rows >= 17u
                                                ? ((!pf_env || !*pf_env || std::strcmp(pf_env, "gpu") == 0) ? 1
                                                   : (std::strcmp(pf_env, "hybrid") == 0 ? 2 : 0))
-                                               : ((!dc_env || !*dc_env || std::strcmp(dc_env, "gpu") == 0) ? 1 : 0))
+                                               : residency_->decode_split_mode)
                                         : 0;
                 if (pf_mode == 1) {
                     Status gst = hip_check(

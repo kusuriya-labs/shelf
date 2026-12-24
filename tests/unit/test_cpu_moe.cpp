@@ -995,6 +995,42 @@ bool check_two_matrix_rate7_isa_exact() {
     return mis_isa == 0 && mis_det == 0;
 }
 
+bool check_resolve_decode_split_mode() {
+    using namespace shelf::cpu_moe;
+    auto check = [](const char* label, DecodeSplitConfig c, int exp_mode, bool exp_warn, const char* exp_reason) -> bool {
+        auto d = resolve_decode_split_mode(c);
+        if (d.mode != exp_mode || d.warn_env != exp_warn || std::strcmp(d.reason, exp_reason) != 0) {
+            std::printf("FAIL resolve_decode_split_mode(%s): got mode=%d warn=%d reason=%s, want mode=%d warn=%d reason=%s\n",
+                        label, d.mode, d.warn_env ? 1 : 0, d.reason, exp_mode, exp_warn ? 1 : 0, exp_reason);
+            return false;
+        }
+        return true;
+    };
+    bool ok = true;
+    ok = check("explicit_cpu_overrides_all", {"cpu", "avx2", false, 4, false, true}, 0, false, "explicit_cpu") && ok;
+    ok = check("explicit_0", {"0", nullptr, false, 4, false, true}, 0, false, "explicit_cpu") && ok;
+    ok = check("explicit_gpu", {"gpu", "avx512", true, 16, true, false}, 1, false, "explicit_gpu") && ok;
+    ok = check("explicit_1", {"1", nullptr, true, 16, true, false}, 1, false, "explicit_gpu") && ok;
+    ok = check("auto_unset_avx512_16c", {nullptr, nullptr, true, 16, true, false}, 0, false, "auto_cpu_avx512") && ok;
+    ok = check("auto_empty_avx512_12c", {"", nullptr, true, 12, true, false}, 0, false, "auto_cpu_avx512") && ok;
+    ok = check("auto_str_avx512_16c", {"auto", "avx512", true, 16, true, false}, 0, false, "auto_cpu_avx512") && ok;
+    ok = check("auto_low_phys_8c_on_warn", {nullptr, nullptr, true, 8, true, false}, 0, true, "auto_cpu_avx512_warn") && ok;
+    ok = check("auto_low_phys_4c_on_warn", {"auto", nullptr, true, 4, true, false}, 0, true, "auto_cpu_avx512_warn") && ok;
+    ok = check("auto_topo_unknown_on_warn", {"auto", nullptr, true, 16, false, false}, 0, true, "auto_cpu_avx512_warn") && ok;
+    ok = check("auto_isa_avx2", {nullptr, "avx2", true, 16, true, false}, 1, false, "auto_gpu_isa_forced_avx2") && ok;
+    ok = check("auto_no_avx512", {"auto", nullptr, false, 16, true, false}, 1, false, "auto_gpu_no_avx512") && ok;
+    ok = check("auto_contention", {nullptr, nullptr, true, 16, true, true}, 1, false, "auto_gpu_contention_guard") && ok;
+    ok = check("invalid_env", {"bogus", nullptr, true, 16, true, false}, 1, false, "invalid_env_fallback_gpu") && ok;
+    const auto topo = detect_cpu_topology();
+    if (topo.allowed_cpus.empty() || topo.physical_cores.empty()) {
+        std::printf("FAIL detect_cpu_topology: empty\n");
+        ok = false;
+    }
+    std::printf("resolve_decode_split_mode unit tests (14 cases + topology phys=%zu l3=%zu): %s\n",
+                topo.physical_cores.size(), topo.l3_domains.size(), ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char**) {
     const bool gpu = argc > 1;
     if (gpu) {
@@ -1002,7 +1038,7 @@ int main(int argc, char**) {
             setenv("HSA_USE_SVM", "0", 0) != 0)
             return 1;
     }
-    bool ok = check_two_matrix_rate7_isa_exact();
+    bool ok = check_resolve_decode_split_mode() && check_two_matrix_rate7_isa_exact();
     for (unsigned bits : {3u, 4u})
         for (unsigned rows : {1u, 2u, 3u, 7u, 8u, 16u, 37u, 127u, 128u, 129u, 512u, 2048u})
             ok = run(gpu, bits, rows) && ok;

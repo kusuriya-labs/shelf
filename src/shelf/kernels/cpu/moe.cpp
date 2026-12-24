@@ -12,23 +12,159 @@
 #include <shelf/kernels/cpu/moe.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #include <thread>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
 #include <vector>
 #include "moe_isa.h"
 
 namespace shelf::cpu_moe {
+bool has_avx512_isa() {
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni") &&
+           __builtin_cpu_supports("avx512vbmi");
+}
+
+DecodeSplitDecision resolve_decode_split_mode(const DecodeSplitConfig& cfg) {
+    const char* v = cfg.decode_split_env;
+    if (v && *v && std::strcmp(v, "auto") != 0) {
+        if (std::strcmp(v, "cpu") == 0 || std::strcmp(v, "0") == 0)
+            return {0, true, false, "explicit_cpu"};
+        if (std::strcmp(v, "gpu") == 0 || std::strcmp(v, "1") == 0)
+            return {1, true, false, "explicit_gpu"};
+        return {1, true, false, "invalid_env_fallback_gpu"};
+    }
+    if (cfg.cpu_moe_isa_env && std::strcmp(cfg.cpu_moe_isa_env, "avx2") == 0)
+        return {1, false, false, "auto_gpu_isa_forced_avx2"};
+    if (!cfg.has_avx512)
+        return {1, false, false, "auto_gpu_no_avx512"};
+    if (cfg.contention_detected)
+        return {1, false, false, "auto_gpu_contention_guard"};
+    const bool warn_env = (!cfg.topology_ok || cfg.phys_cores < 12u);
+    return {0, false, warn_env, warn_env ? "auto_cpu_avx512_warn" : "auto_cpu_avx512"};
+}
+
+static bool read_sysfs_string(const std::string& path, std::string& out) {
+    std::ifstream f(path);
+    if (!f) return false;
+    std::getline(f, out);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' '))
+        out.pop_back();
+    return !out.empty();
+}
+
+static bool read_sysfs_int(const std::string& path, int& out) {
+    std::string s;
+    if (!read_sysfs_string(path, s)) return false;
+    char* end = nullptr;
+    long v = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str()) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+CpuTopology detect_cpu_topology() {
+    CpuTopology topo;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        for (int c = 0; c < CPU_SETSIZE; ++c)
+            if (CPU_ISSET(c, &allowed)) topo.allowed_cpus.push_back(c);
+    }
+    if (topo.allowed_cpus.empty()) return topo;
+
+    std::map<std::pair<int, int>, PhysicalCoreInfo> core_map;
+    std::map<std::pair<int, int>, std::string> core_l3;
+    for (int c : topo.allowed_cpus) {
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c);
+        int pkg = 0, core = c;
+        if (!read_sysfs_int(base + "/topology/physical_package_id", pkg) ||
+            !read_sysfs_int(base + "/topology/core_id", core)) {
+            topo.physical_cores.clear();
+            topo.l3_domains.clear();
+            return topo;
+        }
+        auto key = std::make_pair(pkg, core);
+        auto& info = core_map[key];
+        if (info.primary_cpu < 0 || c < info.primary_cpu) info.primary_cpu = c;
+        info.siblings.push_back(c);
+        if (core_l3.find(key) == core_l3.end()) {
+            std::string l3;
+            if (!read_sysfs_string(base + "/cache/index3/shared_cpu_list", l3))
+                l3 = "pkg" + std::to_string(pkg);
+            core_l3[key] = std::to_string(pkg) + ":" + l3;
+        }
+    }
+    std::map<std::string, std::vector<PhysicalCoreInfo>> dom_map;
+    for (auto& [key, info] : core_map) {
+        std::sort(info.siblings.begin(), info.siblings.end());
+        topo.physical_cores.push_back(info);
+        dom_map[core_l3[key]].push_back(info);
+    }
+    std::sort(topo.physical_cores.begin(), topo.physical_cores.end(),
+              [](const PhysicalCoreInfo& a, const PhysicalCoreInfo& b) { return a.primary_cpu < b.primary_cpu; });
+    for (auto& [dkey, vec] : dom_map) {
+        std::sort(vec.begin(), vec.end(),
+                  [](const PhysicalCoreInfo& a, const PhysicalCoreInfo& b) { return a.primary_cpu < b.primary_cpu; });
+        topo.l3_domains.push_back(std::move(vec));
+    }
+    std::sort(topo.l3_domains.begin(), topo.l3_domains.end(),
+              [](const auto& a, const auto& b) { return a.front().primary_cpu < b.front().primary_cpu; });
+    return topo;
+}
+
+static bool read_proc_stat_cpus(std::map<int, std::pair<uint64_t, uint64_t>>& out) {
+    std::ifstream f("/proc/stat");
+    if (!f) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.size() < 4 || line.compare(0, 3, "cpu") != 0 || line[3] < '0' || line[3] > '9')
+            continue;
+        std::istringstream iss(line);
+        std::string label;
+        iss >> label;
+        int id = std::atoi(label.c_str() + 3);
+        uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+        iss >> user >> nice >> sys >> idle >> iowait >> irq >> softirq >> steal;
+        uint64_t total = user + nice + sys + idle + iowait + irq + softirq + steal;
+        uint64_t idle_all = idle + iowait;
+        out[id] = {total, idle_all};
+    }
+    return !out.empty();
+}
+
+CpuBusySample measure_cpus_busy_pct(const std::vector<int>& cpus, unsigned sample_ms) {
+    CpuBusySample res;
+    if (cpus.empty()) return res;
+    std::map<int, std::pair<uint64_t, uint64_t>> s0, s1;
+    if (!read_proc_stat_cpus(s0)) return res;
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(sample_ms, 20u, 500u)));
+    if (!read_proc_stat_cpus(s1)) return res;
+    for (int c : cpus) {
+        auto it0 = s0.find(c), it1 = s1.find(c);
+        if (it0 == s0.end() || it1 == s1.end()) continue;
+        uint64_t dt = (it1->second.first >= it0->second.first) ? (it1->second.first - it0->second.first) : 0;
+        uint64_t di = (it1->second.second >= it0->second.second) ? (it1->second.second - it0->second.second) : 0;
+        if (dt == 0) continue;
+        double busy = 100.0 * static_cast<double>(dt > di ? (dt - di) : 0) / static_cast<double>(dt);
+        res.ok = true;
+        if (busy > res.max_busy_pct) {
+            res.max_busy_pct = busy;
+            res.busiest_cpu = c;
+        }
+    }
+    return res;
+}
+
 namespace detail {
 const IsaOps& select_isa_ops() {
-    const auto has_avx512 = []() -> bool {
-        return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") &&
-               __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni") &&
-               __builtin_cpu_supports("avx512vbmi");
-    };
     const char* env = std::getenv("SHELF_CPU_MOE_ISA");
     if (env && *env) {
         if (std::strcmp(env, "avx2") == 0) return get_avx2_ops();
-        if (std::strcmp(env, "avx512") == 0) return has_avx512() ? get_avx512_ops() : get_avx2_ops();
+        if (std::strcmp(env, "avx512") == 0) return has_avx512_isa() ? get_avx512_ops() : get_avx2_ops();
     }
-    return has_avx512() ? get_avx512_ops() : get_avx2_ops();
+    return has_avx512_isa() ? get_avx512_ops() : get_avx2_ops();
 }
 } // namespace detail
 
@@ -57,8 +193,12 @@ struct Batch {
 };
 
 inline void wait_for(const std::atomic<unsigned>& value, unsigned target) {
-    while (value.load(std::memory_order_acquire) < target)
+    unsigned spins = 0;
+    while (value.load(std::memory_order_acquire) < target) {
         _mm_pause();
+        if (++spins >= 2048u && (spins & 255u) == 0u)
+            std::this_thread::yield();
+    }
 }
 
 struct Counters {
@@ -178,8 +318,12 @@ struct Engine::Impl {
         if (parked.load(std::memory_order_seq_cst))
             epoch.notify_all();
         work(0);
-        while (pending.load(std::memory_order_acquire))
+        unsigned spins = 0;
+        while (pending.load(std::memory_order_acquire)) {
             _mm_pause();
+            if (++spins >= 2048u && (spins & 255u) == 0u)
+                std::this_thread::yield();
+        }
     }
 
     void work(unsigned worker) {

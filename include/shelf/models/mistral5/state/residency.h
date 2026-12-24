@@ -567,6 +567,8 @@ struct Residency {
     Mistral5McuMode mcu_mode = Mistral5McuMode::Auto;
     bool mcu_enabled = false;
     bool moe_offload_enabled = false;
+    int decode_split_mode = 1; // 0 = cpu, 1 = gpu
+    const char* decode_split_reason = "default_gpu";
     std::uint32_t moe_hot_experts = 0u;
     bool mtp_loaded = false;
     Mistral5SwitchTopology4 switch_topology{};

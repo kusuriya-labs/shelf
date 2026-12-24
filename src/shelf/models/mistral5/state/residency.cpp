@@ -7,6 +7,10 @@
 #include <numeric>
 #include <sstream>
 #include <sys/mman.h>
+#include <pthread.h>
+#include <sched.h>
+#include <set>
+#include <shelf/kernels/cpu/moe.h>
 #include <thread>
 
 #include <shelf/core/gpu/gfx_arch.h>
@@ -1972,6 +1976,115 @@ Result<std::unique_ptr<Residency>> Residency::load(
         res->moe_offload_enabled = cfg.moe.enabled && hot_experts < cfg.moe.num_experts;
     }
 
+    // Queue 145: Topology-aware MoE core isolation, startup contention guard, and unified decode_split resolution.
+    std::vector<std::vector<int>> moe_rank_pins(tp_size);
+    std::vector<int> moe_non_moe_cpus;
+    unsigned moe_t_per_rank = 1u;
+    bool moe_ccd_pin = false;
+    if (res->moe_offload_enabled) {
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const auto topo = cpu_moe::detect_cpu_topology();
+        const unsigned phys_cores = static_cast<unsigned>(topo.physical_cores.size());
+        moe_t_per_rank = options.moe_cpu_threads ? options.moe_cpu_threads : std::max(1u, hw / tp_size);
+        moe_ccd_pin = (tp_size == 2u && phys_cores >= 2u);
+        if (const char* pin_env = std::getenv("SHELF_CPU_MOE_CCD_PIN")) {
+            moe_ccd_pin = (std::strcmp(pin_env, "0") != 0);
+        }
+        if (const char* tr_env = std::getenv("SHELF_CPU_MOE_THREADS_PER_RANK")) {
+            const long v = std::strtol(tr_env, nullptr, 10);
+            if (v >= 1 && v <= 16) moe_t_per_rank = static_cast<unsigned>(v);
+        } else if (moe_ccd_pin && !options.moe_cpu_threads) {
+            moe_t_per_rank = std::min(4u, std::max(1u, phys_cores / tp_size));
+        }
+        bool topology_ok = false;
+        std::set<int> moe_cpu_and_sibs;
+        if (moe_ccd_pin && tp_size == 2u) {
+            const unsigned n_pin = std::min(moe_t_per_rank, 7u);
+            if (topo.l3_domains.size() >= 2u && topo.l3_domains[0].size() >= n_pin && topo.l3_domains[1].size() >= n_pin) {
+                for (std::uint32_t rk = 0u; rk < 2u; ++rk) {
+                    for (unsigned ci = 0u; ci < n_pin; ++ci) {
+                        const auto& core = topo.l3_domains[rk][ci];
+                        moe_rank_pins[rk].push_back(core.primary_cpu);
+                        for (int sc : core.siblings) moe_cpu_and_sibs.insert(sc);
+                    }
+                }
+                moe_t_per_rank = n_pin;
+                topology_ok = true;
+            } else if (topo.physical_cores.size() >= 2u * n_pin) {
+                for (std::uint32_t rk = 0u; rk < 2u; ++rk) {
+                    for (unsigned ci = 0u; ci < n_pin; ++ci) {
+                        const auto& core = topo.physical_cores[rk * n_pin + ci];
+                        moe_rank_pins[rk].push_back(core.primary_cpu);
+                        for (int sc : core.siblings) moe_cpu_and_sibs.insert(sc);
+                    }
+                }
+                moe_t_per_rank = n_pin;
+                topology_ok = true;
+            } else if (topo.physical_cores.size() >= 2u) {
+                const unsigned adapted = std::min(n_pin, static_cast<unsigned>(topo.physical_cores.size() / 2u));
+                for (std::uint32_t rk = 0u; rk < 2u; ++rk) {
+                    for (unsigned ci = 0u; ci < adapted; ++ci) {
+                        const auto& core = topo.physical_cores[rk * adapted + ci];
+                        moe_rank_pins[rk].push_back(core.primary_cpu);
+                        for (int sc : core.siblings) moe_cpu_and_sibs.insert(sc);
+                    }
+                }
+                moe_t_per_rank = adapted;
+                topology_ok = true;
+            } else {
+                moe_t_per_rank = std::max(1u, std::min(moe_t_per_rank, std::max(1u, hw / tp_size)));
+                topology_ok = false;
+            }
+        } else if (tp_size == 1u && !topo.physical_cores.empty()) {
+            const unsigned n_pin = std::min(moe_t_per_rank, static_cast<unsigned>(topo.physical_cores.size()));
+            for (unsigned ci = 0u; ci < n_pin; ++ci) {
+                const auto& core = topo.physical_cores[ci];
+                moe_rank_pins[0].push_back(core.primary_cpu);
+                for (int sc : core.siblings) moe_cpu_and_sibs.insert(sc);
+            }
+            moe_t_per_rank = n_pin;
+            topology_ok = true;
+        } else {
+            moe_t_per_rank = std::max(1u, std::min(moe_t_per_rank, std::max(1u, hw / tp_size)));
+            topology_ok = !topo.physical_cores.empty();
+        }
+        for (int c : topo.allowed_cpus) {
+            if (moe_cpu_and_sibs.find(c) == moe_cpu_and_sibs.end())
+                moe_non_moe_cpus.push_back(c);
+        }
+        const char* dc_env = std::getenv("SHELF_MISTRAL5_DECODE_SPLIT");
+        const char* isa_env = std::getenv("SHELF_CPU_MOE_ISA");
+        const bool has_avx512 = cpu_moe::has_avx512_isa();
+        const bool is_auto = (!dc_env || !*dc_env || std::strcmp(dc_env, "auto") == 0);
+        const bool isa_forced_avx2 = (isa_env && std::strcmp(isa_env, "avx2") == 0);
+        bool contention_detected = false;
+        if (is_auto && has_avx512 && !isa_forced_avx2 && !moe_cpu_and_sibs.empty()) {
+            std::vector<int> check_cpus(moe_cpu_and_sibs.begin(), moe_cpu_and_sibs.end());
+            const auto busy = cpu_moe::measure_cpus_busy_pct(check_cpus, 100u);
+            if (busy.ok && busy.max_busy_pct >= 40.0) {
+                contention_detected = true;
+                std::fprintf(stderr,
+                             "mistral5: cpu_moe contention guard triggered at startup (max_busy=%.1f%% on cpu%d >= 40.0%%), falling back to gpu\n",
+                             busy.max_busy_pct, busy.busiest_cpu);
+            }
+        }
+        cpu_moe::DecodeSplitConfig dscfg{dc_env, isa_env, has_avx512, phys_cores, topology_ok, contention_detected};
+        const auto dec = cpu_moe::resolve_decode_split_mode(dscfg);
+        res->decode_split_mode = dec.mode;
+        res->decode_split_reason = dec.reason;
+        std::fprintf(stderr,
+                     "mistral5: decode_split resolved to %s (reason=%s, avx512=%d, hw_threads=%u, phys_cores=%u, l3_domains=%zu, topology_ok=%d, contention=%d, warn_env=%d)\n",
+                     dec.mode == 0 ? "cpu" : "gpu", dec.reason, has_avx512 ? 1 : 0, hw,
+                     phys_cores, topo.l3_domains.size(),
+                     topology_ok ? 1 : 0, contention_detected ? 1 : 0, dec.warn_env ? 1 : 0);
+        if (dec.mode == 0 && dec.warn_env) {
+            std::fprintf(stderr,
+                         "mistral5: WARNING: decode_split=cpu auto-enabled on low-core or unknown-topology host "
+                         "(phys_cores=%u, topology_ok=%d; recommended >=12 physical cores with dedicated MoE cores). "
+                         "Set SHELF_MISTRAL5_DECODE_SPLIT=gpu to disable if latency degrades.\n",
+                         phys_cores, topology_ok ? 1 : 0);
+        }
+    }
     std::vector<std::vector<std::vector<std::int32_t>>> rank_layer_slot_maps(tp_size);
     for (std::uint32_t r = 0u; r < tp_size; ++r) {
         const auto& tp = rank_tp[r];
@@ -2070,33 +2183,15 @@ Result<std::unique_ptr<Residency>> Residency::load(
             }
         }
         if (res->moe_offload_enabled) {
-            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-            unsigned t_per_rank = options.moe_cpu_threads ? options.moe_cpu_threads : std::max(1u, hw / tp_size);
-            bool ccd_pin = (tp_size == 2u && hw >= 16u);
-            if (const char* pin_env = std::getenv("SHELF_CPU_MOE_CCD_PIN")) {
-                ccd_pin = (std::strcmp(pin_env, "0") != 0);
-            }
-            if (const char* tr_env = std::getenv("SHELF_CPU_MOE_THREADS_PER_RANK")) {
-                const long v = std::strtol(tr_env, nullptr, 10);
-                if (v >= 1 && v <= 16) t_per_rank = static_cast<unsigned>(v);
-            } else if (ccd_pin && !options.moe_cpu_threads) {
-                t_per_rank = 4u;
-            }
-            std::vector<int> pinned_cpus;
-            int coord_cpu = -1;
-            if (ccd_pin && tp_size == 2u) {
-                const unsigned n_pin = std::min(t_per_rank, 7u);
-                const int base_cpu = (r == 0u) ? 0 : 8;
-                coord_cpu = base_cpu;
-                for (unsigned ci = 0u; ci < n_pin; ++ci) pinned_cpus.push_back(base_cpu + static_cast<int>(ci));
-                t_per_rank = n_pin;
-            }
+            std::vector<int> pinned_cpus = moe_rank_pins[r];
+            const int coord_cpu = pinned_cpus.empty() ? -1 : pinned_cpus.front();
+            const unsigned t_per_rank = pinned_cpus.empty() ? moe_t_per_rank : static_cast<unsigned>(pinned_cpus.size());
             rr.cpu_moe = std::make_unique<execution::CpuMoe>(t_per_rank, std::move(pinned_cpus), coord_cpu);
             Status cst = rr.cpu_moe->initialize(cfg.moe.expert_latent_dim);
             if (!cst.ok()) { (void)res->shutdown(); return cst; }
             rr.cpu_moe->warm_up();
             std::fprintf(stderr, "mistral5: rank %u cpu_moe initialized (isa=%s, threads=%u, ccd_pin=%s, coord_cpu=%d)\n",
-                         r, rr.cpu_moe->isa_name(), t_per_rank, ccd_pin ? "on" : "off", coord_cpu);
+                         r, rr.cpu_moe->isa_name(), t_per_rank, (moe_ccd_pin && coord_cpu >= 0) ? "on" : "off", coord_cpu);
             std::vector<std::int32_t> slot_map(cfg.moe.num_experts);
             for (std::uint32_t e = 0u; e < cfg.moe.num_experts; ++e) {
                 slot_map[e] = e < hot_experts ? static_cast<std::int32_t>(e)
@@ -2566,6 +2661,15 @@ Result<std::unique_ptr<Residency>> Residency::load(
         }
     }
 
+    if (res->moe_offload_enabled && res->decode_split_mode == 0 && moe_non_moe_cpus.size() >= 4u) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        for (int c : moe_non_moe_cpus) CPU_SET(c, &mask);
+        if (pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask) == 0) {
+            std::fprintf(stderr, "mistral5: host/gpu control thread pinned to %zu non-MoE CPUs (separated from MoE cores)\n",
+                         moe_non_moe_cpus.size());
+        }
+    }
     if (res->moe_offload_enabled && tp_size > 1u) {
         const auto& ref_maps = rank_layer_slot_maps[0];
         for (std::uint32_t r = 1u; r < tp_size; ++r) {

@@ -30,6 +30,50 @@ struct Route {
     unsigned pick = 0;
 };
 
+
+// Runtime CPUID check for full AVX-512 ISA required by CPU MoE (F/BW/DQ/VL/VNNI/VBMI).
+bool has_avx512_isa();
+
+struct DecodeSplitConfig {
+    const char* decode_split_env = nullptr; // SHELF_MISTRAL5_DECODE_SPLIT
+    const char* cpu_moe_isa_env = nullptr;  // SHELF_CPU_MOE_ISA
+    bool has_avx512 = false;
+    unsigned phys_cores = 0;                // detected physical cores (0 if unknown)
+    bool topology_ok = true;
+    bool contention_detected = false;
+};
+
+struct DecodeSplitDecision {
+    int mode = 1;               // 0 = cpu, 1 = gpu
+    bool explicit_mode = false;
+    bool warn_env = false;      // true if auto ON with <12 physical cores or unknown topology
+    const char* reason = "default_gpu";
+};
+
+// Single source of truth for resolving DECODE_SPLIT mode (0=cpu, 1=gpu).
+DecodeSplitDecision resolve_decode_split_mode(const DecodeSplitConfig& cfg);
+
+struct PhysicalCoreInfo {
+    int primary_cpu = -1;
+    std::vector<int> siblings;
+};
+
+struct CpuTopology {
+    std::vector<int> allowed_cpus;
+    std::vector<PhysicalCoreInfo> physical_cores;
+    std::vector<std::vector<PhysicalCoreInfo>> l3_domains;
+};
+
+CpuTopology detect_cpu_topology();
+
+struct CpuBusySample {
+    bool ok = false;
+    double max_busy_pct = 0.0;
+    int busiest_cpu = -1;
+};
+
+CpuBusySample measure_cpus_busy_pct(const std::vector<int>& cpus, unsigned sample_ms = 100);
+
 class Engine {
   public:
     explicit Engine(unsigned threads, std::vector<int> pinned_cpus = {});
