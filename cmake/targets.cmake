@@ -882,9 +882,12 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/executor_definition.cpp
     src/shelf/models/muse_glimmer/model/mcu_decode.hip
     src/shelf/models/muse_glimmer/model/mcu_worker_images.cpp
+    src/shelf/models/muse_glimmer/model/franken_ple.hip
+    src/shelf/models/muse_glimmer/model/qsa_sidecar.hip
     src/shelf/models/muse_glimmer/model/sidecar_v6.cpp
     src/shelf/models/muse_glimmer/model/verify_mk_dispatch.hip
     src/shelf/models/muse_glimmer/kernels/sparse_attention.hip
+    src/shelf/models/muse_glimmer/kernels/qsa_teacher_dump.hip
     src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip
     src/shelf/models/muse_glimmer/weights/model_weights.cpp
     src/shelf/models/muse_glimmer/weights/tp_rank_model.cpp

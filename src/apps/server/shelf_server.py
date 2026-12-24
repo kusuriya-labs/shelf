@@ -1353,6 +1353,25 @@ def build_server_parser(basic_only: bool = False):
                         help="`post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off）")
     parser.add_argument("--logit-bias-file", default=None,
                         help="トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止）")
+    parser.add_argument("--sidecar-v7-weights", default=None,
+                        help="MuseGlimmer SidecarV7 の 122KB 重みファイル（.sfsv6）")
+    parser.add_argument("--sidecar-v7-qsa", default=None,
+                        help="MuseGlimmer SidecarV7 の QSA インデクサ重みファイル（.sfqsa）")
+    parser.add_argument("--sidecar-v7-profile", default="default",
+                        choices=("default", "harness_guard"),
+                        help="SidecarV7 自律制御プロファイル: default | harness_guard（Code 向け単発ランダム分岐抑止）")
+    parser.add_argument("--sidecar-v7-qsa-budget", type=int, default=512,
+                        help="QSA 遠距離ブロック予算（4 トークン/ブロック、既定 512 = 2048 tok）")
+    parser.add_argument("--sidecar-v7-qsa-fallback-th", type=float, default=0.88,
+                        help="QSA 層別 GA ロールバック閾値（Top-K 質量比、既定 0.88）")
+    parser.add_argument("--sidecar-v7-ple-dir", default=None,
+                        help="Qwen4 PLE ドナーモデルディレクトリ（オプトイン知識移植）")
+    parser.add_argument("--sidecar-v7-ple-bridge", default=None,
+                        help="PLE 接続ブリッジ重みファイル（.sfple）")
+    parser.add_argument("--sidecar-v7-delta-ple", default=None,
+                        help="L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple）")
+    parser.add_argument("--sidecar-v7-loop-lora", default=None,
+                        help="Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr）")
     return parser
 
 
@@ -1866,6 +1885,63 @@ async def _serve(opts) -> int:
         else:
             _log("Vision requested, but compute reported vision_supported=false for this configuration; disabled")
 
+    sidecar_v7_enabled = bool(
+        is_muse_glimmer and (
+            getattr(opts, "sidecar_v7_weights", None)
+            or getattr(opts, "sidecar_v7_qsa", None)
+            or getattr(opts, "sidecar_v7_ple_bridge", None)
+            or getattr(opts, "sidecar_v7_delta_ple", None)
+            or getattr(opts, "sidecar_v7_loop_lora", None)
+        )
+    )
+    if sidecar_v7_enabled:
+        sv7_profile = getattr(opts, "sidecar_v7_profile", "default")
+        if getattr(opts, "sidecar_v7_weights", None) or getattr(opts, "sidecar_v7_loop_lora", None):
+            sv6_kwargs = {
+                "enabled": True,
+                "neuromod_auto": bool(getattr(opts, "sidecar_v7_weights", None)),
+                "dynamic_loop_auto": bool(getattr(opts, "sidecar_v7_weights", None)),
+                "autonomous_fsm": bool(getattr(opts, "sidecar_v7_weights", None)),
+                "harness_guard": (sv7_profile == "harness_guard"),
+            }
+            if getattr(opts, "sidecar_v7_weights", None):
+                sv6_kwargs["weights_path"] = opts.sidecar_v7_weights
+            if getattr(opts, "sidecar_v7_loop_lora", None):
+                sv6_kwargs["loop_lora_path"] = opts.sidecar_v7_loop_lora
+            await compute.sidecar_v6("set", **sv6_kwargs)
+            _log(
+                f"MuseGlimmer SidecarV7 enabled (profile={sv7_profile}, "
+                f"weights={opts.sidecar_v7_weights}, loop_lora={opts.sidecar_v7_loop_lora})"
+            )
+        if getattr(opts, "sidecar_v7_qsa", None):
+            await compute.sidecar_v7(
+                "qsa_set",
+                enabled=True,
+                qsa_path=opts.sidecar_v7_qsa,
+                budget_blocks=int(getattr(opts, "sidecar_v7_qsa_budget", 512)),
+                fallback_mass_th=float(getattr(opts, "sidecar_v7_qsa_fallback_th", 0.88)),
+            )
+            _log(
+                f"MuseGlimmer QSA sidecar enabled (qsa={opts.sidecar_v7_qsa}, "
+                f"budget={opts.sidecar_v7_qsa_budget}, fallback_th={opts.sidecar_v7_qsa_fallback_th})"
+            )
+        if getattr(opts, "sidecar_v7_ple_bridge", None) or getattr(opts, "sidecar_v7_delta_ple", None):
+            ple_kwargs = {}
+            if getattr(opts, "sidecar_v7_ple_dir", None) and getattr(opts, "sidecar_v7_ple_bridge", None):
+                ple_kwargs["qwen4_dir"] = opts.sidecar_v7_ple_dir
+                ple_kwargs["muse_dir"] = str(opts.model_dir)
+                ple_kwargs["bridge_path"] = opts.sidecar_v7_ple_bridge
+                ple_kwargs["mode"] = "real"
+            if getattr(opts, "sidecar_v7_delta_ple", None):
+                ple_kwargs["delta_ple_path"] = opts.sidecar_v7_delta_ple
+                ple_kwargs["delta_ple_enabled"] = True
+            if ple_kwargs:
+                await compute.sidecar_v7("ple_set", **ple_kwargs)
+                _log(
+                    f"MuseGlimmer PLE sidecar enabled (ple_bridge={opts.sidecar_v7_ple_bridge}, "
+                    f"delta_ple={opts.sidecar_v7_delta_ple})"
+                )
+
     large_context_tokens = 262144
     large_context_inference_budget_tokens = max(65536, opts.inference_budget_tokens)
     service = ChatService(
@@ -1898,6 +1974,8 @@ async def _serve(opts) -> int:
         reasoning_soft_close_tokens=soft_close_tokens,
         vision_encoder=vision_encoder,
         muse_glimmer=is_muse_glimmer,
+        sidecar_v7_enabled=sidecar_v7_enabled,
+        sidecar_v7_profile=getattr(opts, "sidecar_v7_profile", "default"),
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:

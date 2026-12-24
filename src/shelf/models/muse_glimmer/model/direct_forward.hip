@@ -1,4 +1,8 @@
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
+#include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/kernels/qsa_teacher_dump.h>
+#include <shelf/models/muse_glimmer/qsa_sidecar.h>
+#include <shelf/models/muse_glimmer/sidecar_v6.h>
 #include <shelf/inference/execution/direct_ops.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/state/state_spec.h>
@@ -197,6 +201,18 @@ Status run_muse_glimmer_body(
     }
 
     const bool tp_on = tp != nullptr && tp->active();
+    if (!tp_on && global_muse_franken_ple().fast_active() && rows > 0u && ctx.row_positions != nullptr) {
+        std::vector<std::int32_t> h_toks(rows, 0);
+        std::uint32_t first_pos = 1u;
+        if (hipMemcpyAsync(h_toks.data(), token_ids, rows * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+            hipMemcpyAsync(&first_pos, ctx.row_positions, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) == hipSuccess &&
+            hipStreamSynchronize(stream) == hipSuccess) {
+            if (first_pos == 0u) global_muse_franken_ple().reset_sequence();
+            for (std::uint32_t r = 0u; r < rows; ++r) {
+                global_muse_franken_ple().push_token(h_toks[r]);
+            }
+        }
+    }
     const RT::ValueDType reduce_dtype =
         (tp_on && st.tp_combine_f32) ? RT::ValueDType::F32 : RT::ValueDType::BF16;
     const kernel::RmsNormDataType reduce_norm_dtype =
@@ -515,6 +531,39 @@ Status run_muse_glimmer_body(
                     s = direct_kv_append(kv_layer, k_ready, kv, v, kv, kv, d, ctx, stream);
                     if (!s.ok()) return s;
 
+                    if (!tp_on && l.global_layer_index != UINT32_MAX &&
+                        global_muse_qsa_sidecar().fast_active()) {
+                        int dev_id = 0;
+                        (void)hipGetDevice(&dev_id);
+                        const std::uint32_t max_seq =
+                            std::max<std::uint32_t>(1u, ctx.model_state.block_table.max_sequences);
+                        const std::uint32_t max_seq_len =
+                            std::max<std::uint32_t>(4096u, ctx.model_state.block_table.block_table_stride * 16u);
+                        s = global_muse_qsa_sidecar().ensure_device_ready(dev_id, max_seq, max_seq_len);
+                        if (!s.ok()) return s;
+                        s = global_muse_qsa_sidecar().update_prefill_k_cache(
+                            l.global_layer_index,
+                            token_hidden,
+                            static_cast<const bf16_t*>(ctx.host_parameters[l.input_layernorm].device_ptr),
+                            st.rms_norm_eps,
+                            ctx,
+                            stream);
+                        if (!s.ok()) return s;
+                    }
+
+                    if (!tp_on && l.global_layer_index != UINT32_MAX &&
+                        muse_qsa_teacher_dump_enabled()) {
+                        s = maybe_dump_muse_qsa_teacher_layer(
+                            l.global_layer_index, kv_layer,
+                            token_hidden,
+                            static_cast<const bf16_t*>(ctx.host_parameters[l.input_layernorm].device_ptr),
+                            st.rms_norm_eps,
+                            q_ready, q, h,
+                            st.num_attention_heads, st.num_key_value_heads, d,
+                            st.sm_scale, ctx, stream);
+                        if (!s.ok()) return s;
+                    }
+
                     if (sparse_active && l.global_layer_index != UINT32_MAX &&
                         st.sparse_state.initialized()) {
                         s = launch_muse_sparse_metadata_update(
@@ -790,6 +839,17 @@ Status run_muse_glimmer_body(
                 }
             }
         }
+    }
+
+    if (!tp_on && global_muse_franken_ple().fast_active()) {
+        int dev_id = 0;
+        (void)hipGetDevice(&dev_id);
+        const auto snap = global_muse_sidecar_v6().snapshot();
+        const bool abst = (snap.last_action == SidecarV6AutonomousAction::FlagAbstain) ||
+                          (snap.scores.abstain >= 0.85f);
+        Status ple_st = global_muse_franken_ple().apply_readout_injection(
+            token_hidden, rows, abst, dev_id, stream);
+        if (!ple_st.ok()) return ple_st;
     }
 
     return run_muse_glimmer_direct_tail(st, ws, token_hidden, ctx, stream, tp);

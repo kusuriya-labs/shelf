@@ -179,6 +179,109 @@ int main() {
     check(drained.size() == 16u, "drain returns 16 rows");
     check(ctrl.snapshot().trace_size == 0u, "trace emptied");
 
+    {
+        const auto lpath26 = tmp / "test_sidecar_v7_loop26.sflr";
+        {
+            std::ofstream ofs(lpath26, std::ios::binary);
+            check(static_cast<bool>(ofs), "open dummy lora26");
+            const std::uint32_t magic = shelf::muse_glimmer::kSidecarV6LoraMagic;
+            const std::uint32_t ver = 2u;
+            const std::uint32_t h = shelf::muse_glimmer::kMuseMcuHidden;
+            const std::uint32_t r = 16u;
+            const std::uint32_t slots = 26u;
+            const float scale = 0.25f;
+            ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            ofs.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
+            ofs.write(reinterpret_cast<const char*>(&h), sizeof(h));
+            ofs.write(reinterpret_cast<const char*>(&r), sizeof(r));
+            ofs.write(reinterpret_cast<const char*>(&slots), sizeof(slots));
+            ofs.write(reinterpret_cast<const char*>(&scale), sizeof(scale));
+            const std::size_t elems = static_cast<std::size_t>(slots) * r * h;
+            std::vector<shelf::bf16_t> zeros(elems, shelf::bf16_t{0});
+            ofs.write(reinterpret_cast<const char*>(zeros.data()),
+                      static_cast<std::streamsize>(zeros.size() * sizeof(shelf::bf16_t)));
+            ofs.write(reinterpret_cast<const char*>(zeros.data()),
+                      static_cast<std::streamsize>(zeros.size() * sizeof(shelf::bf16_t)));
+        }
+        check(ctrl.load_loop_lora_file(lpath26.string(), -1).ok(), "load 26-slot v2 loop lora");
+        std::error_code ec2;
+        std::filesystem::remove(lpath26, ec2);
+    }
+
+    {
+        SidecarV6Controller fsm_ctrl;
+        const auto wfpath = tmp / "test_sidecar_v7_fsm_weights.sfsv6";
+        {
+            std::ofstream ofs(wfpath, std::ios::binary);
+            const std::uint32_t magic = shelf::muse_glimmer::kSidecarV6WeightsMagic;
+            const std::uint32_t ver = 1u;
+            const std::uint32_t dims[5] = {16u, 64u, 64u, 5u, 6u};
+            ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            ofs.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
+            ofs.write(reinterpret_cast<const char*>(dims), sizeof(dims));
+            std::vector<float> z16(16u, 0.0f), o16(16u, 1.0f);
+            std::vector<float> z64(64u, 0.0f), o64(64u, 1.0f);
+            std::vector<float> z_wu(64u * 64u, 0.0f);
+            std::vector<float> z_win(64u * 80u, 0.0f);
+            std::vector<float> z_wconv(64u * 64u * 5u, 0.0f);
+            std::vector<float> z_wout(6u * 64u, 0.0f);
+            std::vector<float> b_out{-2.0f, 3.0f, -3.0f, -3.0f, 0.0f, 0.0f};
+            auto wr = [&](const std::vector<float>& v) {
+                ofs.write(reinterpret_cast<const char*>(v.data()),
+                          static_cast<std::streamsize>(v.size() * sizeof(float)));
+            };
+            wr(z16); wr(o16);
+            wr(z_wu); wr(z64); wr(o64); wr(z64);
+            wr(z_win); wr(z64); wr(o64); wr(z64);
+            wr(z_wconv); wr(z64); wr(o64); wr(z64);
+            wr(z_wout); wr(b_out);
+        }
+        check(fsm_ctrl.load_weights_file(wfpath.string()).ok(), "load fsm weights");
+        SidecarV6ControlConfig fcfg{};
+        fcfg.enabled = true;
+        fcfg.autonomous_fsm = true;
+        fcfg.harness_guard = false;
+        fcfg.min_think_steps_for_stop = 64u;
+        fsm_ctrl.set_config(fcfg);
+        MuseMcuControlState fmcu{};
+        fmcu.last_min_margin = 0.2f;
+        fmcu.last_approx_entropy = 2.0f;
+        for (std::uint32_t s = 0u; s < 50u; ++s) {
+            fmcu.last_top1_id = static_cast<std::int32_t>(200u + s);
+            fsm_ctrl.on_step_completed(fmcu);
+        }
+        const auto d_fork = fsm_ctrl.evaluate_autonomous_decision(true);
+        check(d_fork.action == SidecarV6AutonomousAction::RequestRewindFork,
+              "default profile triggers RequestRewindFork when fork_risk high and prm low");
+
+        fcfg.harness_guard = true;
+        fsm_ctrl.set_config(fcfg);
+        fsm_ctrl.reset_episode(false);
+        for (std::uint32_t s = 0u; s < 50u; ++s) {
+            fmcu.last_top1_id = static_cast<std::int32_t>(300u + s);
+            fsm_ctrl.on_step_completed(fmcu);
+        }
+        const auto d_guard = fsm_ctrl.evaluate_autonomous_decision(true);
+        check(d_guard.action == SidecarV6AutonomousAction::Continue,
+              "harness_guard strictly suppresses RequestRewindFork");
+
+        fcfg.stop_trigger_th = 0.01f;
+        fcfg.min_think_steps_for_stop = 16u;
+        fsm_ctrl.set_config(fcfg);
+        const auto d_stop = fsm_ctrl.evaluate_autonomous_decision(true);
+        check(d_stop.action == SidecarV6AutonomousAction::ForceStopThinking,
+              "harness_guard preserves ForceStopThinking");
+
+        fcfg.abstain_trigger_th = 0.01f;
+        fsm_ctrl.set_config(fcfg);
+        const auto d_abs = fsm_ctrl.evaluate_autonomous_decision(false);
+        check(d_abs.action == SidecarV6AutonomousAction::FlagAbstain,
+              "harness_guard preserves FlagAbstain");
+
+        std::error_code ec3;
+        std::filesystem::remove(wfpath, ec3);
+    }
+
     ctrl.reset_all();
     check(!ctrl.fast_active(), "reset_all restores default inactive");
     check(ctrl.shutdown().ok(), "shutdown ok");

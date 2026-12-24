@@ -1,0 +1,147 @@
+#pragma once
+
+#include <shelf/core/memory/types.h>
+#include <shelf/core/status.h>
+#include <shelf/inference/execution/direct_ops.h>
+#include <hip/hip_runtime.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+namespace shelf::muse_glimmer {
+
+inline constexpr std::uint32_t kMuseQsaGlobalLayers = 13u;
+inline constexpr std::uint32_t kMuseQsaHiddenSize = 6656u;
+inline constexpr std::uint32_t kMuseQsaQHeads = 4u;
+inline constexpr std::uint32_t kMuseQsaHeadDim = 128u;
+inline constexpr std::uint32_t kMuseQsaCompressRatio = 4u;
+inline constexpr std::uint32_t kMuseQsaMaxSelPages = 1024u;
+inline constexpr std::uint32_t kMuseQsaMaxScoreBlocks = 262144u;
+inline constexpr std::uint32_t kMuseQsaMaxCtas = 16u;
+
+struct MuseQsaConfig {
+    bool enabled = false;
+    bool sparse_prefill = false;
+    bool force_full_ga = false;
+    std::uint32_t sink_blocks = 16u;
+    std::uint32_t local_blocks = 128u;
+    std::uint32_t budget_blocks = 512u;
+    std::uint32_t min_sparse_tokens = 4096u;
+    float fallback_mass_th = 0.88f;
+};
+
+struct MuseQsaStats {
+    std::uint64_t layer_evals = 0u;
+    std::uint64_t sparse_hits = 0u;
+    std::uint64_t ga_rollbacks = 0u;
+    std::uint64_t selected_pages_sum = 0u;
+};
+
+struct MuseQsaDeviceView {
+    const bf16_t* w_q = nullptr;
+    const bf16_t* w_k = nullptr;
+    const float* q_ln = nullptr;
+    const float* k_ln = nullptr;
+    const float* head_scale = nullptr;
+    const float* head_bias = nullptr;
+    std::int8_t* k_cache_i8 = nullptr;
+    float* k_cache_scale = nullptr;
+    float* k_partial = nullptr;
+    float* q_scratch = nullptr;
+    float* score_scratch = nullptr;
+    float* cta_sum_scratch = nullptr;
+    std::uint32_t* sel_pages = nullptr;
+    std::uint32_t* sel_page_counts = nullptr;
+    std::uint32_t* fallback_flags = nullptr;
+    std::uint64_t* stats = nullptr;
+    std::uint32_t max_sequences = 0u;
+    std::uint32_t max_blocks = 0u;
+    std::uint32_t sink_blocks = 16u;
+    std::uint32_t local_blocks = 128u;
+    std::uint32_t budget_blocks = 512u;
+    std::uint32_t min_sparse_tokens = 4096u;
+    float fallback_mass_th = 0.88f;
+    std::uint32_t force_full_ga = 0u;
+};
+
+class MuseQsaSidecarRuntime {
+public:
+    MuseQsaSidecarRuntime() = default;
+    ~MuseQsaSidecarRuntime();
+
+    MuseQsaSidecarRuntime(const MuseQsaSidecarRuntime&) = delete;
+    MuseQsaSidecarRuntime& operator=(const MuseQsaSidecarRuntime&) = delete;
+
+    Status load_file(const std::string& path);
+    void set_config(const MuseQsaConfig& cfg);
+    MuseQsaConfig config() const;
+
+    bool fast_active() const noexcept {
+        return active_flag_.load(std::memory_order_acquire);
+    }
+    bool weights_loaded() const noexcept {
+        return loaded_flag_.load(std::memory_order_acquire);
+    }
+
+    Status ensure_device_ready(int device_id, std::uint32_t max_sequences, std::uint32_t max_seq_len);
+    MuseQsaDeviceView device_view() const noexcept;
+    Status reset_sequence(std::uint32_t slot, hipStream_t stream);
+    Status reset_stats(hipStream_t stream);
+    Result<MuseQsaStats> read_stats(hipStream_t stream) const;
+
+    Status update_prefill_k_cache(
+        std::uint32_t global_layer_idx,
+        const bf16_t* token_hidden,
+        const bf16_t* input_layernorm,
+        float rms_norm_eps,
+        const ::shelf::execution::HostExecutionContext& ctx,
+        hipStream_t stream);
+
+    Status shutdown() noexcept;
+
+private:
+    void update_flags_locked();
+
+    mutable std::mutex mu_;
+    std::atomic<bool> active_flag_{false};
+    std::atomic<bool> loaded_flag_{false};
+
+    MuseQsaConfig cfg_{};
+    std::string loaded_path_;
+
+    std::vector<bf16_t> host_w_q_;
+    std::vector<bf16_t> host_w_k_;
+    std::vector<float> host_q_ln_;
+    std::vector<float> host_k_ln_;
+    std::vector<float> host_head_scale_;
+    std::vector<float> host_head_bias_;
+
+    int device_id_ = -1;
+    std::uint32_t alloc_max_seq_ = 0u;
+    std::uint32_t alloc_max_blocks_ = 0u;
+    std::uint32_t alloc_prefill_rows_ = 0u;
+    bf16_t* d_prefill_norm_ = nullptr;
+
+    bf16_t* d_w_q_ = nullptr;
+    bf16_t* d_w_k_ = nullptr;
+    float* d_q_ln_ = nullptr;
+    float* d_k_ln_ = nullptr;
+    float* d_head_scale_ = nullptr;
+    float* d_head_bias_ = nullptr;
+    std::int8_t* d_k_cache_i8_ = nullptr;
+    float* d_k_cache_scale_ = nullptr;
+    float* d_k_partial_ = nullptr;
+    float* d_q_scratch_ = nullptr;
+    float* d_score_scratch_ = nullptr;
+    float* d_cta_sum_scratch_ = nullptr;
+    std::uint32_t* d_sel_pages_ = nullptr;
+    std::uint32_t* d_sel_page_counts_ = nullptr;
+    std::uint32_t* d_fallback_flags_ = nullptr;
+    std::uint64_t* d_stats_ = nullptr;
+};
+
+MuseQsaSidecarRuntime& global_muse_qsa_sidecar();
+
+}

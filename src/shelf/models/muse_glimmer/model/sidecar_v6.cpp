@@ -90,9 +90,9 @@ Status SidecarV6LoraBuffer::load_file(const std::string& path) {
         !read_pod(ifs, slots) || !read_pod(ifs, scale)) {
         return Status::invalid_argument("sidecar_v6: truncated lora header", __FILE__, __LINE__);
     }
-    if (magic != kSidecarV6LoraMagic || version != 1u ||
+    if (magic != kSidecarV6LoraMagic || (version != 1u && version != 2u) ||
         h != kMuseMcuHidden || r == 0u || r > kMuseMcuMaxLoraRank ||
-        slots == 0u || slots > 8u || !std::isfinite(scale)) {
+        slots == 0u || slots > 32u || !std::isfinite(scale)) {
         return Status::invalid_argument("sidecar_v6: invalid lora header values", __FILE__, __LINE__);
     }
     const std::size_t elems = static_cast<std::size_t>(slots) * r * h;
@@ -247,6 +247,7 @@ Status SidecarV6Controller::load_sleep_lora_file(const std::string& path, int de
 
 void SidecarV6Controller::update_active_flag_locked() {
     const bool has_mod = cfg_.neuromod_auto || cfg_.trace_capture || cfg_.dynamic_loop_auto ||
+                         cfg_.autonomous_fsm ||
                          cfg_.kv_mask_span_count > 0u ||
                          cfg_.ach_prompt_bias != 0.0f ||
                          cfg_.global_attn_scale_mult != 1.0f ||
@@ -301,6 +302,9 @@ void SidecarV6Controller::reset_episode_locked(bool keep_inertia) {
     for (auto& c : conv_ring_) c.fill(0.0f);
     conv_pos_ = 0u;
     last_scores_ = SidecarV6Scores{};
+    ep_rewind_count_ = 0u;
+    last_rewind_step_ = 0u;
+    last_action_ = SidecarV6AutonomousAction::Continue;
 }
 
 void SidecarV6Controller::reset_episode(bool keep_inertia) {
@@ -314,6 +318,12 @@ void SidecarV6Controller::reset_all() {
     reset_episode_locked(false);
     steps_observed_ = 0u;
     loop_extra_steps_ = 0u;
+    stop_triggers_ = 0u;
+    rewind_triggers_ = 0u;
+    abstain_triggers_ = 0u;
+    ep_rewind_count_ = 0u;
+    last_rewind_step_ = 0u;
+    last_action_ = SidecarV6AutonomousAction::Continue;
     last_min_margin_ = 0.0f;
     last_top1_val_ = 0.0f;
     last_top2_val_ = 0.0f;
@@ -647,15 +657,75 @@ void SidecarV6Controller::on_step_completed(const MuseMcuControlState& ctrl) {
     }
 }
 
+SidecarV6StepDecision SidecarV6Controller::evaluate_autonomous_decision(bool in_thinking) {
+    std::lock_guard<std::mutex> lock(mu_);
+    SidecarV6StepDecision dec{};
+    dec.recommended_loop_passes = active_loop_extra_passes_;
+    dec.stop_triggers = stop_triggers_;
+    dec.rewind_triggers = rewind_triggers_;
+    dec.abstain_triggers = abstain_triggers_;
+    if (!cfg_.autonomous_fsm) {
+        last_action_ = SidecarV6AutonomousAction::Continue;
+        return dec;
+    }
+
+    if (last_scores_.abstain >= cfg_.abstain_trigger_th && neuro_.step_count >= 16u) {
+        dec.action = SidecarV6AutonomousAction::FlagAbstain;
+        dec.confidence = last_scores_.abstain;
+        abstain_triggers_ += 1u;
+        dec.abstain_triggers = abstain_triggers_;
+        last_action_ = dec.action;
+        return dec;
+    }
+
+    if (in_thinking && neuro_.step_count >= cfg_.min_think_steps_for_stop) {
+        const bool stop_by_score = (last_scores_.stop >= cfg_.stop_trigger_th);
+        const bool stop_by_loop_fatigue = (neuro_.cort >= 0.85f && neuro_.repeat_streak >= 3u);
+        if (stop_by_score || stop_by_loop_fatigue) {
+            dec.action = SidecarV6AutonomousAction::ForceStopThinking;
+            dec.confidence = stop_by_score ? last_scores_.stop : neuro_.cort;
+            stop_triggers_ += 1u;
+            dec.stop_triggers = stop_triggers_;
+            last_action_ = dec.action;
+            return dec;
+        }
+    }
+
+    if (!cfg_.harness_guard && in_thinking &&
+        ep_rewind_count_ < cfg_.max_rewind_events &&
+        neuro_.step_count >= 32u &&
+        (neuro_.step_count - last_rewind_step_) >= 48u &&
+        last_scores_.fork_risk >= cfg_.fork_trigger_th &&
+        last_scores_.prm_survive < 0.45f) {
+        dec.action = SidecarV6AutonomousAction::RequestRewindFork;
+        dec.confidence = last_scores_.fork_risk;
+        ep_rewind_count_ += 1u;
+        last_rewind_step_ = neuro_.step_count;
+        rewind_triggers_ += 1u;
+        dec.rewind_triggers = rewind_triggers_;
+        last_action_ = dec.action;
+        return dec;
+    }
+
+    last_action_ = SidecarV6AutonomousAction::Continue;
+    return dec;
+}
+
 SidecarV6Snapshot SidecarV6Controller::snapshot() const {
     std::lock_guard<std::mutex> lock(mu_);
     SidecarV6Snapshot s{};
     s.enabled = cfg_.enabled;
+    s.autonomous_fsm = cfg_.autonomous_fsm;
+    s.harness_guard = cfg_.harness_guard;
     s.weights_loaded = weights_.loaded;
     s.loop_lora_loaded = (loop_lora_.rank > 0u);
     s.sleep_lora_loaded = (sleep_lora_.rank > 0u);
     s.steps_observed = steps_observed_;
     s.loop_extra_steps = loop_extra_steps_;
+    s.stop_triggers = stop_triggers_;
+    s.rewind_triggers = rewind_triggers_;
+    s.abstain_triggers = abstain_triggers_;
+    s.last_action = last_action_;
     s.last_min_margin = last_min_margin_;
     s.last_top1_val = last_top1_val_;
     s.last_top2_val = last_top2_val_;

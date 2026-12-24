@@ -6,6 +6,8 @@
 #include "stdio_wire.h"
 
 #include <shelf/engine/serve.h>
+#include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/sidecar_v6.h>
 #include <shelf/runtime/runtime_request.h>
 
@@ -593,7 +595,11 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     cfg.neuromod_auto = request.value("neuromod_auto", false);
                     cfg.trace_capture = request.value("trace_capture", false);
                     cfg.dynamic_loop_auto = request.value("dynamic_loop_auto", false);
+                    cfg.autonomous_fsm = request.value("autonomous_fsm", false);
+                    cfg.harness_guard = request.value("harness_guard", false);
                     cfg.budget_tokens = request.value("budget_tokens", 1024u);
+                    cfg.min_think_steps_for_stop = request.value("min_think_steps_for_stop", 64u);
+                    cfg.max_rewind_events = request.value("max_rewind_events", 2u);
                     cfg.global_attn_scale_mult = request.value("global_attn_scale_mult", 1.0f);
                     cfg.ach_prompt_bias = request.value("ach_prompt_bias", 0.0f);
                     cfg.ach_prompt_end = request.value("ach_prompt_end", 0u);
@@ -710,6 +716,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"active_loop_extra_passes", snap.active_loop_extra_passes},
                     {"active_global_attn_scale_mult", snap.active_global_attn_scale_mult},
                     {"active_ach_prompt_bias", snap.active_ach_prompt_bias},
+                    {"autonomous_fsm", snap.autonomous_fsm},
+                    {"harness_guard", snap.harness_guard},
+                    {"stop_triggers", snap.stop_triggers},
+                    {"rewind_triggers", snap.rewind_triggers},
+                    {"abstain_triggers", snap.abstain_triggers},
+                    {"last_action", static_cast<int>(snap.last_action)},
                     {"trace_size", snap.trace_size},
                     {"neuromod", {
                         {"ne", snap.neuromod.ne},
@@ -732,6 +744,140 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         {"ne_drive", snap.scores.ne_drive},
                     }},
                 });
+                continue;
+            }
+            if (op == "sidecar_v7") {
+                const std::string action = request.value("action", std::string{"status"});
+                auto& qsa = shelf::muse_glimmer::global_muse_qsa_sidecar();
+                if (action == "qsa_set") {
+                    if (request.contains("qsa_path") && request["qsa_path"].is_string()) {
+                        const std::string qp = request["qsa_path"].get<std::string>();
+                        if (!qp.empty()) {
+                            const auto st = qsa.load_file(qp);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    auto cfg = qsa.config();
+                    cfg.enabled = request.value("enabled", cfg.enabled);
+                    cfg.sparse_prefill = request.value("sparse_prefill", cfg.sparse_prefill);
+                    cfg.force_full_ga = request.value("force_full_ga", cfg.force_full_ga);
+                    cfg.sink_blocks = request.value("sink_blocks", cfg.sink_blocks);
+                    cfg.local_blocks = request.value("local_blocks", cfg.local_blocks);
+                    cfg.budget_blocks = request.value("budget_blocks", cfg.budget_blocks);
+                    cfg.min_sparse_tokens = request.value("min_sparse_tokens", cfg.min_sparse_tokens);
+                    cfg.fallback_mass_th = request.value("fallback_mass_th", cfg.fallback_mass_th);
+                    qsa.set_config(cfg);
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "qsa_set"}, {"ok", true},
+                        {"active", qsa.fast_active()}, {"loaded", qsa.weights_loaded()}});
+                    continue;
+                }
+                if (action == "qsa_reset_stats") {
+                    const auto st = qsa.reset_stats(nullptr);
+                    if (!st.ok()) {
+                        emit_error_with_code(nullptr, "internal", st.message());
+                        continue;
+                    }
+                    emit_json(nlohmann::json{{"event", "sidecar_v7"}, {"action", "qsa_reset_stats"}, {"ok", true}});
+                    continue;
+                }
+                if (action == "decide") {
+                    const bool in_thinking = request.value("in_thinking", true);
+                    const auto dec = shelf::muse_glimmer::global_muse_sidecar_v6().evaluate_autonomous_decision(in_thinking);
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "decide"}, {"ok", true},
+                        {"decision", static_cast<int>(dec.action)},
+                        {"confidence", dec.confidence},
+                        {"recommended_loop_passes", dec.recommended_loop_passes},
+                        {"stop_triggers", dec.stop_triggers},
+                        {"rewind_triggers", dec.rewind_triggers},
+                        {"abstain_triggers", dec.abstain_triggers}});
+                    continue;
+                }
+                if (action == "ple_set") {
+                    auto& ple = shelf::muse_glimmer::global_muse_franken_ple();
+                    const int dev_id = runtime.config().devices.empty() ? 0 : runtime.config().devices.front();
+                    if (request.contains("qwen4_dir") && request["qwen4_dir"].is_string()) {
+                        const std::string qdir = request["qwen4_dir"].get<std::string>();
+                        const std::string mdir = request.value("muse_dir", runtime.config().model_dir);
+                        if (!qdir.empty()) {
+                            const auto st = ple.load_qwen4_donor(qdir, mdir);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    if (request.contains("bridge_path") && request["bridge_path"].is_string()) {
+                        const std::string bp = request["bridge_path"].get<std::string>();
+                        if (!bp.empty()) {
+                            const auto st = ple.load_bridge_file(bp, dev_id);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    if (request.contains("delta_ple_path") && request["delta_ple_path"].is_string()) {
+                        const std::string dp = request["delta_ple_path"].get<std::string>();
+                        if (!dp.empty()) {
+                            const auto st = ple.load_delta_ple_file(dp, dev_id);
+                            if (!st.ok()) {
+                                emit_error_with_code(nullptr, "invalid_argument", st.message());
+                                continue;
+                            }
+                        }
+                    }
+                    auto pcfg = ple.config();
+                    const std::string mode_s = request.value("mode", std::string{});
+                    if (mode_s == "off") pcfg.mode = shelf::muse_glimmer::FrankenPleMode::Off;
+                    else if (mode_s == "real") pcfg.mode = shelf::muse_glimmer::FrankenPleMode::RealHash;
+                    else if (mode_s == "shuffled") pcfg.mode = shelf::muse_glimmer::FrankenPleMode::ShuffledHash;
+                    pcfg.alpha = request.value("alpha", pcfg.alpha);
+                    pcfg.shuffle_seed = request.value("shuffle_seed", pcfg.shuffle_seed);
+                    pcfg.abstain_gated = request.value("abstain_gated", pcfg.abstain_gated);
+                    pcfg.delta_ple_enabled = request.value("delta_ple_enabled", pcfg.delta_ple_enabled);
+                    pcfg.delta_ple_alpha = request.value("delta_ple_alpha", pcfg.delta_ple_alpha);
+                    ple.set_config(pcfg);
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "ple_set"}, {"ok", true},
+                        {"active", ple.fast_active()}});
+                    continue;
+                }
+                if (action == "ple_stats") {
+                    const auto ps = shelf::muse_glimmer::global_muse_franken_ple().stats();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", "ple_stats"}, {"ok", true},
+                        {"l2_injections", ps.l2_injections}, {"l2_skipped", ps.l2_skipped},
+                        {"l1_lookups", ps.l1_lookups}, {"l1_hits", ps.l1_hits}});
+                    continue;
+                }
+                if (action == "qsa_stats" || action == "status") {
+                    const auto cfg = qsa.config();
+                    const auto st_res = qsa.read_stats(nullptr);
+                    shelf::muse_glimmer::MuseQsaStats stats{};
+                    if (st_res.ok()) stats = st_res.value();
+                    emit_json(nlohmann::json{
+                        {"event", "sidecar_v7"}, {"action", action}, {"ok", true},
+                        {"qsa", {
+                            {"active", qsa.fast_active()},
+                            {"loaded", qsa.weights_loaded()},
+                            {"enabled", cfg.enabled},
+                            {"force_full_ga", cfg.force_full_ga},
+                            {"budget_blocks", cfg.budget_blocks},
+                            {"min_sparse_tokens", cfg.min_sparse_tokens},
+                            {"fallback_mass_th", cfg.fallback_mass_th},
+                            {"layer_evals", stats.layer_evals},
+                            {"sparse_hits", stats.sparse_hits},
+                            {"ga_rollbacks", stats.ga_rollbacks},
+                            {"selected_pages_sum", stats.selected_pages_sum},
+                        }}});
+                    continue;
+                }
+                emit_error(nullptr, "unknown sidecar_v7 action");
                 continue;
             }
             if (op == "generate") {
@@ -820,9 +966,17 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
     std::fprintf(stderr, "SERVE_POOL_USAGE kv=%u seq=%u gdn=%u\n",
                  usage.kv_used_pages, usage.sequence_used_slots, usage.gdn_used_slots);
     auto sv6_shut = shelf::muse_glimmer::global_muse_sidecar_v6().shutdown();
+    auto qsa_shut = shelf::muse_glimmer::global_muse_qsa_sidecar().shutdown();
+    auto ple_shut = shelf::muse_glimmer::global_muse_franken_ple().shutdown();
     auto shutdown_st = runtime.shutdown();
     if (!sv6_shut.ok() && shutdown_st.ok()) {
         shutdown_st = sv6_shut;
+    }
+    if (!qsa_shut.ok() && shutdown_st.ok()) {
+        shutdown_st = qsa_shut;
+    }
+    if (!ple_shut.ok() && shutdown_st.ok()) {
+        shutdown_st = ple_shut;
     }
     if (!shutdown_st.ok()) {
         fprintf(stderr, "runtime shutdown failed: %s\n", shutdown_st.message().c_str());

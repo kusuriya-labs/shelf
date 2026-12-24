@@ -180,10 +180,14 @@ class ChatService:
                  default_reasoning_close_mode: str = DEFAULT_REASONING_CLOSE_MODE,
                  reasoning_soft_close_tokens: tuple[int, ...] | None = None,
                  vision_encoder: Any = None,
-                 muse_glimmer: bool | None = None):
+                 muse_glimmer: bool | None = None,
+                 sidecar_v7_enabled: bool = False,
+                 sidecar_v7_profile: str = "default"):
         self._processor = processor
         self._muse_glimmer = (muse_codec.is_muse_glimmer_processor(processor)
                               if muse_glimmer is None else bool(muse_glimmer))
+        self._sidecar_v7_enabled = bool(sidecar_v7_enabled and self._muse_glimmer)
+        self._sidecar_v7_profile = str(sidecar_v7_profile)
         tokenizer = getattr(processor, "tokenizer", processor)
         self._tekken = tokenizer if getattr(tokenizer, "_shelf_mistral5", False) else None
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
@@ -903,6 +907,11 @@ class ChatService:
     async def _complete_muse_glimmer(self, request: ChatRequest) -> AssistantResult:
         prepared = await self.prepare_async(request)
         try:
+            if getattr(self, "_sidecar_v7_enabled", False) and hasattr(self._compute, "sidecar_v6"):
+                try:
+                    await self._compute.sidecar_v6("reset_episode", keep_inertia=True)
+                except ComputeError:
+                    pass
             if request.stop:
                 content = []
                 reasoning = []

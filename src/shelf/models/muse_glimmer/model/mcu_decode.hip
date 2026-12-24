@@ -16,6 +16,8 @@
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
+#include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/sidecar_v6.h>
 
 #include <algorithm>
@@ -69,7 +71,10 @@ constexpr std::uint16_t kVarTailHsFwdM32 = 31u;
 constexpr std::uint16_t kVarTailHsRefine6M32 = 32u;
 constexpr std::uint16_t kVarLoopLoraPrep = 33u;
 constexpr std::uint16_t kVarSleepLoraRenorm = 34u;
-constexpr std::uint32_t kMcuVariantCount = 35u;
+constexpr std::uint16_t kVarQsaProj = 35u;
+constexpr std::uint16_t kVarQsaScore = 36u;
+constexpr std::uint16_t kVarQsaSelect = 37u;
+constexpr std::uint32_t kMcuVariantCount = 38u;
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
     const char* v = std::getenv(name);
@@ -297,6 +302,9 @@ enum class NodeGridKind : std::uint8_t {
     GemmO = 14,
     MlpDown = 15,
     SleepLora = 16,
+    QsaProj = 17,
+    QsaScore = 18,
+    QsaSelect = 19,
 };
 
 struct McuNodeMeta {
@@ -328,6 +336,7 @@ struct MuseGlimmerMcuSession::Impl {
     bool last_stoch = false;
     std::uint32_t last_loop_passes = 0u;
     bool last_sleep_lora = false;
+    bool last_qsa_active = false;
     bool has_loop_plan = false;
     bool bindings_valid = false;
     std::uint32_t tp_size = 1u;
@@ -425,6 +434,9 @@ struct MuseGlimmerMcuSession::Impl {
             {kVarTailHsRefine6M32, kMuseMcuSymTailHsRefine6M32},
             {kVarLoopLoraPrep, kMuseMcuSymLoopLoraPrep},
             {kVarSleepLoraRenorm, kMuseMcuSymSleepLoraRenorm},
+            {kVarQsaProj, kMuseMcuSymQsaProj},
+            {kVarQsaScore, kMuseMcuSymQsaScore},
+            {kVarQsaSelect, kMuseMcuSymQsaSelect},
         }};
         for (const auto& [vid, sym] : syms) {
             auto r = mod.resolve_symbol(queue, sym);
@@ -499,7 +511,7 @@ struct MuseGlimmerMcuSession::Impl {
                     la.layer_idx = l;
                     la.tap_slot = 0xFFFFFFFFu;
                     la.flags = kMuseMcuNodeFlagReadOnlyKv;
-                    la.aux_slot = 0u;
+                    la.aux_slot = p * loop_span + (l - kMuseMcuDefaultLoopStart);
                 }
 
                 loop_exit_larg[p] = cur_larg++;
@@ -600,6 +612,12 @@ struct MuseGlimmerMcuSession::Impl {
             push_node(kVarGemm5Qkv, kHwBarChainSig, lptr, qkv_blk_per_split * kMuseMcuQkvSplits, NodeGridKind::GemmQkv);
             push_node(kVarGemm5Gate, kChainLane1, lptr, gate_blk_per_split * kMuseMcuGateSplits, NodeGridKind::GemmGate);
             push_node(kVarQkvRotAppendK5, kChain, lptr, 1u, NodeGridKind::QkvAppend);
+            if (tp_size == 1u && host_layers[l].sliding_window == 0u &&
+                host_layers[l].global_layer_index < kMuseMcuQsaGlobalLayers) {
+                push_node(kVarQsaProj, kHwBar, lptr, (kMuseMcuQsaQHeads + 1u) * 16u, NodeGridKind::QsaProj, 0xFFFFu, 0u, 0u);
+                push_node(kVarQsaScore, kHwBar, lptr, kMuseMcuQsaScoreCtas, NodeGridKind::QsaScore, 0xFFFFu, 0u, 0u);
+                push_node(kVarQsaSelect, kHwBarChainSig, lptr, 1u, NodeGridKind::QsaSelect, 0xFFFFu, 0u, 0u);
+            }
             push_node(kVarAttnSplitK5, kChain, lptr, local_kv_heads * 2u * kMuseMcuAttnSplits, NodeGridKind::AttnSplit);
             push_node(kVarAttnReduceGateQ, kHwBar, lptr, attn_red_per_row, NodeGridKind::Rows4);
             push_node(kVarGemm5O, kHwBarChainSig, lptr, 104u * kMuseMcuOSplits, NodeGridKind::GemmO);
@@ -717,6 +735,9 @@ struct MuseGlimmerMcuSession::Impl {
         set_var(kVarTailHsRefine6M32, 256u, 1u);
         set_var(kVarLoopLoraPrep, 512u, 1u);
         set_var(kVarSleepLoraRenorm, 512u, 1u);
+        set_var(kVarQsaProj, 256u, (kMuseMcuQsaQHeads + 1u) * 16u);
+        set_var(kVarQsaScore, 256u, kMuseMcuQsaScoreCtas);
+        set_var(kVarQsaSelect, 256u, 1u);
 
         std::array<mcu::GpuMcuRetainedPacket, kMcuVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kMcuVariantCount; ++i) h_ret[i] = h_vars[i].packet;
@@ -1021,6 +1042,7 @@ Status try_muse_glimmer_mcu(
     const bool can_run_lm =
         outputs_ok &&
         lm_tp_ok &&
+        !global_muse_franken_ple().fast_active() &&
         ctx.actual_outputs == ctx.actual_rows &&
         final_norm != nullptr &&
         lmw.format == quantization::WeightFormat::Exl3Mul24 &&
@@ -1213,6 +1235,46 @@ Status try_muse_glimmer_mcu(
                            sp6.sleep_lora_rank > 0u && sp6.sleep_lora_scale != 0.0f);
     }
 
+    auto& qsa_rt = global_muse_qsa_sidecar();
+    bool want_qsa = false;
+    if (!is_tp2 && rows == 1u && qsa_rt.fast_active()) {
+        const std::uint32_t max_seq =
+            std::max<std::uint32_t>(1u, ctx.model_state.block_table.max_sequences);
+        const std::uint32_t max_seq_len =
+            std::max<std::uint32_t>(4096u, ctx.model_state.block_table.block_table_stride * 16u);
+        if (qsa_rt.ensure_device_ready(rt->device, max_seq, max_seq_len).ok()) {
+            const MuseQsaDeviceView qv = qsa_rt.device_view();
+            if (qv.w_q != nullptr && qv.w_k != nullptr && qv.k_cache_i8 != nullptr) {
+                want_qsa = true;
+                dyn.qsa_active = 1u;
+                dyn.qsa_w_q = qv.w_q;
+                dyn.qsa_w_k = qv.w_k;
+                dyn.qsa_q_ln = qv.q_ln;
+                dyn.qsa_k_ln = qv.k_ln;
+                dyn.qsa_head_scale = qv.head_scale;
+                dyn.qsa_head_bias = qv.head_bias;
+                dyn.qsa_k_cache_i8 = qv.k_cache_i8;
+                dyn.qsa_k_cache_scale = qv.k_cache_scale;
+                dyn.qsa_k_partial = qv.k_partial;
+                dyn.qsa_q_scratch = qv.q_scratch;
+                dyn.qsa_score_scratch = qv.score_scratch;
+                dyn.qsa_cta_sum_scratch = qv.cta_sum_scratch;
+                dyn.qsa_sel_pages = qv.sel_pages;
+                dyn.qsa_sel_page_counts = qv.sel_page_counts;
+                dyn.qsa_fallback_flags = qv.fallback_flags;
+                dyn.qsa_stats = qv.stats;
+                dyn.qsa_max_sequences = qv.max_sequences;
+                dyn.qsa_max_blocks = qv.max_blocks;
+                dyn.qsa_sink_blocks = qv.sink_blocks;
+                dyn.qsa_local_blocks = qv.local_blocks;
+                dyn.qsa_budget_blocks = qv.budget_blocks;
+                dyn.qsa_min_sparse_tokens = qv.min_sparse_tokens;
+                dyn.qsa_fallback_mass_th = qv.fallback_mass_th;
+                dyn.qsa_force_full_ga = qv.force_full_ga;
+            }
+        }
+    }
+
     if (has_tp_barrier) {
         auto ag = tp_barrier->agree_on_megakernel(true);
         if (!ag.ok()) return ag.status();
@@ -1229,7 +1291,8 @@ Status try_muse_glimmer_mcu(
         rt->last_use_hs != use_head_screen || rt->last_hs_max_unique != hs_max_unique ||
         rt->last_stoch != is_stochastic ||
         rt->last_loop_passes != want_loop_passes ||
-        rt->last_sleep_lora != want_sleep_lora) {
+        rt->last_sleep_lora != want_sleep_lora ||
+        rt->last_qsa_active != want_qsa) {
         bindings_reloaded = true;
         if (hipStreamQuery(stream) != hipSuccess) {
             if (const Status wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) {
@@ -1260,6 +1323,18 @@ Status try_muse_glimmer_mcu(
                 case NodeGridKind::SleepLora:
                     b.enabled = want_sleep_lora ? 1u : 0u;
                     b.workgroup_count_x = rows;
+                    break;
+                case NodeGridKind::QsaProj:
+                    b.enabled = want_qsa ? 1u : 0u;
+                    b.workgroup_count_x = (kMuseMcuQsaQHeads + 1u) * 16u;
+                    break;
+                case NodeGridKind::QsaScore:
+                    b.enabled = want_qsa ? 1u : 0u;
+                    b.workgroup_count_x = kMuseMcuQsaScoreCtas;
+                    break;
+                case NodeGridKind::QsaSelect:
+                    b.enabled = want_qsa ? 1u : 0u;
+                    b.workgroup_count_x = 1u;
                     break;
                 case NodeGridKind::Rows:
                     b.workgroup_count_x = rows;
@@ -1347,6 +1422,7 @@ Status try_muse_glimmer_mcu(
         rt->last_stoch = is_stochastic;
         rt->last_loop_passes = want_loop_passes;
         rt->last_sleep_lora = want_sleep_lora;
+        rt->last_qsa_active = want_qsa;
         rt->bindings_valid = true;
     }
 

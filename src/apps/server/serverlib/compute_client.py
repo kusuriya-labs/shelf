@@ -556,6 +556,40 @@ class AsyncComputeClient:
                     self._last_kv_stats = stats
                     return stats
 
+    async def sidecar_v6(self, action: str, timeout: float = 30.0, **kwargs) -> dict:
+        async with self._control_lock:
+            payload = {"op": "sidecar_v6", "action": action}
+            payload.update(kwargs)
+            await self._send(payload)
+            while True:
+                try:
+                    event = await asyncio.wait_for(self._control.get(), timeout=timeout)
+                except asyncio.TimeoutError as exc:
+                    raise ComputeProtocolError(f"sidecar_v6 {action} timed out") from exc
+                if isinstance(event, Exception):
+                    raise event
+                if event.get("event") == "error":
+                    raise self._error_from_event(event)
+                if event.get("event") == "sidecar_v6":
+                    return event
+
+    async def sidecar_v7(self, action: str, timeout: float = 30.0, **kwargs) -> dict:
+        async with self._control_lock:
+            payload = {"op": "sidecar_v7", "action": action}
+            payload.update(kwargs)
+            await self._send(payload)
+            while True:
+                try:
+                    event = await asyncio.wait_for(self._control.get(), timeout=timeout)
+                except asyncio.TimeoutError as exc:
+                    raise ComputeProtocolError(f"sidecar_v7 {action} timed out") from exc
+                if isinstance(event, Exception):
+                    raise event
+                if event.get("event") == "error":
+                    raise self._error_from_event(event)
+                if event.get("event") == "sidecar_v7":
+                    return event
+
     @property
     def last_kv_stats(self) -> Optional[ComputeKVStats]:
         return self._last_kv_stats

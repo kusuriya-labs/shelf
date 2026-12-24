@@ -90,7 +90,11 @@ struct SidecarV6ControlConfig {
     bool neuromod_auto = false;
     bool trace_capture = false;
     bool dynamic_loop_auto = false;
+    bool autonomous_fsm = false;
+    bool harness_guard = false;
     std::uint32_t budget_tokens = 1024u;
+    std::uint32_t min_think_steps_for_stop = 64u;
+    std::uint32_t max_rewind_events = 2u;
     float global_attn_scale_mult = 1.0f;
     float ach_prompt_bias = 0.0f;
     std::uint32_t ach_prompt_end = 0u;
@@ -140,13 +144,35 @@ struct SidecarV6AppliedParams {
     float sleep_lora_scale = 0.0f;
 };
 
+enum class SidecarV6AutonomousAction : std::uint8_t {
+    Continue = 0u,
+    ForceStopThinking = 1u,
+    RequestRewindFork = 2u,
+    FlagAbstain = 3u,
+};
+
+struct SidecarV6StepDecision {
+    SidecarV6AutonomousAction action = SidecarV6AutonomousAction::Continue;
+    float confidence = 0.0f;
+    std::uint32_t recommended_loop_passes = 0u;
+    std::uint32_t stop_triggers = 0u;
+    std::uint32_t rewind_triggers = 0u;
+    std::uint32_t abstain_triggers = 0u;
+};
+
 struct SidecarV6Snapshot {
     bool enabled = false;
+    bool autonomous_fsm = false;
+    bool harness_guard = false;
     bool weights_loaded = false;
     bool loop_lora_loaded = false;
     bool sleep_lora_loaded = false;
     std::uint64_t steps_observed = 0u;
     std::uint64_t loop_extra_steps = 0u;
+    std::uint32_t stop_triggers = 0u;
+    std::uint32_t rewind_triggers = 0u;
+    std::uint32_t abstain_triggers = 0u;
+    SidecarV6AutonomousAction last_action = SidecarV6AutonomousAction::Continue;
     float last_min_margin = 0.0f;
     float last_top1_val = 0.0f;
     float last_top2_val = 0.0f;
@@ -188,6 +214,7 @@ public:
 
     SidecarV6AppliedParams resolve_step_params(int device_id);
     void on_step_completed(const MuseMcuControlState& ctrl);
+    SidecarV6StepDecision evaluate_autonomous_decision(bool in_thinking);
 
     SidecarV6Snapshot snapshot() const;
     std::vector<SidecarV6TraceRow> drain_trace();
@@ -216,6 +243,12 @@ private:
 
     std::uint64_t steps_observed_ = 0u;
     std::uint64_t loop_extra_steps_ = 0u;
+    std::uint32_t stop_triggers_ = 0u;
+    std::uint32_t rewind_triggers_ = 0u;
+    std::uint32_t abstain_triggers_ = 0u;
+    std::uint32_t ep_rewind_count_ = 0u;
+    std::uint32_t last_rewind_step_ = 0u;
+    SidecarV6AutonomousAction last_action_ = SidecarV6AutonomousAction::Continue;
     float last_min_margin_ = 0.0f;
     float last_top1_val_ = 0.0f;
     float last_top2_val_ = 0.0f;

@@ -78,6 +78,15 @@ inline constexpr const char* kMuseMcuSymTailSampleStochFull = "shelf_muse_mcu_ta
 inline constexpr const char* kMuseMcuSymTailSampleRewind = "shelf_muse_mcu_tail_sample_rewind";
 inline constexpr const char* kMuseMcuSymLoopLoraPrep = "shelf_muse_mcu_loop_lora_prep";
 inline constexpr const char* kMuseMcuSymSleepLoraRenorm = "shelf_muse_mcu_sleep_lora_renorm";
+inline constexpr const char* kMuseMcuSymQsaProj = "shelf_muse_mcu_qsa_proj";
+inline constexpr const char* kMuseMcuSymQsaScore = "shelf_muse_mcu_qsa_score";
+inline constexpr const char* kMuseMcuSymQsaSelect = "shelf_muse_mcu_qsa_select";
+
+inline constexpr std::uint32_t kMuseMcuQsaGlobalLayers = 13u;
+inline constexpr std::uint32_t kMuseMcuQsaQHeads = 4u;
+inline constexpr std::uint32_t kMuseMcuQsaHeadDim = 128u;
+inline constexpr std::uint32_t kMuseMcuQsaMaxSelPages = 1024u;
+inline constexpr std::uint32_t kMuseMcuQsaScoreCtas = 16u;
 
 inline constexpr std::uint32_t kMuseMcuMaxKvMaskSpans = 8u;
 inline constexpr std::uint32_t kMuseMcuMaxLoopExtraPasses = 2u;
@@ -281,6 +290,31 @@ struct alignas(64) MuseMcuDynamicArgs {
     const bf16_t* sleep_lora_b = nullptr;
     std::uint32_t sleep_lora_rank = 0u;
     float sleep_lora_scale = 0.0f;
+    std::uint32_t qsa_active = 0u;
+    const bf16_t* qsa_w_q = nullptr;
+    const bf16_t* qsa_w_k = nullptr;
+    const float* qsa_q_ln = nullptr;
+    const float* qsa_k_ln = nullptr;
+    const float* qsa_head_scale = nullptr;
+    const float* qsa_head_bias = nullptr;
+    std::int8_t* qsa_k_cache_i8 = nullptr;
+    float* qsa_k_cache_scale = nullptr;
+    float* qsa_k_partial = nullptr;
+    float* qsa_q_scratch = nullptr;
+    float* qsa_score_scratch = nullptr;
+    float* qsa_cta_sum_scratch = nullptr;
+    std::uint32_t* qsa_sel_pages = nullptr;
+    std::uint32_t* qsa_sel_page_counts = nullptr;
+    std::uint32_t* qsa_fallback_flags = nullptr;
+    std::uint64_t* qsa_stats = nullptr;
+    std::uint32_t qsa_max_sequences = 0u;
+    std::uint32_t qsa_max_blocks = 0u;
+    std::uint32_t qsa_sink_blocks = 16u;
+    std::uint32_t qsa_local_blocks = 128u;
+    std::uint32_t qsa_budget_blocks = 512u;
+    std::uint32_t qsa_min_sparse_tokens = 4096u;
+    float qsa_fallback_mass_th = 0.72f;
+    std::uint32_t qsa_force_full_ga = 0u;
 };
 
 struct alignas(64) MuseMcuLayerNodeArgs {

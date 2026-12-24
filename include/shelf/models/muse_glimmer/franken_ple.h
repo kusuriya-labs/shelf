@@ -1,0 +1,141 @@
+#pragma once
+
+#include <shelf/core/memory/types.h>
+#include <shelf/core/status.h>
+#include <shelf/models/qwen4/ple/table.h>
+#include <hip/hip_runtime.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace shelf::muse_glimmer {
+
+inline constexpr std::uint32_t kFrankenPleDim = 2048u;
+inline constexpr std::uint32_t kFrankenHiddenDim = 6656u;
+inline constexpr std::uint32_t kFrankenGateRank = 64u;
+inline constexpr std::uint32_t kDeltaPleRank = 64u;
+inline constexpr std::uint32_t kDeltaPleMaxSlots = 65536u;
+
+enum class FrankenPleMode : std::uint8_t {
+    Off = 0u,
+    RealHash = 1u,
+    ShuffledHash = 2u,
+};
+
+struct FrankenPleConfig {
+    FrankenPleMode mode = FrankenPleMode::Off;
+    float alpha = 0.0f;
+    std::uint64_t shuffle_seed = 0x5EED20261224ULL;
+    bool abstain_gated = false;
+    bool delta_ple_enabled = false;
+    float delta_ple_alpha = 1.0f;
+};
+
+struct FrankenPleStats {
+    std::uint64_t l2_injections = 0u;
+    std::uint64_t l2_skipped = 0u;
+    std::uint64_t l1_lookups = 0u;
+    std::uint64_t l1_hits = 0u;
+};
+
+struct alignas(8) DeltaPleSlot {
+    std::uint64_t key_sig = 0u;
+    float scale = 0.0f;
+    std::int8_t val_i8[kDeltaPleRank]{};
+};
+
+class CausalUtf8SuffixBridge {
+public:
+    Status load_tokenizers(const std::string& muse_tokenizer_json,
+                           const std::string& qwen4_tokenizer_json);
+    void reset() noexcept;
+    void push_muse_token(std::int32_t tok_id) noexcept;
+    void resolve_qwen4_tail3(std::int32_t out_ids[3]) const noexcept;
+    bool loaded() const noexcept { return loaded_; }
+    std::size_t muse_vocab_size() const noexcept { return muse_offsets_.size() > 0u ? muse_offsets_.size() - 1u : 0u; }
+
+private:
+    bool loaded_ = false;
+    std::vector<std::uint8_t> muse_blob_;
+    std::vector<std::uint32_t> muse_offsets_;
+    std::vector<std::uint8_t> muse_is_special_;
+    std::array<std::unordered_map<std::string, std::int32_t>, 33u> qwen4_by_len_;
+    std::uint32_t qwen4_max_len_ = 0u;
+    std::int32_t qwen4_eos_id_ = 248044;
+    std::array<std::uint8_t, 512u> ring_{};
+    std::uint32_t ring_len_ = 0u;
+};
+
+class FrankenPleRuntime {
+public:
+    FrankenPleRuntime() = default;
+    ~FrankenPleRuntime();
+
+    FrankenPleRuntime(const FrankenPleRuntime&) = delete;
+    FrankenPleRuntime& operator=(const FrankenPleRuntime&) = delete;
+
+    Status load_qwen4_donor(const std::string& qwen4_model_dir,
+                            const std::string& muse_model_dir);
+    Status load_bridge_file(const std::string& sfple_path, int device_id);
+    Status load_delta_ple_file(const std::string& sfdple_path, int device_id);
+
+    void set_config(const FrankenPleConfig& cfg);
+    FrankenPleConfig config() const;
+    FrankenPleStats stats() const;
+    void reset_stats();
+    void reset_sequence();
+    void push_token(std::int32_t muse_token_id);
+
+    bool fast_active() const noexcept {
+        return active_flag_.load(std::memory_order_acquire);
+    }
+
+    Status apply_readout_injection(
+        bf16_t* hidden_device,
+        std::uint32_t rows,
+        bool abstain_triggered,
+        int device_id,
+        hipStream_t stream);
+
+    Status shutdown() noexcept;
+
+private:
+    void update_active_locked();
+    static std::uint64_t splitmix64(std::uint64_t x) noexcept;
+    static std::uint64_t hash_muse_ngram(const std::int32_t* toks, std::uint32_t n) noexcept;
+
+    mutable std::mutex mu_;
+    std::atomic<bool> active_flag_{false};
+    FrankenPleConfig cfg_{};
+    FrankenPleStats stats_{};
+
+    CausalUtf8SuffixBridge bridge_;
+    std::shared_ptr<const ::shelf::qwen4::PleTable> donor_table_;
+
+    std::vector<std::int32_t> muse_tok_history_;
+    std::vector<std::uint64_t> delta_completed_ents_;
+
+    int device_id_ = -1;
+    std::uint32_t inject_layer_ = 52u;
+    float gate_bias_ = 0.0f;
+    bool has_gate_ = false;
+    bf16_t* d_w_val_ = nullptr;
+    float* d_b_val_ = nullptr;
+    bf16_t* d_gate_u_ = nullptr;
+    bf16_t* d_gate_v_ = nullptr;
+    bf16_t* d_ple_in_ = nullptr;
+
+    std::vector<DeltaPleSlot> host_delta_slots_;
+    bf16_t* d_delta_w_out_ = nullptr;
+    float* d_delta_vec_ = nullptr;
+};
+
+FrankenPleRuntime& global_muse_franken_ple();
+
+}
