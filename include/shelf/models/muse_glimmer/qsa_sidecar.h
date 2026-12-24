@@ -39,10 +39,10 @@ inline float muse_qsa_effective_fallback_mass_th(
 
 struct MuseQsaConfig {
     bool enabled = false;
-    bool sparse_prefill = false;
+    bool sparse_prefill = true;
     bool force_full_ga = false;
     std::uint32_t sink_blocks = 16u;
-    std::uint32_t local_blocks = 128u;
+    std::uint32_t local_blocks = 512u;
     std::uint32_t budget_blocks = 512u;
     std::uint32_t min_sparse_tokens = 4096u;
     float fallback_mass_th = 0.88f;
@@ -77,7 +77,7 @@ struct MuseQsaDeviceView {
     std::uint32_t max_sequences = 0u;
     std::uint32_t max_blocks = 0u;
     std::uint32_t sink_blocks = 16u;
-    std::uint32_t local_blocks = 128u;
+    std::uint32_t local_blocks = 512u;
     std::uint32_t budget_blocks = 512u;
     std::uint32_t min_sparse_tokens = 4096u;
     float fallback_mass_th = 0.88f;

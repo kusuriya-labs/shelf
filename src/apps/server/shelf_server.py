@@ -1028,6 +1028,21 @@ async def handle_sidecar_v7_status(request: web.Request) -> web.Response:
             out["qsa"] = await compute.sidecar_v7("qsa_stats")
         except Exception as exc:
             out["qsa_error"] = str(exc)
+        try:
+            out["ple"] = await compute.sidecar_v7("ple_stats")
+        except Exception as exc:
+            out["ple_error"] = str(exc)
+    trainer_info = request.app.get("sidecar_v7_trainer_info")
+    if trainer_info is not None:
+        proc = trainer_info.get("process")
+        out["online_trainer"] = {
+            "enabled": bool(trainer_info.get("enabled", False)),
+            "running": bool(proc is not None and proc.poll() is None),
+            "pid": proc.pid if (proc is not None and proc.poll() is None) else None,
+            "train_gpus": trainer_info.get("train_gpus", []),
+            "telemetry_dir": trainer_info.get("telemetry_dir"),
+            "work_dir": trainer_info.get("work_dir"),
+        }
     return web.json_response({"ok": True, "status": out})
 
 
@@ -1480,9 +1495,11 @@ def build_server_parser(basic_only: bool = False):
     parser.add_argument("--logit-bias-file", default=None,
                         help="トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止）")
     parser.add_argument("--sidecar-v7-weights", default=None,
-                        help="MuseGlimmer SidecarV7 の 122KB 重みファイル（.sfsv6）")
+                        help="MuseGlimmer SidecarV7 の 122KB 重みファイル（.sfsv6、既定 OFF）")
     parser.add_argument("--sidecar-v7-qsa", default=None,
-                        help="MuseGlimmer SidecarV7 の QSA インデクサ重みファイル（.sfqsa）")
+                        help="MuseGlimmer SidecarV7 の QSA v2 インデクサ重みファイル（.sfqsa、既定 ON・自動検出）")
+    parser.add_argument("--no-sidecar-v7-qsa", dest="sidecar_v7_qsa_enabled", action="store_false", default=True,
+                        help="MuseGlimmer QSA v2 疎アテンションの既定自動有効化を無効化")
     parser.add_argument("--sidecar-v7-profile", default="observe",
                         choices=("observe", "default", "harness_guard", "experimental"),
                         help="SidecarV7 制御プロファイル: observe/default/harness_guard（既定: 無介入観測＋abstain ガードのみ、動的ループ/神経修飾/ロールバック OFF） | experimental（動的ループ・神経修飾・分岐を明示有効化）")
@@ -1490,28 +1507,52 @@ def build_server_parser(basic_only: bool = False):
                         help="QSA 遠距離ブロック予算（4 トークン/ブロック、既定 512 = 2048 tok）")
     parser.add_argument("--sidecar-v7-qsa-fallback-th", type=float, default=0.88,
                         help="QSA 層別 GA ロールバック閾値（Top-K 質量比、既定 0.88）")
-    parser.add_argument("--sidecar-v7-qsa-pin-recent", type=int, default=0,
-                        help="QSA 生成ウィンドウの直近ピン留めトークン数（例: 4096〜12288、0 で既定 512）")
-    parser.add_argument("--sidecar-v7-qsa-sparse-prefill", action="store_true",
-                        help="QSA ガイド付き Sparse Prefill を有効化（16K 超の Prefill 高速化、既定 OFF）")
+    parser.add_argument("--sidecar-v7-qsa-pin-recent", type=int, default=2048,
+                        help="QSA 生成ウィンドウの直近ピン留めトークン数（既定 2048、0 で最小 512）")
+    parser.add_argument("--sidecar-v7-qsa-sparse-prefill", action="store_true", default=True,
+                        help="QSA ガイド付き Sparse Prefill を有効化（既定 ON）")
+    parser.add_argument("--no-sidecar-v7-qsa-sparse-prefill", dest="sidecar_v7_qsa_sparse_prefill", action="store_false",
+                        help="QSA ガイド付き Sparse Prefill を無効化")
     parser.add_argument("--sidecar-v7-ple-dir", default=None,
                         help="Qwen4 PLE ドナーモデルディレクトリ（オプトイン知識移植）")
     parser.add_argument("--sidecar-v7-ple-bridge", default=None,
                         help="PLE 接続ブリッジ重みファイル（.sfple）")
     parser.add_argument("--sidecar-v7-delta-ple", default=None,
-                        help="L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple）")
+                        help="L1 動的 Delta-PLE 睡眠学習テーブル（.sfdple、既定 ON・自動検出）")
+    parser.add_argument("--no-sidecar-v7-delta-ple", dest="sidecar_v7_delta_ple_enabled", action="store_false", default=True,
+                        help="L1 動的 Delta-PLE の既定自動有効化を無効化")
     parser.add_argument("--sidecar-v7-semantic-l2", default=None,
-                        help="L2 意味記憶テーブル（.sfl2m、Mip2 LINEAR サンプラ）")
+                        help="L2 意味記憶テーブル（.sfl2m、Mip2 LINEAR サンプラ、既定 ON・自動検出）")
+    parser.add_argument("--no-sidecar-v7-semantic-l2", dest="sidecar_v7_semantic_l2_enabled", action="store_false", default=True,
+                        help="L2 意味記憶（Mip2 LINEAR）の既定自動有効化を無効化")
+    parser.add_argument("--sidecar-v7-shallow-ple", default=None,
+                        help="Phase 3 浅層 Mip0/Mip1 PLE テーブル（.sfmp、既定 ON・自動検出）")
+    parser.add_argument("--no-sidecar-v7-shallow-ple", dest="sidecar_v7_shallow_ple_enabled", action="store_false", default=True,
+                        help="Phase 3 浅層 PLE の既定自動有効化を無効化")
     parser.add_argument("--sidecar-v7-loop-lora", default=None,
                         help="Layer 24-36 層内分散 Loop-LoRA 重みファイル（.sflr、--sidecar-v7-profile experimental 時のみ有効）")
     parser.add_argument("--sidecar-v7-sleep-lora", default=None,
-                        help="L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr）")
+                        help="L2 意味・手順記憶 SwiGLU-LoRA 重みファイル（.sflr、既定 ON・自動検出）")
+    parser.add_argument("--no-sidecar-v7-sleep-lora", dest="sidecar_v7_sleep_lora_enabled", action="store_false", default=True,
+                        help="L2 睡眠 SwiGLU-LoRA の既定自動有効化を無効化")
     parser.add_argument("--sidecar-v7-dflash-lora", default=None,
                         help="DFlash-2 オンライン追従 SwiGLU-LoRA 重みファイル（.sfdl、既定 OFF）")
     parser.add_argument("--sidecar-v7-dstreamer", default=None,
                         help="MuseGlimmer モデル内蔵 DStreamer 重みファイル（.sfds、既定 OFF）")
+    parser.add_argument("--sidecar-v7-data-dir", default=None,
+                        help="SidecarV7 継続学習のデータ基底ディレクトリ（既定: <model_dir>/.shelf_sidecar）")
     parser.add_argument("--sidecar-v7-telemetry-dir", default=None,
-                        help="オンライン継続学習用の軽量テレメトリ書出しディレクトリ（既定 OFF）")
+                        help="オンライン・睡眠継続学習用の軽量テレメトリ書出しディレクトリ（既定 ON: <data_dir>/telemetry）")
+    parser.add_argument("--no-sidecar-v7-telemetry", dest="sidecar_v7_telemetry_enabled", action="store_false", default=True,
+                        help="オンライン・睡眠継続学習用のテレメトリ書出しを無効化")
+    parser.add_argument("--sidecar-v7-online-train", action="store_true", default=True,
+                        help="オンライン・睡眠継続学習ワーカーを空き GPU で自動起動する（既定 ON）")
+    parser.add_argument("--no-sidecar-v7-online-train", dest="sidecar_v7_online_train", action="store_false",
+                        help="オンライン・睡眠継続学習ワーカーの自動起動を無効化")
+    parser.add_argument("--sidecar-v7-train-gpus", default=None,
+                        help="オンライン・睡眠継続学習へ割り当てる GPU 番号（カンマ区切り、未指定時は推論未使用 GPU を自動選択）")
+    parser.add_argument("--sidecar-v7-train-poll-sec", type=float, default=30.0,
+                        help="オンライン・睡眠継続学習ワーカーのポーリング間隔（秒、既定 30.0）")
     parser.add_argument("--muse-stop-to-answer", action="store_true", default=None,
                         help="MuseGlimmer の思考自動停止・回答橋渡し（StopToAnswer）を有効化")
     parser.add_argument("--no-muse-stop-to-answer", dest="muse_stop_to_answer", action="store_false",
@@ -1519,6 +1560,278 @@ def build_server_parser(basic_only: bool = False):
     parser.add_argument("--muse-rollback", action="store_true", default=False,
                         help="MuseGlimmer の Anchor 巻き戻し分岐（ROLLBACK、既定 OFF）を有効化")
     return parser
+
+
+def _env_flag_disabled(name: str) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return False
+    return raw.strip().lower() in ("0", "false", "no", "off")
+
+
+def detect_available_rocm_gpu_indices() -> list[int]:
+    for env_name in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+        raw = os.environ.get(env_name)
+        if raw is not None:
+            tokens = [tok.strip() for tok in raw.split(",") if tok.strip() and tok.strip() != "-1"]
+            return list(range(len(tokens)))
+    kfd_root = Path("/sys/class/kfd/kfd/topology/nodes")
+    if kfd_root.is_dir():
+        gpu_count = 0
+        for props in sorted(kfd_root.glob("*/properties")):
+            try:
+                text = props.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            simd_match = re.search(r"^simd_count\s+(\d+)", text, re.MULTILINE)
+            if simd_match and int(simd_match.group(1)) > 0:
+                gpu_count += 1
+        if gpu_count > 0:
+            return list(range(gpu_count))
+    dri_root = Path("/dev/dri")
+    if dri_root.is_dir():
+        renders = sorted(dri_root.glob("renderD*"))
+        if renders:
+            return list(range(len(renders)))
+    return []
+
+
+def resolve_sidecar_v7_data_dir(model_dir: str, explicit_data_dir: str | None) -> Path:
+    if explicit_data_dir:
+        return Path(explicit_data_dir).expanduser()
+    env_dir = os.environ.get("SHELF_SIDECAR_V7_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    model_path = Path(model_dir)
+    preferred = model_path / ".shelf_sidecar"
+    if preferred.exists():
+        if os.access(preferred, os.W_OK):
+            return preferred
+    elif model_path.is_dir() and os.access(model_path, os.W_OK):
+        return preferred
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
+    return xdg_data / "shelf/sidecar" / (model_path.name or "default")
+
+
+def _discover_sidecar_file(
+    search_dirs: list[Path],
+    exact_names: tuple[str, ...],
+    patterns: tuple[str, ...],
+    *,
+    exclude_substrings: tuple[str, ...] = (),
+) -> str | None:
+    def allowed(path: Path) -> bool:
+        if not path.is_file():
+            return False
+        lower = path.name.lower()
+        return not any(bad in lower for bad in exclude_substrings)
+
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        for name in exact_names:
+            cand = directory / name
+            if allowed(cand):
+                return str(cand)
+        for pat in patterns:
+            matches = sorted(p for p in directory.glob(pat) if allowed(p))
+            if matches:
+                return str(matches[0])
+    return None
+
+
+def _parse_gpu_index_list(spec: str | None) -> list[int]:
+    if not spec:
+        return []
+    out: list[int] = []
+    for tok in str(spec).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            idx = int(tok)
+        except ValueError:
+            continue
+        if idx >= 0 and idx not in out:
+            out.append(idx)
+    return out
+
+
+def resolve_muse_sidecar_v7_defaults(
+    opts,
+    model_dir: str,
+    *,
+    is_muse_glimmer: bool,
+    available_gpu_indices: list[int] | None = None,
+) -> dict:
+    empty = {
+        "qsa_path": None,
+        "qsa_sparse_prefill": False,
+        "qsa_pin_recent": 0,
+        "delta_ple_path": None,
+        "semantic_l2_path": None,
+        "sleep_lora_path": None,
+        "shallow_ple_path": None,
+        "data_dir": None,
+        "work_dir": None,
+        "telemetry_dir": None,
+        "online_train_enabled": False,
+        "train_gpus": [],
+    }
+    if not is_muse_glimmer:
+        return empty
+
+    data_dir = resolve_sidecar_v7_data_dir(model_dir, getattr(opts, "sidecar_v7_data_dir", None))
+    work_dir = data_dir / "work"
+    model_path = Path(model_dir)
+    search_dirs = [work_dir, model_path / "sidecar", model_path]
+
+    qsa_enabled = bool(getattr(opts, "sidecar_v7_qsa_enabled", True)) and not _env_flag_disabled("SHELF_SIDECAR_V7_QSA")
+    qsa_path = None
+    if qsa_enabled:
+        explicit_qsa = getattr(opts, "sidecar_v7_qsa", None) or os.environ.get("SHELF_SIDECAR_V7_QSA")
+        if explicit_qsa and explicit_qsa.strip().lower() not in ("1", "true", "yes", "on"):
+            qsa_path = explicit_qsa
+        else:
+            qsa_path = _discover_sidecar_file(
+                search_dirs,
+                ("active_online.sfqsa", "muse_glimmer_qsa_v7_scaled_i8.sfqsa"),
+                ("*.sfqsa",),
+                exclude_substrings=(".bak_",),
+            )
+
+    delta_enabled = (
+        bool(getattr(opts, "sidecar_v7_delta_ple_enabled", True))
+        and not _env_flag_disabled("SHELF_SIDECAR_V7_DELTA_PLE")
+    )
+    delta_ple_path = None
+    if delta_enabled:
+        explicit_delta = getattr(opts, "sidecar_v7_delta_ple", None) or os.environ.get("SHELF_SIDECAR_V7_DELTA_PLE")
+        if explicit_delta and explicit_delta.strip().lower() not in ("1", "true", "yes", "on"):
+            delta_ple_path = explicit_delta
+        else:
+            delta_ple_path = _discover_sidecar_file(
+                search_dirs,
+                ("active_online.sfdple",),
+                ("*.sfdple",),
+                exclude_substrings=(".bak_", "candidate_"),
+            )
+
+    sem_l2_enabled = (
+        bool(getattr(opts, "sidecar_v7_semantic_l2_enabled", True))
+        and not _env_flag_disabled("SHELF_SIDECAR_V7_SEMANTIC_L2")
+    )
+    semantic_l2_path = None
+    if sem_l2_enabled:
+        explicit_sem = getattr(opts, "sidecar_v7_semantic_l2", None) or os.environ.get("SHELF_SIDECAR_V7_SEMANTIC_L2")
+        if explicit_sem and explicit_sem.strip().lower() not in ("1", "true", "yes", "on"):
+            semantic_l2_path = explicit_sem
+        else:
+            semantic_l2_path = _discover_sidecar_file(
+                search_dirs,
+                ("active_mip2_l2.sfl2m",),
+                ("*.sfl2m",),
+                exclude_substrings=(".bak_", "candidate_"),
+            )
+
+    sleep_lora_enabled = (
+        bool(getattr(opts, "sidecar_v7_sleep_lora_enabled", True))
+        and not _env_flag_disabled("SHELF_SIDECAR_V7_SLEEP_LORA")
+    )
+    sleep_lora_path = None
+    if sleep_lora_enabled:
+        explicit_sleep = getattr(opts, "sidecar_v7_sleep_lora", None) or os.environ.get("SHELF_SIDECAR_V7_SLEEP_LORA")
+        if explicit_sleep and explicit_sleep.strip().lower() not in ("1", "true", "yes", "on"):
+            sleep_lora_path = explicit_sleep
+        else:
+            sleep_lora_path = _discover_sidecar_file(
+                search_dirs,
+                ("muse_30b_l2_swiglu_lora_4layer.sflr", "sleep_lora.sflr"),
+                ("*sleep*.sflr", "*swiglu*.sflr"),
+                exclude_substrings=("loop", ".bak_"),
+            )
+
+    shallow_enabled = (
+        bool(getattr(opts, "sidecar_v7_shallow_ple_enabled", True))
+        and not _env_flag_disabled("SHELF_SIDECAR_V7_SHALLOW_PLE")
+    )
+    shallow_ple_path = None
+    if shallow_enabled:
+        explicit_shallow = getattr(opts, "sidecar_v7_shallow_ple", None) or os.environ.get("SHELF_SIDECAR_V7_SHALLOW_PLE")
+        if explicit_shallow and explicit_shallow.strip().lower() not in ("1", "true", "yes", "on"):
+            shallow_ple_path = explicit_shallow
+        else:
+            shallow_ple_path = _discover_sidecar_file(
+                search_dirs,
+                ("active_shallow.sfmp", "shallow_ple.sfmp"),
+                ("*.sfmp",),
+                exclude_substrings=(".bak_", "candidate_"),
+            )
+
+    telemetry_enabled = (
+        bool(getattr(opts, "sidecar_v7_telemetry_enabled", True))
+        and not _env_flag_disabled("SHELF_SIDECAR_V7_TELEMETRY")
+    )
+    telemetry_dir = None
+    if telemetry_enabled:
+        explicit_tel = getattr(opts, "sidecar_v7_telemetry_dir", None)
+        telemetry_dir = str(Path(explicit_tel).expanduser()) if explicit_tel else str(data_dir / "telemetry")
+
+    online_train_enabled = (
+        bool(getattr(opts, "sidecar_v7_online_train", True))
+        and not _env_flag_disabled("SHELF_SIDECAR_V7_ONLINE_TRAIN")
+        and telemetry_dir is not None
+    )
+    train_gpus: list[int] = []
+    if online_train_enabled:
+        explicit_train_gpus = getattr(opts, "sidecar_v7_train_gpus", None) or os.environ.get("SHELF_SIDECAR_V7_TRAIN_GPUS")
+        if explicit_train_gpus:
+            train_gpus = _parse_gpu_index_list(explicit_train_gpus)
+        else:
+            used_gpus = set(_parse_gpu_index_list(getattr(opts, "device", "0")))
+            all_gpus = detect_available_rocm_gpu_indices() if available_gpu_indices is None else list(available_gpu_indices)
+            spare_gpus = [g for g in all_gpus if g not in used_gpus]
+            train_gpus = spare_gpus[:2]
+
+    return {
+        "qsa_path": qsa_path,
+        "qsa_sparse_prefill": bool(getattr(opts, "sidecar_v7_qsa_sparse_prefill", True)),
+        "qsa_pin_recent": int(getattr(opts, "sidecar_v7_qsa_pin_recent", 2048)),
+        "delta_ple_path": delta_ple_path,
+        "semantic_l2_path": semantic_l2_path,
+        "sleep_lora_path": sleep_lora_path,
+        "shallow_ple_path": shallow_ple_path,
+        "data_dir": str(data_dir),
+        "work_dir": str(work_dir),
+        "telemetry_dir": telemetry_dir,
+        "online_train_enabled": online_train_enabled,
+        "train_gpus": train_gpus,
+    }
+
+
+def _resolve_sidecar_trainer_script() -> Path | None:
+    candidates = [
+        _HERE.parents[2] / "tools/sidecar_v7_online_trainer.py",
+        Path.cwd() / "tools/sidecar_v7_online_trainer.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _stop_subprocess_gracefully(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=5.0)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=3.0)
+        except Exception:
+            pass
 
 
 def parse_args(argv=None):
@@ -2031,18 +2344,31 @@ async def _serve(opts) -> int:
         else:
             _log("Vision requested, but compute reported vision_supported=false for this configuration; disabled")
 
+    sv7_defaults = resolve_muse_sidecar_v7_defaults(
+        opts,
+        str(opts.model_dir),
+        is_muse_glimmer=is_muse_glimmer,
+    )
+    resolved_qsa_path = sv7_defaults["qsa_path"]
+    resolved_delta_ple_path = sv7_defaults["delta_ple_path"]
+    resolved_semantic_l2_path = sv7_defaults["semantic_l2_path"]
+    resolved_sleep_lora_path = sv7_defaults["sleep_lora_path"]
+    resolved_shallow_ple_path = sv7_defaults["shallow_ple_path"]
+    resolved_telemetry_dir = sv7_defaults["telemetry_dir"]
+
     sidecar_v7_enabled = bool(
         is_muse_glimmer and (
             getattr(opts, "sidecar_v7_weights", None)
-            or getattr(opts, "sidecar_v7_qsa", None)
+            or resolved_qsa_path
             or getattr(opts, "sidecar_v7_ple_bridge", None)
-            or getattr(opts, "sidecar_v7_delta_ple", None)
-            or getattr(opts, "sidecar_v7_semantic_l2", None)
+            or resolved_delta_ple_path
+            or resolved_semantic_l2_path
+            or resolved_shallow_ple_path
             or getattr(opts, "sidecar_v7_loop_lora", None)
-            or getattr(opts, "sidecar_v7_sleep_lora", None)
+            or resolved_sleep_lora_path
             or getattr(opts, "sidecar_v7_dflash_lora", None)
             or getattr(opts, "sidecar_v7_dstreamer", None)
-            or getattr(opts, "sidecar_v7_telemetry_dir", None)
+            or resolved_telemetry_dir
             or getattr(opts, "muse_stop_to_answer", None) is not None
             or getattr(opts, "muse_rollback", False)
         )
@@ -2052,14 +2378,14 @@ async def _serve(opts) -> int:
         sv7_experimental = (sv7_profile == "experimental")
         if (getattr(opts, "sidecar_v7_weights", None) or
                 (sv7_experimental and getattr(opts, "sidecar_v7_loop_lora", None)) or
-                getattr(opts, "sidecar_v7_sleep_lora", None) or
+                resolved_sleep_lora_path or
                 getattr(opts, "muse_stop_to_answer", None) is not None or
                 getattr(opts, "muse_rollback", False)):
             sv6_kwargs = {
                 "enabled": bool(
                     getattr(opts, "sidecar_v7_weights", None)
                     or (sv7_experimental and getattr(opts, "sidecar_v7_loop_lora", None))
-                    or getattr(opts, "sidecar_v7_sleep_lora", None)
+                    or resolved_sleep_lora_path
                 ),
                 "neuromod_auto": bool(sv7_experimental and getattr(opts, "sidecar_v7_weights", None)),
                 "dynamic_loop_auto": bool(sv7_experimental and getattr(opts, "sidecar_v7_weights", None)),
@@ -2074,48 +2400,55 @@ async def _serve(opts) -> int:
                 sv6_kwargs["weights_path"] = opts.sidecar_v7_weights
             if sv7_experimental and getattr(opts, "sidecar_v7_loop_lora", None):
                 sv6_kwargs["loop_lora_path"] = opts.sidecar_v7_loop_lora
-            if getattr(opts, "sidecar_v7_sleep_lora", None):
-                sv6_kwargs["sleep_lora_path"] = opts.sidecar_v7_sleep_lora
+            if resolved_sleep_lora_path:
+                sv6_kwargs["sleep_lora_path"] = resolved_sleep_lora_path
             await compute.sidecar_v6("set", **sv6_kwargs)
             _log(
                 f"MuseGlimmer SidecarV7 enabled (profile={sv7_profile}, "
                 f"experimental={sv7_experimental}, "
-                f"weights={opts.sidecar_v7_weights}, loop_lora={opts.sidecar_v7_loop_lora if sv7_experimental else None})"
+                f"weights={opts.sidecar_v7_weights}, sleep_lora={resolved_sleep_lora_path}, "
+                f"loop_lora={opts.sidecar_v7_loop_lora if sv7_experimental else None})"
             )
-        if getattr(opts, "sidecar_v7_qsa", None):
+        if resolved_qsa_path:
             await compute.sidecar_v7(
                 "qsa_set",
                 enabled=True,
-                qsa_path=opts.sidecar_v7_qsa,
+                qsa_path=resolved_qsa_path,
                 budget_blocks=int(getattr(opts, "sidecar_v7_qsa_budget", 512)),
                 fallback_mass_th=float(getattr(opts, "sidecar_v7_qsa_fallback_th", 0.88)),
-                pin_recent_tokens=int(getattr(opts, "sidecar_v7_qsa_pin_recent", 0)),
-                sparse_prefill=bool(getattr(opts, "sidecar_v7_qsa_sparse_prefill", False)),
+                pin_recent_tokens=int(sv7_defaults["qsa_pin_recent"]),
+                sparse_prefill=bool(sv7_defaults["qsa_sparse_prefill"]),
             )
             _log(
-                f"MuseGlimmer QSA sidecar enabled (qsa={opts.sidecar_v7_qsa}, "
-                f"budget={opts.sidecar_v7_qsa_budget}, fallback_th={opts.sidecar_v7_qsa_fallback_th})"
+                f"MuseGlimmer QSA v2 sidecar enabled (qsa={resolved_qsa_path}, "
+                f"budget={opts.sidecar_v7_qsa_budget}, fallback_th={opts.sidecar_v7_qsa_fallback_th}, "
+                f"pin_recent={sv7_defaults['qsa_pin_recent']}, sparse_prefill={sv7_defaults['qsa_sparse_prefill']})"
             )
         if (getattr(opts, "sidecar_v7_ple_bridge", None)
-                or getattr(opts, "sidecar_v7_delta_ple", None)
-                or getattr(opts, "sidecar_v7_semantic_l2", None)):
+                or resolved_delta_ple_path
+                or resolved_semantic_l2_path
+                or resolved_shallow_ple_path):
             ple_kwargs = {}
             if getattr(opts, "sidecar_v7_ple_dir", None) and getattr(opts, "sidecar_v7_ple_bridge", None):
                 ple_kwargs["qwen4_dir"] = opts.sidecar_v7_ple_dir
                 ple_kwargs["muse_dir"] = str(opts.model_dir)
                 ple_kwargs["bridge_path"] = opts.sidecar_v7_ple_bridge
                 ple_kwargs["mode"] = "real"
-            if getattr(opts, "sidecar_v7_delta_ple", None):
-                ple_kwargs["delta_ple_path"] = opts.sidecar_v7_delta_ple
+            if resolved_delta_ple_path:
+                ple_kwargs["delta_ple_path"] = resolved_delta_ple_path
                 ple_kwargs["delta_ple_enabled"] = True
-            if getattr(opts, "sidecar_v7_semantic_l2", None):
-                ple_kwargs["semantic_l2_path"] = opts.sidecar_v7_semantic_l2
+            if resolved_semantic_l2_path:
+                ple_kwargs["semantic_l2_path"] = resolved_semantic_l2_path
                 ple_kwargs["semantic_l2_enabled"] = True
+            if resolved_shallow_ple_path:
+                ple_kwargs["shallow_ple_path"] = resolved_shallow_ple_path
+                ple_kwargs["shallow_ple_enabled"] = True
             if ple_kwargs:
                 await compute.sidecar_v7("ple_set", **ple_kwargs)
                 _log(
                     f"MuseGlimmer PLE sidecar enabled (ple_bridge={opts.sidecar_v7_ple_bridge}, "
-                    f"delta_ple={opts.sidecar_v7_delta_ple}, semantic_l2={opts.sidecar_v7_semantic_l2})"
+                    f"delta_ple={resolved_delta_ple_path}, semantic_l2={resolved_semantic_l2_path}, "
+                    f"shallow_ple={resolved_shallow_ple_path})"
                 )
         if getattr(opts, "sidecar_v7_dflash_lora", None):
             await compute.sidecar_v7(
@@ -2165,8 +2498,8 @@ async def _serve(opts) -> int:
         vision_encoder=vision_encoder,
         muse_glimmer=is_muse_glimmer,
         sidecar_v7_enabled=sidecar_v7_enabled,
-        sidecar_v7_profile=getattr(opts, "sidecar_v7_profile", "default"),
-        sidecar_v7_telemetry_dir=getattr(opts, "sidecar_v7_telemetry_dir", None),
+        sidecar_v7_profile=getattr(opts, "sidecar_v7_profile", "observe"),
+        sidecar_v7_telemetry_dir=resolved_telemetry_dir,
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:
@@ -2334,11 +2667,59 @@ async def _serve(opts) -> int:
         server_meta["inference_budget"]["reasoning_budget_tokens"] = 0
         server_meta["inference_budget"]["answer_reserve_tokens"] = 0
         server_meta["inference_budget"]["thinking_budget_tokens"] = 0
+    trainer_proc: subprocess.Popen | None = None
+    trainer_info = {
+        "enabled": bool(sv7_defaults["online_train_enabled"]),
+        "process": None,
+        "train_gpus": list(sv7_defaults["train_gpus"]),
+        "telemetry_dir": resolved_telemetry_dir,
+        "work_dir": sv7_defaults["work_dir"],
+    }
     app = create_app(service, compute, server_meta, api_key=opts.api_key)
+    if app is not None:
+        app["sidecar_v7_trainer_info"] = trainer_info
     runner = _http_runner(app)
     await runner.setup()
     site = web.TCPSite(runner, opts.host, opts.port)
     await site.start()
+
+    if is_muse_glimmer and sv7_defaults["online_train_enabled"]:
+        trainer_script = _resolve_sidecar_trainer_script()
+        if trainer_script is not None and sv7_defaults["train_gpus"]:
+            loopback_host = "127.0.0.1" if opts.host in ("0.0.0.0", "::", "") else opts.host
+            trainer_cmd = [
+                sys.executable,
+                str(trainer_script),
+                "--model-dir", str(opts.model_dir),
+                "--telemetry-dir", str(resolved_telemetry_dir),
+                "--work-dir", str(sv7_defaults["work_dir"]),
+                "--train-gpus", ",".join(str(g) for g in sv7_defaults["train_gpus"]),
+                "--server-url", f"http://{loopback_host}:{opts.port}",
+                "--poll-sec", str(float(getattr(opts, "sidecar_v7_train_poll_sec", 30.0))),
+            ]
+            if resolved_delta_ple_path:
+                trainer_cmd.extend(["--base-sfdple", str(resolved_delta_ple_path)])
+            if resolved_qsa_path:
+                trainer_cmd.extend(["--base-sfqsa", str(resolved_qsa_path)])
+            try:
+                Path(resolved_telemetry_dir).mkdir(parents=True, exist_ok=True)
+                Path(sv7_defaults["work_dir"]).mkdir(parents=True, exist_ok=True)
+                trainer_log_path = Path(sv7_defaults["work_dir"]) / "online_trainer.log"
+                trainer_log = trainer_log_path.open("a", encoding="utf-8")
+                trainer_proc = subprocess.Popen(
+                    trainer_cmd,
+                    stdout=trainer_log,
+                    stderr=subprocess.STDOUT,
+                )
+                trainer_log.close()
+                trainer_info["process"] = trainer_proc
+            except Exception as exc:
+                _log(f"MuseGlimmer online/sleep trainer failed to start: {exc}")
+        elif not sv7_defaults["train_gpus"]:
+            _log(
+                "MuseGlimmer online/sleep trainer: telemetry active, no spare GPU detected "
+                "(pass --sidecar-v7-train-gpus to assign explicitly)"
+            )
 
     address = f"http://{opts.host}:{opts.port}"
     _log("")
@@ -2404,6 +2785,30 @@ async def _serve(opts) -> int:
         _log(_banner("Speculative:", spec_off))
     if getattr(opts, "kv_tier_dir", None):
         _log(_banner("KV tier:", f"{opts.kv_tier_dir} (L2=1024 MiB, L3=8192 MiB)"))
+    if is_muse_glimmer:
+        sv7_parts = []
+        sv7_parts.append(
+            f"QSA={'on' if resolved_qsa_path else 'auto(no-file)'}"
+            f"(sp={int(sv7_defaults['qsa_sparse_prefill'])},pin={sv7_defaults['qsa_pin_recent']})"
+        )
+        mem_parts = []
+        if resolved_delta_ple_path:
+            mem_parts.append("L1")
+        if resolved_semantic_l2_path:
+            mem_parts.append("L2-Mip2")
+        if resolved_sleep_lora_path:
+            mem_parts.append("L2-SwiGLU")
+        if resolved_shallow_ple_path:
+            mem_parts.append("Shallow")
+        sv7_parts.append(f"Memory={'+'.join(mem_parts) if mem_parts else 'auto(no-file)'}")
+        if sv7_defaults["online_train_enabled"]:
+            if trainer_proc is not None and trainer_proc.poll() is None:
+                sv7_parts.append(f"Online/Sleep=on(gpus={','.join(str(g) for g in sv7_defaults['train_gpus'])})")
+            else:
+                sv7_parts.append("Online/Sleep=telemetry-only(no-spare-gpu)")
+        else:
+            sv7_parts.append("Online/Sleep=off")
+        _log(_banner("SidecarV7:", ", ".join(sv7_parts)))
     thinking_desc = (
         f"thinking {resolved_thinking_budget}, answer reserve {resolved_answer_reserve}, "
         f"close={opts.reasoning_close_mode}"
@@ -2483,6 +2888,7 @@ async def _serve(opts) -> int:
         except asyncio.CancelledError:
             pass
     _log("Shelf Server shutting down...")
+    _stop_subprocess_gracefully(trainer_proc)
     await runner.cleanup()
     if vision_encoder is not None and hasattr(vision_encoder, "close"):
         vision_encoder.close()

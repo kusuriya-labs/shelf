@@ -22,6 +22,11 @@ from sidecar_v7_sleep_distill import (
     incremental_sleep_distill,
     load_exl3_lm_head,
 )
+from sidecar_v7_sleep_consolidate import (
+    extract_salient_concepts,
+    load_json_dict,
+    save_json_dict,
+)
 
 QSA_MAGIC_V2 = b"SFQSA002"
 QSA_LAYERS = 13
@@ -369,6 +374,7 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
         "heavy_dev": heavy_dev or fast_dev,
         "delta_ple": None,
         "qsa": None,
+        "sleep_consolidate": None,
         "reload": None,
     }
 
@@ -453,6 +459,28 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
             layers=[int(x) for x in args.qsa_layers.split(",") if x.strip()] if args.qsa_layers else None,
         )
 
+    def do_sleep_consolidate():
+        if not getattr(args, "sleep_consolidate", True):
+            return {"updated": False, "reason": "disabled"}
+        log_file = tel_dir / "dialog_events.jsonl"
+        if not log_file.exists():
+            return {"updated": False, "reason": "no_dialog_events"}
+        db_path = work_dir / "canonical_concepts.json"
+        db = load_json_dict(db_path)
+        prev = dict(db.get("concepts", {}))
+        concepts, rej = extract_salient_concepts(log_file, db)
+        changed = (concepts != prev)
+        if changed:
+            db["concepts"] = concepts
+            db["updated_ts"] = time.time()
+            save_json_dict(db_path, db)
+        return {
+            "updated": changed,
+            "canonical_concepts": len(concepts),
+            "rejected": len(rej),
+            "canonical_db": str(db_path),
+        }
+
     if heavy_dev is not None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             f_dp = ex.submit(do_delta_ple)
@@ -462,6 +490,7 @@ def run_cycle(args, fast_dev: str, heavy_dev: str | None, lm_cache: dict) -> dic
     else:
         summary["delta_ple"] = do_delta_ple()
         summary["qsa"] = do_qsa()
+    summary["sleep_consolidate"] = do_sleep_consolidate()
 
     reload_payload = {}
     if summary["delta_ple"] and summary["delta_ple"].get("updated"):
@@ -495,7 +524,10 @@ def main():
     ap.add_argument("--delta-rank", type=int, default=DEFAULT_RANK_V2)
     ap.add_argument("--delta-way-count", type=int, default=DEFAULT_WAY_COUNT_V2)
     ap.add_argument("--gate-bank", type=Path, default=None)
-    ap.add_argument("--expand-aliases", action="store_true")
+    ap.add_argument("--expand-aliases", action="store_true", default=True)
+    ap.add_argument("--no-expand-aliases", dest="expand_aliases", action="store_false")
+    ap.add_argument("--sleep-consolidate", action="store_true", default=True)
+    ap.add_argument("--no-sleep-consolidate", dest="sleep_consolidate", action="store_false")
     ap.add_argument("--verifier-url", type=str, default="")
     ap.add_argument("--qsa-steps", type=int, default=40)
     ap.add_argument("--qsa-layers", type=str, default="")

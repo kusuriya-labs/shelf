@@ -1229,8 +1229,15 @@ class ChatService:
                         for item in pending:
                             yield item
                     tracker["reasoning_tokens"] = parser.reasoning_tokens
+                    stream_result = AssistantResult(
+                        content=message["content"], tool_calls=calls,
+                        finish_reason=map_finish_reason(str(done.get("finish_reason", "")), has_tool_calls=bool(calls)),
+                        prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(final_ids),
+                        cached_tokens=_cached_tokens(done), reasoning_content=message["reasoning_content"],
+                        reasoning_tokens=parser.reasoning_tokens)
+                    await self._emit_sidecar_v7_telemetry(request, stream_result)
                     yield StreamDone(
-                        map_finish_reason(str(done.get("finish_reason", "")), has_tool_calls=bool(calls)),
+                        stream_result.finish_reason,
                         prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(final_ids),
                         cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
                         reasoning_tokens=parser.reasoning_tokens)
