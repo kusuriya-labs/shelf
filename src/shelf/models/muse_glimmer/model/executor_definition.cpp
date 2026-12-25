@@ -3,6 +3,7 @@
 #include <shelf/models/muse_glimmer/franken_ple.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
+#include <shelf/models/muse_glimmer/kernels/nope_crystal_spike.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
@@ -16,6 +17,7 @@ namespace {
 bool muse_glimmer_mcu_resident_eligible(
     const ::shelf::execution::HostExecutionContext& ctx) {
     if (!muse_glimmer_mcu_env_enabled()) return false;
+    if (muse_nope_crystal_any_active()) return false;
     const bool kv_is_rotg4 =
         ctx.model_state.kv_dtype == static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::ROTG4);
     const bool kv_is_bf16 =
@@ -47,7 +49,8 @@ bool muse_glimmer_mcu_resident_eligible(
 bool muse_glimmer_disable_graph_capture(
     const ::shelf::execution::HostExecutionContext&) {
     return global_muse_franken_ple().shallow_ple_active() ||
-           global_muse_qsa_sidecar().fast_active();
+           global_muse_qsa_sidecar().fast_active() ||
+           muse_nope_crystal_any_active();
 }
 
 Status muse_glimmer_release_resident_opaque(void* opaque) noexcept {

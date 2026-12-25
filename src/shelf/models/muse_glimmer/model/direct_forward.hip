@@ -392,6 +392,22 @@ Status run_muse_glimmer_body(
                 ctx, kv_bank_dev, true, stream, kv_bank_view);
             if (!bst.ok()) return bst;
         }
+        const MuseNopeCrystalConfig crystal_cfg = read_nope_crystal_config_from_env();
+        MuseNopeCrystalStepPlan crystal_plan{};
+        if (!body_capturing && muse_nope_crystal_any_active() && !kv_bank_view.active) {
+            std::uint32_t default_swa_win = 0u;
+            for (const auto& ly : st.layers) {
+                if (ly.sliding_window > 0u) {
+                    default_swa_win = ly.sliding_window;
+                    break;
+                }
+            }
+            const Status cst = st.nope_crystal_state.prepare_step(
+                crystal_cfg, st.num_global_layers,
+                st.num_attention_heads, st.num_key_value_heads, d,
+                default_swa_win, ctx, stream, crystal_plan);
+            if (!cst.ok()) return cst;
+        }
         for (std::uint32_t i = 0u; i < num_layers; ++i) {
             const auto& l = st.layers[i];
             DirectWorkspace::Scope layer_scope(ws);
@@ -582,19 +598,26 @@ Status run_muse_glimmer_body(
                     ScopedSwaKvView swa_guard(ctx, *swa_view);
                     s = direct_kv_append(l.swa_layer_index, k_ready, kv, v, kv, kv, d, ctx, stream);
                     if (!s.ok()) return s;
-                    DirectPagedAttentionRequest attn_req{};
-                    attn_req.layer = l.swa_layer_index;
-                    attn_req.q = q_ready;
-                    attn_req.q_row_stride = q;
-                    attn_req.output = context;
-                    attn_req.output_dtype = RT::ValueDType::F32;
-                    attn_req.output_row_stride = q;
-                    attn_req.q_features = q;
-                    attn_req.head_dim = d;
-                    attn_req.scale = st.sm_scale;
-                    attn_req.sliding_window = l.sliding_window;
-                    s = direct_paged_attention(attn_req, ctx, stream);
-                    if (!s.ok()) return s;
+                    if (crystal_plan.active && crystal_plan.need_custom_swa_attn) {
+                        s = st.nope_crystal_state.launch_swa_attention(
+                            crystal_plan, l.swa_layer_index, q_ready, q, context, q,
+                            st.sm_scale, l.sliding_window, ctx, stream);
+                        if (!s.ok()) return s;
+                    } else {
+                        DirectPagedAttentionRequest attn_req{};
+                        attn_req.layer = l.swa_layer_index;
+                        attn_req.q = q_ready;
+                        attn_req.q_row_stride = q;
+                        attn_req.output = context;
+                        attn_req.output_dtype = RT::ValueDType::F32;
+                        attn_req.output_row_stride = q;
+                        attn_req.q_features = q;
+                        attn_req.head_dim = d;
+                        attn_req.scale = st.sm_scale;
+                        attn_req.sliding_window = l.sliding_window;
+                        s = direct_paged_attention(attn_req, ctx, stream);
+                        if (!s.ok()) return s;
+                    }
                 } else {
                     struct ScopedGlobalBankGuard {
                         HostExecutionContext& c;
@@ -624,8 +647,48 @@ Status run_muse_glimmer_body(
                     } global_bank_guard(ctx, kv_bank_view);
 
                     const std::uint32_t kv_layer = st.uses_swa_ring ? l.global_layer_index : i;
+                    struct ScopedCrystalPosGuard {
+                        HostExecutionContext& c;
+                        const std::uint32_t* saved_pos;
+                        std::uint32_t saved_vis;
+                        bool applied = false;
+                        explicit ScopedCrystalPosGuard(HostExecutionContext& ctx_ref) noexcept
+                            : c(ctx_ref),
+                              saved_pos(ctx_ref.row_positions),
+                              saved_vis(ctx_ref.spec.max_visible_tokens) {}
+                        void apply(const std::uint32_t* pos_ptr, std::uint32_t vis_reduce) noexcept {
+                            if (pos_ptr != nullptr) {
+                                c.row_positions = pos_ptr;
+                                c.spec.max_visible_tokens =
+                                    (saved_vis > vis_reduce) ? (saved_vis - vis_reduce) : 1u;
+                                applied = true;
+                            }
+                        }
+                        ~ScopedCrystalPosGuard() noexcept {
+                            if (applied) {
+                                c.row_positions = saved_pos;
+                                c.spec.max_visible_tokens = saved_vis;
+                            }
+                        }
+                    } crystal_pos_guard(ctx);
+                    if (crystal_plan.active && crystal_plan.has_any_compacted &&
+                        crystal_plan.shifted_positions_pre_append != nullptr) {
+                        crystal_pos_guard.apply(crystal_plan.shifted_positions_pre_append, 0u);
+                    }
                     s = direct_kv_append(kv_layer, k_ready, kv, v, kv, kv, d, ctx, stream);
                     if (!s.ok()) return s;
+                    if (crystal_plan.active && l.global_layer_index != UINT32_MAX) {
+                        s = st.nope_crystal_state.on_global_layer_post_append(
+                            crystal_cfg, crystal_plan, l.global_layer_index, kv_layer,
+                            q_ready, q, st.sm_scale, ctx, stream);
+                        if (!s.ok()) return s;
+                    }
+                    if (crystal_plan.active && crystal_plan.has_any_compacted &&
+                        crystal_plan.shifted_positions_post_fire != nullptr) {
+                        crystal_pos_guard.apply(
+                            crystal_plan.shifted_positions_post_fire,
+                            crystal_plan.max_vis_reduction);
+                    }
 
                     if (!body_capturing && l.global_layer_index != UINT32_MAX &&
                         global_muse_qsa_sidecar().fast_active()) {
@@ -689,19 +752,28 @@ Status run_muse_glimmer_body(
                     }
 
                     if (!sparse_prefill_done) {
-                        DirectPagedAttentionRequest attn_req{};
-                        attn_req.layer = kv_layer;
-                        attn_req.q = q_ready;
-                        attn_req.q_row_stride = q;
-                        attn_req.output = context;
-                        attn_req.output_dtype = RT::ValueDType::F32;
-                        attn_req.output_row_stride = q;
-                        attn_req.q_features = q;
-                        attn_req.head_dim = d;
-                        attn_req.scale = st.sm_scale;
-                        attn_req.sliding_window = l.sliding_window;
-                        s = direct_paged_attention(attn_req, ctx, stream);
-                        if (!s.ok()) return s;
+                        if (crystal_plan.active && crystal_plan.need_custom_global_attn &&
+                            l.global_layer_index != UINT32_MAX &&
+                            crystal_plan.shifted_positions_post_fire != nullptr) {
+                            s = st.nope_crystal_state.launch_global_attention(
+                                crystal_plan, l.global_layer_index, kv_layer,
+                                q_ready, q, context, q, st.sm_scale, ctx, stream);
+                            if (!s.ok()) return s;
+                        } else {
+                            DirectPagedAttentionRequest attn_req{};
+                            attn_req.layer = kv_layer;
+                            attn_req.q = q_ready;
+                            attn_req.q_row_stride = q;
+                            attn_req.output = context;
+                            attn_req.output_dtype = RT::ValueDType::F32;
+                            attn_req.output_row_stride = q;
+                            attn_req.q_features = q;
+                            attn_req.head_dim = d;
+                            attn_req.scale = st.sm_scale;
+                            attn_req.sliding_window = l.sliding_window;
+                            s = direct_paged_attention(attn_req, ctx, stream);
+                            if (!s.ok()) return s;
+                        }
                     }
                 }
 
@@ -986,6 +1058,9 @@ Status run_muse_glimmer_body(
                     }
                 }
             }
+        }
+        if (crystal_plan.active) {
+            st.nope_crystal_state.finish_step(crystal_cfg, crystal_plan);
         }
     }
 

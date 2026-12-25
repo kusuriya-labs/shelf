@@ -1391,6 +1391,113 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 (void)parse_generate(*serve, runtime, input, request, batch_frames);
                 continue;
             }
+            if (op == "kv_fork_generate") {
+                int64_t external_request_id = 0;
+                if (!parse_stdio_request_id(request, external_request_id)) {
+                    emit_error(nullptr, "missing or invalid request_id");
+                    continue;
+                }
+                const nlohmann::json request_id = external_request_id;
+                if (serve->has_inflight()) {
+                    emit_error_with_code(request_id, "busy", "kv_fork_generate requires idle session");
+                    continue;
+                }
+                shelf::engine::MuseKvForkRequest fk{};
+                if (!request.contains("input_ids") || !request["input_ids"].is_array()) {
+                    emit_error(request_id, "kv_fork_generate: missing input_ids");
+                    continue;
+                }
+                for (const auto& v : request["input_ids"]) {
+                    if (v.is_number_integer()) fk.input_ids.push_back(v.get<int32_t>());
+                }
+                fk.max_new_tokens = request.value("max_new_tokens", 4096u);
+                if (request.contains("structural_boundary_ids") && request["structural_boundary_ids"].is_array()) {
+                    for (const auto& v : request["structural_boundary_ids"]) {
+                        if (v.is_number_integer()) fk.structural_boundary_ids.push_back(v.get<int32_t>());
+                    }
+                }
+                if (request.contains("judge_prompt_ids") && request["judge_prompt_ids"].is_array()) {
+                    for (const auto& v : request["judge_prompt_ids"]) {
+                        if (v.is_number_integer()) fk.judge_prompt_ids.push_back(v.get<int32_t>());
+                    }
+                }
+                if (request.contains("judge_yes_ids") && request["judge_yes_ids"].is_array()) {
+                    for (const auto& v : request["judge_yes_ids"]) {
+                        if (v.is_number_integer()) fk.judge_yes_ids.push_back(v.get<int32_t>());
+                    }
+                }
+                if (request.contains("judge_no_ids") && request["judge_no_ids"].is_array()) {
+                    for (const auto& v : request["judge_no_ids"]) {
+                        if (v.is_number_integer()) fk.judge_no_ids.push_back(v.get<int32_t>());
+                    }
+                }
+                fk.config.max_branches = request.value("max_branches", 4u);
+                fk.config.min_fork_step = request.value("min_fork_step", 48u);
+                fk.config.max_fork_step = request.value("max_fork_step", 1024u);
+                fk.config.margin_threshold = request.value("margin_threshold", 0.90f);
+                fk.config.spread_threshold = request.value("spread_threshold", 5.0f);
+                fk.config.fallback_fork_at_max_step = request.value("fallback_fork_at_max_step", true);
+                fk.config.diverge_steps = request.value("diverge_steps", 8u);
+                fk.config.diverge_temp = request.value("diverge_temp", 0.55f);
+                fk.config.think_temp_ladder = request.value("think_temp_ladder", true);
+                if (request.contains("branch_think_temps") && request["branch_think_temps"].is_array()) {
+                    fk.config.branch_think_temps.clear();
+                    for (const auto& v : request["branch_think_temps"]) {
+                        if (v.is_number()) fk.config.branch_think_temps.push_back(v.get<float>());
+                    }
+                }
+                fk.config.stop_answer_reserve = request.value("stop_answer_reserve", 1024u);
+                fk.config.asymmetric_crystal = request.value("asymmetric_crystal", false);
+                fk.config.crystal_fork_step = request.value("crystal_fork_step", 2400u);
+                fk.config.crystal_keep_ratio = request.value("crystal_keep_ratio", 0.10f);
+                fk.config.crystal_w_keep = request.value("crystal_w_keep", 192u);
+                fk.config.crystal_w_obs = request.value("crystal_w_obs", 64u);
+                fk.config.crystal_mass_bias_scale = request.value("crystal_mass_bias_scale", 1.0f);
+                fk.config.repeat_ngram = request.value("repeat_ngram", 16u);
+                fk.config.repeat_hits = request.value("repeat_hits", 12u);
+                fk.config.seed = request.value("seed", static_cast<uint64_t>(42u));
+                auto fk_res = runtime.run_muse_kv_fork(fk);
+                if (!fk_res.ok()) {
+                    emit_error_with_code(request_id, "compute_error", fk_res.status().message());
+                    continue;
+                }
+                const auto& r = fk_res.value();
+                nlohmann::json br_arr = nlohmann::json::array();
+                for (const auto& br : r.branches) {
+                    br_arr.push_back({
+                        {"generated_ids", br.generated_ids},
+                        {"finish_reason", br.finish_reason},
+                        {"killed", br.killed},
+                        {"truncated", br.truncated},
+                        {"fork_token", br.fork_token},
+                        {"fork_token_logit", br.fork_token_logit},
+                        {"judge_score", br.judge_score},
+                        {"judge_logit_no", br.judge_logit_no},
+                        {"judge_logit_yes", br.judge_logit_yes},
+                        {"judged", br.judged},
+                        {"think_tokens", br.think_tokens},
+                        {"user_tokens", br.user_tokens},
+                    });
+                }
+                nlohmann::json resp = {
+                    {"event", "kv_fork_done"},
+                    {"request_id", external_request_id},
+                    {"forked", r.forked},
+                    {"fork_step", r.fork_step},
+                    {"fork_margin", r.fork_margin},
+                    {"fork_reason", r.fork_reason},
+                    {"fork_ms", r.fork_ms},
+                    {"judge_ms", r.judge_ms},
+                    {"total_ms", r.total_ms},
+                    {"crystal_kept_mass_ratio", r.crystal_kept_mass_ratio},
+                    {"crystal_dropped_count", r.crystal_dropped_count},
+                    {"winner_index", r.winner_index},
+                    {"selection_reason", r.selection_reason},
+                    {"branches", std::move(br_arr)},
+                };
+                emit_json(std::move(resp));
+                continue;
+            }
             if (op == "clef_decide") {
                 int64_t external_request_id = 0;
                 if (!parse_stdio_request_id(request, external_request_id)) {

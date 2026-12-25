@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/engine/muse_kv_fork.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/models/model_info.h>
@@ -286,6 +287,7 @@ class ComputeSession {
     Status mount_muse_kv_bank_chunks(const std::vector<std::uint64_t>& chunk_ids);
     Status unmount_muse_kv_bank();
     Status clear_muse_kv_bank();
+    Result<MuseKvForkResult> run_muse_kv_fork(const MuseKvForkRequest& req);
     Status shutdown();
 
     bool is_shutdown() const noexcept;

@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/inference/execution/direct_ops.h>
+#include <shelf/models/muse_glimmer/kernels/nope_crystal_spike.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/models/muse_glimmer/model/mcu_decode.h>
@@ -72,6 +73,7 @@ struct DirectModelState {
     std::vector<std::uint32_t> hidden_taps;
     std::vector<DirectLayerSlots> layers;
     mutable MuseGlimmerSparseState sparse_state;
+    mutable MuseNopeCrystalSpikeState nope_crystal_state;
     mutable MuseGlimmerMcuSession mcu_session;
     mutable MuseGlimmerVerifyMkSession verify_mk_session;
 };

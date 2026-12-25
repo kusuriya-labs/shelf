@@ -892,6 +892,7 @@ add_library(shelf_models STATIC
     src/shelf/models/muse_glimmer/model/kv_bank.hip
     src/shelf/models/muse_glimmer/model/sidecar_v6.cpp
     src/shelf/models/muse_glimmer/model/verify_mk_dispatch.hip
+    src/shelf/models/muse_glimmer/kernels/nope_crystal_spike.hip
     src/shelf/models/muse_glimmer/kernels/sparse_attention.hip
     src/shelf/models/muse_glimmer/kernels/qsa_teacher_dump.hip
     src/shelf/models/muse_glimmer/kernels/verify_megakernel.hip
@@ -991,6 +992,7 @@ endif()
 # shelf::models and drives shelf::runtime; the application only sees its public API.
 add_library(shelf_engine STATIC
     src/shelf/engine/compute_session.hip
+    src/shelf/engine/muse_kv_fork.hip
     src/shelf/engine/legacy_graph_model_runner.hip
     src/shelf/engine/mm_payload.cpp
     src/shelf/engine/speculation.hip

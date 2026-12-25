@@ -6,6 +6,7 @@
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
+#include <shelf/models/muse_glimmer/kernels/nope_crystal_spike.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/kernels/verify_megakernel.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
@@ -403,6 +404,7 @@ bool muse_glimmer_verify_mk_eligible(const HostExecutionContext& ctx) {
     if (ctx.role != ExecutionRole::Verify) return false;
     if (ctx.actual_rows < 2u || ctx.actual_rows > kMuseGlimmerMaxVerifyRows) return false;
     if (muse_glimmer_sparse_env_enabled()) return false;
+    if (muse_nope_crystal_any_active()) return false;
     if (mcu_will_handle(ctx)) return false;
     const std::uint32_t reqs = ctx.staged_request_count != 0u ? ctx.staged_request_count : ctx.num_requests;
     if (reqs <= 1u && max_staged_context_len(ctx) > kMuseGlimmerSingleReqMaxContextForVerifyMk) {
