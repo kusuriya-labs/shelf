@@ -18,7 +18,7 @@
 | 外付け長期記憶 | 浅層 Mip0/Mip1 PLE（`SFMP0001`、Layer 1–4 `conv1d`＋文脈ゲート、`*.sfmp`） | **ON** | `--no-sidecar-v7-shallow-ple` / `SHELF_SIDECAR_V7_SHALLOW_PLE=0` |
 | 継続学習 | 軽量対話テレメトリ書出し（非ストリーム／ストリーム両対応） | **ON** | `--no-sidecar-v7-telemetry` / `SHELF_SIDECAR_V7_TELEMETRY=0` |
 | 継続学習 | 裏学習ワーカー自動起動（QSA 自己修復・睡眠ルール抽出・自動深層睡眠 `active_sleep_lora.sflr`・`.sfkvbank` 高ヒット連携） | **ON** | `--no-sidecar-v7-online-train` / `SHELF_SIDECAR_V7_ONLINE_TRAIN=0` |
-| 外付け長期記憶 | **NoPE Global 13 層 長期 KV バンク（`.sfkvbank` / `SFKB0001` + 自動記録）** | **ON（`TP=1`）** | `--kv-bank <path>` / `--no-kv-bank` / `--no-kv-bank-auto-capture` / `SHELF_MUSE_KV_BANK=0`（`TP>1` は自動 OFF） |
+| 外付け長期記憶 | **NoPE Global 13 層 長期 KV バンク（`.sfkvbank` / `SFKB0001` + 自動記録）** | **ON（`TP=1`/`TP=2`）** | `--kv-bank <path>` / `--no-kv-bank` / `--no-kv-bank-auto-capture` / `SHELF_MUSE_KV_BANK=0`（`TP=1`/`TP=2` 間で `.sfkvbank` 相互互換、`TP>2`・`DP>1` は自動 OFF） |
 | 難問並列探索 | **`B=2` 非対称 `KV-Fork` ＋ `S0-2_mass` NoPE 結晶化（`rotg4:k5v4` / `DFlash2` ギアチェンジ / GPU-MCU 統合）** | **ON（`TP=1`/`TP=2`）** | `--no-muse-kv-fork` / `--muse-kv-fork-step 2400` / `SHELF_MUSE_KV_FORK=0`（同時実行中・KV-Bank マウント時・`DP>1` は通常経路へ自動フォールバック） |
 | 実験枠 | 神経修飾（`.sfsv6`）・層内分散 Loop-LoRA（`--sidecar-v7-profile experimental`）・`ROLLBACK`（`--muse-rollback`）・`surgical_loop_mode`・DFlash-2 LoRA（Stage D1）・DStreamer（Stage D2） | OFF | 明示フラグ指定時のみ有効 |
 
@@ -86,7 +86,7 @@ echo "df4e49bb6258f3691eda9e8da0b6fd542ae66e64c0c50b1599fd0106112e6b85  ${MODEL_
 ```
 
 - `--device 0,1` 以外の空き GPU（`2,3`）を自動検出し、`tools/sidecar_v7_online_trainer.py` がバックグラウンド起動する。
-- 難問並列探索（`KV-Fork=on(@2400)`）は **`TP=2` でも既定 ON** である（無効化する場合は `--no-muse-kv-fork` を指定）。長期 KV バンク（`.sfkvbank`）は `TP=1` 構成で既定 ON、`TP=2` では自動的に `KV-Bank=off(tp>1)` となる。
+- 難問並列探索（`KV-Fork=on(@2400)`）と長期 KV バンク（`KV-Bank=on(auto-cap)`）はいずれも **`TP=2` でも既定 ON** である（無効化する場合は `--no-muse-kv-fork` / `--no-kv-bank` を指定）。`TP=1` と `TP=2` の間で同一の `.sfkvbank` ファイルをそのまま共有できる。
 - 推論サーバー終了時（`Ctrl-C` / `SIGTERM`）は裏学習ワーカーの安全停止と KV バンクの自動保存を行う。
 
 ### パターン B: `1:1` 構成（GPU 0 で推論 ＋ GPU 1 で裏学習）

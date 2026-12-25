@@ -73,15 +73,38 @@ ContinuousBatcher::ContinuousBatcher(
     if (config_.enable_muse_reasoning_guard && executor_.model.geometry.vocab_size > 0u) {
         const uint32_t words =
             static_cast<uint32_t>((executor_.model.geometry.vocab_size + 31u) / 32u);
+        const std::size_t mask_bytes = static_cast<std::size_t>(words) * sizeof(uint32_t);
         int dev = -1;
         if (hipGetDevice(&dev) == hipSuccess && dev >= 0) {
             uint32_t* p = nullptr;
-            if (hipMalloc(reinterpret_cast<void**>(&p),
-                          static_cast<std::size_t>(words) * sizeof(uint32_t)) == hipSuccess) {
-                muse_ban_mask_dev_ = p;
-                muse_ban_mask_words_ = words;
-                muse_ban_mask_device_ = dev;
-                muse_ban_mask_host_.assign(words, 0xFFFFFFFFu);
+            uint32_t* hp = nullptr;
+            if (hipMalloc(reinterpret_cast<void**>(&p), mask_bytes) == hipSuccess) {
+                if (hipHostMalloc(reinterpret_cast<void**>(&hp), mask_bytes,
+                                  hipHostMallocDefault) == hipSuccess) {
+                    muse_ban_mask_dev_ = p;
+                    muse_ban_mask_host_pinned_ = hp;
+                    muse_ban_mask_words_ = words;
+                    muse_ban_mask_device_ = dev;
+                    std::fill(hp, hp + words, 0xFFFFFFFFu);
+                } else {
+                    (void)hipFree(p);
+                }
+            }
+        }
+    }
+    {
+        const uint32_t tok_cap = std::max<uint32_t>(
+            std::max<uint32_t>(executor_.config.max_batch_rows, config_.max_scheduled_requests),
+            64u);
+        int dev = -1;
+        if (hipGetDevice(&dev) == hipSuccess && dev >= 0) {
+            int32_t* tp = nullptr;
+            if (hipHostMalloc(reinterpret_cast<void**>(&tp),
+                              static_cast<std::size_t>(tok_cap) * sizeof(int32_t),
+                              hipHostMallocDefault) == hipSuccess) {
+                dflash_tokens_host_pinned_ = tp;
+                dflash_tokens_host_pinned_cap_ = tok_cap;
+                dflash_tokens_host_pinned_device_ = dev;
             }
         }
     }
@@ -94,37 +117,53 @@ ContinuousBatcher::~ContinuousBatcher() noexcept {
 }
 
 void ContinuousBatcher::shutdown_muse_ban_mask() noexcept {
-    if (muse_ban_mask_dev_ != nullptr) {
+    if (muse_ban_mask_dev_ != nullptr || muse_ban_mask_host_pinned_ != nullptr ||
+        dflash_tokens_host_pinned_ != nullptr) {
         int prev_dev = -1;
         const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
         if (muse_ban_mask_device_ >= 0) (void)hipSetDevice(muse_ban_mask_device_);
-        (void)hipFree(muse_ban_mask_dev_);
-        muse_ban_mask_dev_ = nullptr;
+        if (muse_ban_mask_dev_ != nullptr) {
+            (void)hipFree(muse_ban_mask_dev_);
+            muse_ban_mask_dev_ = nullptr;
+        }
+        if (muse_ban_mask_host_pinned_ != nullptr) {
+            (void)hipHostFree(muse_ban_mask_host_pinned_);
+            muse_ban_mask_host_pinned_ = nullptr;
+        }
         muse_ban_mask_words_ = 0u;
         muse_ban_mask_device_ = -1;
+        if (dflash_tokens_host_pinned_ != nullptr) {
+            if (dflash_tokens_host_pinned_device_ >= 0) {
+                (void)hipSetDevice(dflash_tokens_host_pinned_device_);
+            }
+            (void)hipHostFree(dflash_tokens_host_pinned_);
+            dflash_tokens_host_pinned_ = nullptr;
+            dflash_tokens_host_pinned_cap_ = 0u;
+            dflash_tokens_host_pinned_device_ = -1;
+        }
         if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
     }
-    std::vector<uint32_t>().swap(muse_ban_mask_host_);
 }
 
 const uint32_t* ContinuousBatcher::prepare_muse_ban_mask(
     const MuseReasoningGuardRequestState& guard) {
-    if (muse_ban_mask_dev_ == nullptr || muse_ban_mask_words_ == 0u ||
-        !guard.has_active_ban_tokens()) {
+    if (muse_ban_mask_dev_ == nullptr || muse_ban_mask_host_pinned_ == nullptr ||
+        muse_ban_mask_words_ == 0u || !guard.has_active_ban_tokens()) {
         return nullptr;
     }
-    std::fill(muse_ban_mask_host_.begin(), muse_ban_mask_host_.end(), 0xFFFFFFFFu);
+    std::fill(muse_ban_mask_host_pinned_, muse_ban_mask_host_pinned_ + muse_ban_mask_words_,
+              0xFFFFFFFFu);
     const uint64_t vocab = executor_.model.geometry.vocab_size;
     for (uint32_t i = 0u; i < guard.ban_count; ++i) {
         const int32_t tok = guard.ban_tokens[i];
         if (tok >= 0 && static_cast<uint64_t>(tok) < vocab) {
             const uint32_t word = static_cast<uint32_t>(tok) >> 5u;
             const uint32_t bit = static_cast<uint32_t>(tok) & 31u;
-            muse_ban_mask_host_[word] &= ~(1u << bit);
+            muse_ban_mask_host_pinned_[word] &= ~(1u << bit);
         }
     }
     const hipError_t err = hipMemcpyAsync(
-        muse_ban_mask_dev_, muse_ban_mask_host_.data(),
+        muse_ban_mask_dev_, muse_ban_mask_host_pinned_,
         static_cast<std::size_t>(muse_ban_mask_words_) * sizeof(uint32_t),
         hipMemcpyHostToDevice, stream_);
     if (err != hipSuccess) return nullptr;
@@ -1200,6 +1239,16 @@ Result<StepResult> ContinuousBatcher::step() {
             const bool ring_ready = request.dflash == nullptr || hit.ring_covers_state();
             if (hit.hit() && ring_ready && admission_grants(hit.state_position) &&
                 hit.state_position < static_cast<uint32_t>(request.input_tokens.size())) {
+                const Status rel_st = release_all_resident_decode();
+                if (!rel_st.ok()) {
+                    request.error_message = rel_st.message();
+                    const Status finish_st =
+                        finish_request(request, FinishReason::Error, stream_);
+                    if (!finish_st.ok()) {
+                        return finish_st;
+                    }
+                    continue;
+                }
                 SpecRingOut ring_out;
                 SpecRingOut* ring_out_ptr = nullptr;
                 if (request.dflash != nullptr && request.dflash->context != nullptr &&
@@ -1999,9 +2048,16 @@ Result<StepResult> ContinuousBatcher::step() {
                     return finish_err.ok() ? err : finish_err;
                 };
                 if (prepared.bridge) {
+                    const int32_t* upload_src = decode_plan.token_ids.data();
+                    if (dflash_tokens_host_pinned_ != nullptr &&
+                        decode_rows <= dflash_tokens_host_pinned_cap_) {
+                        std::memcpy(dflash_tokens_host_pinned_, decode_plan.token_ids.data(),
+                                    static_cast<std::size_t>(decode_rows) * sizeof(int32_t));
+                        upload_src = dflash_tokens_host_pinned_;
+                    }
                     const hipError_t upload_err = hipMemcpyAsync(
                         dflash_.batch->verify_token_ids_device,
-                        decode_plan.token_ids.data(),
+                        upload_src,
                         static_cast<std::size_t>(decode_rows) * sizeof(int32_t),
                         hipMemcpyHostToDevice, prepared.leader->stream);
                     if (upload_err != hipSuccess) {
@@ -3741,9 +3797,16 @@ Status ContinuousBatcher::open_dflash2_sessions_batch(
         return Status::invalid_state("dflash2 batch prefill sample output mismatch",
                                      __FILE__, __LINE__);
     }
-    std::vector<int32_t> sampled_host(n_reqs, -1);
+    std::vector<int32_t> sampled_fallback;
+    int32_t* sampled_dst = nullptr;
+    if (dflash_tokens_host_pinned_ != nullptr && n_reqs <= dflash_tokens_host_pinned_cap_) {
+        sampled_dst = dflash_tokens_host_pinned_;
+    } else {
+        sampled_fallback.assign(n_reqs, -1);
+        sampled_dst = sampled_fallback.data();
+    }
     const hipError_t copy_err = hipMemcpyAsync(
-        sampled_host.data(), output.sampled_tokens.data<int32_t>(),
+        sampled_dst, output.sampled_tokens.data<int32_t>(),
         n_reqs * sizeof(int32_t), hipMemcpyDeviceToHost, stream_);
     if (copy_err != hipSuccess) {
         cleanup_decoders();
@@ -3756,6 +3819,7 @@ Status ContinuousBatcher::open_dflash2_sessions_batch(
         return Status::hip_error("dflash2 batch prefill sync",
                                  hipGetErrorString(sync_err), __FILE__, __LINE__);
     }
+    const int32_t* sampled_host = sampled_dst;
 
     for (std::size_t i = 0u; i < n_reqs; ++i) {
         if (sampled_host[i] < 0) {

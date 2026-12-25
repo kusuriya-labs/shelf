@@ -692,14 +692,6 @@ Status run_muse_glimmer_body(
 
                     if (!body_capturing && l.global_layer_index != UINT32_MAX &&
                         global_muse_qsa_sidecar().fast_active()) {
-                        int dev_id = 0;
-                        (void)hipGetDevice(&dev_id);
-                        const std::uint32_t max_seq =
-                            std::max<std::uint32_t>(1u, ctx.model_state.block_table.max_sequences);
-                        const std::uint32_t max_seq_len =
-                            std::max<std::uint32_t>(4096u, ctx.model_state.block_table.block_table_stride * 16u);
-                        s = global_muse_qsa_sidecar().ensure_device_ready(dev_id, max_seq, max_seq_len);
-                        if (!s.ok()) return s;
                         s = global_muse_qsa_sidecar().update_prefill_k_cache(
                             l.global_layer_index,
                             token_hidden,
@@ -1067,7 +1059,8 @@ Status run_muse_glimmer_body(
     if (!body_capturing && global_muse_kv_bank().capture_armed()) {
         int cap_dev = 0;
         (void)hipGetDevice(&cap_dev);
-        const Status cst = global_muse_kv_bank().maybe_capture_prefill(ctx, cap_dev, stream);
+        const Status cst = global_muse_kv_bank().maybe_capture_prefill(
+            ctx, cap_dev, stream, st.tp_rank, st.tp_size);
         if (!cst.ok()) return cst;
     }
 

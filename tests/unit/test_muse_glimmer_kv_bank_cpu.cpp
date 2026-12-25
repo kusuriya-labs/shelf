@@ -317,6 +317,66 @@ int main() {
               "after duplicates removed, LRU fallback evicts oldest remaining chunk");
     }
 
+    {
+        constexpr std::uint32_t kLayers = 13u;
+        constexpr std::uint32_t kPages = 3u;
+        constexpr std::uint32_t kPageTok = 16u;
+        constexpr std::uint32_t kSlotBytes = 84u;
+        constexpr std::uint32_t kRankPageBytes = kPageTok * kSlotBytes;
+        constexpr std::uint32_t kFullPageBytes = kRankPageBytes * 2u;
+
+        std::vector<std::uint8_t> r0(static_cast<std::size_t>(kLayers) * kPages * kRankPageBytes);
+        std::vector<std::uint8_t> r1(static_cast<std::size_t>(kLayers) * kPages * kRankPageBytes);
+        for (std::uint32_t l = 0u; l < kLayers; ++l) {
+            for (std::uint32_t p = 0u; p < kPages; ++p) {
+                for (std::uint32_t t = 0u; t < kPageTok; ++t) {
+                    const std::size_t base =
+                        ((static_cast<std::size_t>(l) * kPages + p) * kPageTok + t) * kSlotBytes;
+                    for (std::uint32_t b = 0u; b < kSlotBytes; ++b) {
+                        r0[base + b] = static_cast<std::uint8_t>((l * 17u + p * 31u + t * 7u + b) & 0xFFu);
+                        r1[base + b] = static_cast<std::uint8_t>((0x80u ^ (l * 23u + p * 13u + t * 11u + b)) & 0xFFu);
+                    }
+                }
+            }
+        }
+
+        std::vector<std::uint8_t> merged;
+        check(kv_bank_merge_rank_kv_bytes(
+            {&r0, &r1}, kLayers, kPages, kPageTok, kRankPageBytes, merged).ok(),
+            "tp=2 merge succeeds");
+        check(merged.size() == static_cast<std::size_t>(kLayers) * kPages * kFullPageBytes,
+              "tp=2 merged byte size matches full kv_heads=2 layout");
+
+        std::vector<std::uint8_t> sliced0(kRankPageBytes);
+        std::vector<std::uint8_t> sliced1(kRankPageBytes);
+        std::vector<std::uint8_t> full_copy(kFullPageBytes);
+        for (std::uint32_t l = 0u; l < kLayers; ++l) {
+            for (std::uint32_t p = 0u; p < kPages; ++p) {
+                const std::uint8_t* fp = merged.data() +
+                    (static_cast<std::size_t>(l) * kPages + p) * kFullPageBytes;
+                check(kv_bank_slice_rank_kv_page(fp, kPageTok, kFullPageBytes, 0u, 2u, sliced0.data()).ok(),
+                      "slice rank 0 ok");
+                check(kv_bank_slice_rank_kv_page(fp, kPageTok, kFullPageBytes, 1u, 2u, sliced1.data()).ok(),
+                      "slice rank 1 ok");
+                check(kv_bank_slice_rank_kv_page(fp, kPageTok, kFullPageBytes, 0u, 1u, full_copy.data()).ok(),
+                      "slice tp=1 full ok");
+                const std::size_t roff =
+                    (static_cast<std::size_t>(l) * kPages + p) * kRankPageBytes;
+                check(std::equal(sliced0.begin(), sliced0.end(), r0.begin() + static_cast<std::ptrdiff_t>(roff)),
+                      "rank 0 round-trip matches bit-for-bit");
+                check(std::equal(sliced1.begin(), sliced1.end(), r1.begin() + static_cast<std::ptrdiff_t>(roff)),
+                      "rank 1 round-trip matches bit-for-bit");
+                check(std::equal(full_copy.begin(), full_copy.end(), fp),
+                      "tp=1 full slice matches merged page bit-for-bit");
+            }
+        }
+
+        check(!kv_bank_slice_rank_kv_page(merged.data(), kPageTok, kFullPageBytes, 2u, 2u, sliced0.data()).ok(),
+              "out-of-range tp_rank must be rejected");
+        check(!kv_bank_merge_rank_kv_bytes({&r0}, kLayers, kPages, kPageTok, kRankPageBytes + 1u, merged).ok(),
+              "misaligned rank_bytes_per_page must be rejected");
+    }
+
     check(loaded.clear(nullptr).ok(), "clear ok");
     check(loaded.shutdown().ok(), "shutdown ok");
     check(bank.shutdown().ok(), "bank shutdown ok");

@@ -328,9 +328,12 @@ class ContinuousBatcher {
     spec::SpecDecodeCoordinator spec_coordinator_{};
     std::unique_ptr<ITokenPrefetcher> token_prefetcher_;
     uint32_t* muse_ban_mask_dev_ = nullptr;
+    uint32_t* muse_ban_mask_host_pinned_ = nullptr;
     uint32_t muse_ban_mask_words_ = 0u;
     int muse_ban_mask_device_ = -1;
-    std::vector<uint32_t> muse_ban_mask_host_;
+    int32_t* dflash_tokens_host_pinned_ = nullptr;
+    uint32_t dflash_tokens_host_pinned_cap_ = 0u;
+    int dflash_tokens_host_pinned_device_ = -1;
 
     uint64_t next_id_ = 0;
 

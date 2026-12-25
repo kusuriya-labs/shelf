@@ -54,7 +54,11 @@ public:
     FrankenPleRuntime(const FrankenPleRuntime&) = delete;
     FrankenPleRuntime& operator=(const FrankenPleRuntime&) = delete;
 
-    Status load_shallow_ple_file(const std::string& sfmp_path, int device_id);
+    Status load_shallow_ple_file(
+        const std::string& sfmp_path,
+        int device_id,
+        std::uint32_t max_batch_rows = 8192u);
+    Status ensure_shallow_device(int device_id, std::uint32_t max_batch_rows);
 
     void set_config(const FrankenPleConfig& cfg);
     FrankenPleConfig config() const;
@@ -114,7 +118,11 @@ private:
         std::vector<std::int32_t> shallow_tok_hist;
         std::vector<float> shallow_conv_ring;
         std::uint32_t shallow_seq_len = 0u;
-        std::vector<bf16_t> h_shallow_e_conv;
+        bf16_t* h_shallow_e_conv_pinned = nullptr;
+        std::size_t h_shallow_e_conv_pinned_elems = 0u;
+        std::int32_t* h_mcu_toks_pinned = nullptr;
+        std::uint32_t h_mcu_toks_pinned_cap = 0u;
+        std::uint32_t* h_mcu_pos_pinned = nullptr;
     };
 
     void update_active_locked();

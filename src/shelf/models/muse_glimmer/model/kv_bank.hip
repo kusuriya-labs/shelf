@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/kv_bank.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
+#include <shelf/core/gpu/scoped_device.h>
 
 #include <algorithm>
 #include <cctype>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <unordered_set>
 
 namespace shelf::muse_glimmer {
@@ -253,6 +255,77 @@ MuseKvBankRole parse_kv_bank_role(const std::string& name) noexcept {
 
 bool kv_bank_can_tombstone(MuseKvBankRole actor, MuseKvBankRole target) noexcept {
     return !(actor == MuseKvBankRole::Tool && target == MuseKvBankRole::User);
+}
+
+Status kv_bank_merge_rank_kv_bytes(
+    const std::vector<const std::vector<std::uint8_t>*>& rank_bytes,
+    std::uint32_t num_layers,
+    std::uint32_t num_pages,
+    std::uint32_t page_tokens,
+    std::uint32_t rank_bytes_per_page,
+    std::vector<std::uint8_t>& out_merged) {
+    const std::uint32_t tp_size = static_cast<std::uint32_t>(rank_bytes.size());
+    if (tp_size == 0u || num_layers == 0u || num_pages == 0u ||
+        page_tokens == 0u || rank_bytes_per_page == 0u ||
+        (rank_bytes_per_page % page_tokens) != 0u) {
+        return Status::invalid_argument("kv_bank: invalid merge geometry", __FILE__, __LINE__);
+    }
+    const std::size_t expected_rank_bytes =
+        static_cast<std::size_t>(num_layers) * num_pages * rank_bytes_per_page;
+    for (std::uint32_t r = 0u; r < tp_size; ++r) {
+        if (rank_bytes[r] == nullptr || rank_bytes[r]->size() != expected_rank_bytes) {
+            return Status::invalid_argument("kv_bank: rank KV byte size mismatch", __FILE__, __LINE__);
+        }
+    }
+    if (tp_size == 1u) {
+        out_merged = *rank_bytes[0];
+        return Status::make_ok();
+    }
+    const std::size_t rank_tok_bytes = static_cast<std::size_t>(rank_bytes_per_page / page_tokens);
+    const std::size_t full_tok_bytes = rank_tok_bytes * tp_size;
+    const std::size_t total_tokens =
+        static_cast<std::size_t>(num_layers) * num_pages * page_tokens;
+    out_merged.resize(total_tokens * full_tok_bytes);
+    for (std::size_t tok = 0u; tok < total_tokens; ++tok) {
+        std::uint8_t* dst_tok = out_merged.data() + tok * full_tok_bytes;
+        const std::size_t src_off = tok * rank_tok_bytes;
+        for (std::uint32_t r = 0u; r < tp_size; ++r) {
+            std::memcpy(
+                dst_tok + static_cast<std::size_t>(r) * rank_tok_bytes,
+                rank_bytes[r]->data() + src_off,
+                rank_tok_bytes);
+        }
+    }
+    return Status::make_ok();
+}
+
+Status kv_bank_slice_rank_kv_page(
+    const std::uint8_t* full_page,
+    std::uint32_t page_tokens,
+    std::uint32_t full_bytes_per_page,
+    std::uint32_t tp_rank,
+    std::uint32_t tp_size,
+    std::uint8_t* out_rank_page) {
+    if (full_page == nullptr || out_rank_page == nullptr ||
+        page_tokens == 0u || tp_size == 0u || tp_rank >= tp_size ||
+        full_bytes_per_page == 0u ||
+        (full_bytes_per_page % (page_tokens * tp_size)) != 0u) {
+        return Status::invalid_argument("kv_bank: invalid slice geometry", __FILE__, __LINE__);
+    }
+    if (tp_size == 1u) {
+        std::memcpy(out_rank_page, full_page, full_bytes_per_page);
+        return Status::make_ok();
+    }
+    const std::size_t full_tok_bytes = static_cast<std::size_t>(full_bytes_per_page / page_tokens);
+    const std::size_t rank_tok_bytes = full_tok_bytes / tp_size;
+    const std::size_t rank_off = static_cast<std::size_t>(tp_rank) * rank_tok_bytes;
+    for (std::uint32_t t = 0u; t < page_tokens; ++t) {
+        std::memcpy(
+            out_rank_page + static_cast<std::size_t>(t) * rank_tok_bytes,
+            full_page + static_cast<std::size_t>(t) * full_tok_bytes + rank_off,
+            rank_tok_bytes);
+    }
+    return Status::make_ok();
 }
 
 std::vector<std::string> normalize_kv_bank_entity_keys(const std::vector<std::string>& keys) {
@@ -615,6 +688,18 @@ void MuseKvBankRuntime::rebuild_index_locked() {
     index_dirty_ = false;
 }
 
+void MuseKvBankRuntime::reset_capture_state_locked() {
+    capture_armed_ = false;
+    capture_generation_ += 1u;
+    capture_tag_.clear();
+    capture_entity_keys_.clear();
+    capture_explicit_tokens_.clear();
+    capture_role_ = MuseKvBankRole::User;
+    capture_auto_tombstone_require_key_match_ = false;
+    pending_capture_ = PendingTpCapture{};
+    capture_flag_.store(false, std::memory_order_release);
+}
+
 void MuseKvBankRuntime::arm_capture(
     std::uint32_t start_page,
     std::uint32_t num_pages,
@@ -627,6 +712,8 @@ void MuseKvBankRuntime::arm_capture(
     std::vector<std::string> entity_keys,
     bool auto_tombstone_require_key_match) {
     std::lock_guard<std::mutex> lk(mu_);
+    capture_generation_ += 1u;
+    pending_capture_ = PendingTpCapture{};
     capture_start_page_ = start_page;
     capture_num_pages_ = num_pages;
     capture_append_ = append;
@@ -643,13 +730,7 @@ void MuseKvBankRuntime::arm_capture(
 
 void MuseKvBankRuntime::disarm_capture() {
     std::lock_guard<std::mutex> lk(mu_);
-    capture_armed_ = false;
-    capture_tag_.clear();
-    capture_entity_keys_.clear();
-    capture_explicit_tokens_.clear();
-    capture_role_ = MuseKvBankRole::User;
-    capture_auto_tombstone_require_key_match_ = false;
-    capture_flag_.store(false, std::memory_order_release);
+    reset_capture_state_locked();
 }
 
 bool MuseKvBankRuntime::set_tombstone(
@@ -1256,119 +1337,439 @@ bool MuseKvBankRuntime::mounted_matches(const std::vector<std::uint64_t>& chunk_
     return mounted_chunk_ids_ == chunk_ids;
 }
 
-Status MuseKvBankRuntime::release_device_scratch_locked() noexcept {
+Status MuseKvBankRuntime::release_single_scratch_locked(
+    int device_id,
+    DeviceScratch& scratch) noexcept {
     Status first = Status::make_ok();
-    auto free_ptr = [&](void* ptr) {
+    const bool any_alloc =
+        scratch.d_bank_pages != nullptr || scratch.d_block_tables != nullptr ||
+        scratch.d_shifted_pos != nullptr || scratch.d_qsa_k_i8 != nullptr ||
+        scratch.d_qsa_k_scale != nullptr || scratch.h_stage_kv_pinned != nullptr ||
+        scratch.h_stage_pages_pinned != nullptr || scratch.h_stage_qsa_i8_pinned != nullptr ||
+        scratch.h_stage_qsa_sc_pinned != nullptr || scratch.h_capture_meta_pinned != nullptr ||
+        scratch.h_capture_tokens_pinned != nullptr;
+    if (!any_alloc) {
+        scratch = DeviceScratch{};
+        return first;
+    }
+    int prev_dev = -1;
+    const bool had_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+    if (device_id >= 0 && (!had_prev || prev_dev != device_id)) {
+        (void)hipSetDevice(device_id);
+    }
+    (void)hipDeviceSynchronize();
+    auto free_dev = [&](void* ptr) {
         if (ptr == nullptr) return;
         const hipError_t err = hipFree(ptr);
         if (err != hipSuccess && first.ok()) {
             first = Status::hip_error("kv_bank hipFree", hipGetErrorString(err), __FILE__, __LINE__);
         }
     };
-    if (mounted_device_ >= 0) {
-        (void)hipSetDevice(mounted_device_);
+    auto free_host = [&](void* ptr) {
+        if (ptr == nullptr) return;
+        const hipError_t err = hipHostFree(ptr);
+        if (err != hipSuccess && first.ok()) {
+            first = Status::hip_error("kv_bank hipHostFree", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    };
+    free_dev(scratch.d_bank_pages);
+    free_dev(scratch.d_block_tables);
+    free_dev(scratch.d_shifted_pos);
+    free_dev(scratch.d_qsa_k_i8);
+    free_dev(scratch.d_qsa_k_scale);
+    free_host(scratch.h_stage_kv_pinned);
+    free_host(scratch.h_stage_pages_pinned);
+    free_host(scratch.h_stage_qsa_i8_pinned);
+    free_host(scratch.h_stage_qsa_sc_pinned);
+    free_host(scratch.h_capture_meta_pinned);
+    free_host(scratch.h_capture_tokens_pinned);
+    scratch = DeviceScratch{};
+    if (had_prev && prev_dev >= 0 && device_id >= 0 && prev_dev != device_id) {
+        (void)hipSetDevice(prev_dev);
     }
-    free_ptr(scratch_.d_bank_pages);
-    free_ptr(scratch_.d_block_tables);
-    free_ptr(scratch_.d_shifted_pos);
-    free_ptr(scratch_.d_qsa_k_i8);
-    free_ptr(scratch_.d_qsa_k_scale);
-    scratch_ = DeviceScratch{};
     return first;
+}
+
+Status MuseKvBankRuntime::release_all_device_scratch_locked() noexcept {
+    Status first = Status::make_ok();
+    for (std::size_t i = 0u; i < kMaxDevices; ++i) {
+        auto& dm = devices_[i];
+        const int dev = (dm.device_id >= 0) ? dm.device_id : static_cast<int>(i);
+        const Status st = release_single_scratch_locked(dev, dm.scratch);
+        if (!st.ok() && first.ok()) first = st;
+        dm.pool = nullptr;
+        dm.device_id = -1;
+        dm.tp_rank = 0u;
+        dm.tp_size = 1u;
+        dm.mounted_pages.clear();
+    }
+    active_mount_devices_.clear();
+    return first;
+}
+
+Status MuseKvBankRuntime::ensure_device_scratch_locked(
+    int device_id,
+    std::uint32_t min_bank_pages,
+    std::uint32_t min_qsa_blocks,
+    std::uint32_t min_max_seq,
+    std::uint32_t min_bt_stride,
+    std::uint32_t min_pos_rows) {
+    if (device_id < 0 || static_cast<std::size_t>(device_id) >= kMaxDevices) {
+        return Status::invalid_argument("kv_bank: invalid device_id", __FILE__, __LINE__);
+    }
+    auto& dm = devices_[static_cast<std::size_t>(device_id)];
+    dm.device_id = device_id;
+    auto& s = dm.scratch;
+
+    const std::uint32_t want_pages = std::max<std::uint32_t>(min_bank_pages, kKvBankPreallocMaxPages);
+    const std::uint32_t want_qsa = std::max<std::uint32_t>(min_qsa_blocks, want_pages * 4u);
+    const std::uint32_t want_seq = std::max<std::uint32_t>(min_max_seq, 1u);
+    const std::uint32_t want_stride = std::max<std::uint32_t>(min_bt_stride, want_pages);
+    const std::uint32_t want_rows = std::max<std::uint32_t>(min_pos_rows, 8192u);
+    const std::uint32_t want_meta = std::max<std::uint32_t>(want_pages, 512u);
+
+    const bool need_bank_pages =
+        s.d_bank_pages == nullptr || s.bank_pages_cap < want_pages ||
+        s.h_stage_pages_pinned == nullptr || s.h_stage_pages_cap < want_pages;
+    const bool need_qsa =
+        s.d_qsa_k_i8 == nullptr || s.d_qsa_k_scale == nullptr || s.qsa_blocks_cap < want_qsa ||
+        s.h_stage_qsa_i8_pinned == nullptr || s.h_stage_qsa_sc_pinned == nullptr ||
+        s.h_stage_qsa_blocks_cap < want_qsa;
+    const bool need_bt =
+        s.d_block_tables == nullptr || s.bt_max_seq < want_seq || s.bt_stride < want_stride;
+    const bool need_pos =
+        s.d_shifted_pos == nullptr || s.pos_cap < want_rows;
+    const bool need_stage_kv =
+        s.h_stage_kv_pinned == nullptr || s.h_stage_kv_bytes < kKvBankStageKvBytes;
+    const bool need_meta =
+        s.h_capture_meta_pinned == nullptr || s.h_capture_meta_cap < want_meta;
+    const bool need_toks =
+        s.h_capture_tokens_pinned == nullptr || s.h_capture_tokens_cap < want_rows;
+
+    if (!need_bank_pages && !need_qsa && !need_bt && !need_pos &&
+        !need_stage_kv && !need_meta && !need_toks) {
+        return Status::make_ok();
+    }
+
+    auto dev_scope = ::shelf::gpu::ScopedDevice::create(device_id);
+    if (!dev_scope.ok()) return dev_scope.status();
+
+    const bool any_existing =
+        s.d_bank_pages != nullptr || s.d_block_tables != nullptr ||
+        s.d_shifted_pos != nullptr || s.d_qsa_k_i8 != nullptr ||
+        s.d_qsa_k_scale != nullptr || s.h_stage_kv_pinned != nullptr ||
+        s.h_stage_pages_pinned != nullptr || s.h_stage_qsa_i8_pinned != nullptr ||
+        s.h_stage_qsa_sc_pinned != nullptr || s.h_capture_meta_pinned != nullptr ||
+        s.h_capture_tokens_pinned != nullptr;
+    if (any_existing) {
+        (void)hipDeviceSynchronize();
+    }
+
+    if (need_bank_pages) {
+        if (s.d_bank_pages != nullptr) { (void)hipFree(s.d_bank_pages); s.d_bank_pages = nullptr; s.bank_pages_cap = 0u; }
+        if (s.h_stage_pages_pinned != nullptr) { (void)hipHostFree(s.h_stage_pages_pinned); s.h_stage_pages_pinned = nullptr; s.h_stage_pages_cap = 0u; }
+        const std::size_t bytes = static_cast<std::size_t>(want_pages) * sizeof(std::uint32_t);
+        if (hipMalloc(&s.d_bank_pages, bytes) != hipSuccess ||
+            hipHostMalloc(reinterpret_cast<void**>(&s.h_stage_pages_pinned), bytes, hipHostMallocDefault) != hipSuccess) {
+            if (s.d_bank_pages != nullptr) { (void)hipFree(s.d_bank_pages); s.d_bank_pages = nullptr; }
+            if (s.h_stage_pages_pinned != nullptr) { (void)hipHostFree(s.h_stage_pages_pinned); s.h_stage_pages_pinned = nullptr; }
+            return Status::hip_error("kv_bank prealloc d_bank_pages", "allocation failed", __FILE__, __LINE__);
+        }
+        s.bank_pages_cap = want_pages;
+        s.h_stage_pages_cap = want_pages;
+    }
+
+    if (need_qsa) {
+        if (s.d_qsa_k_i8 != nullptr) { (void)hipFree(s.d_qsa_k_i8); s.d_qsa_k_i8 = nullptr; }
+        if (s.d_qsa_k_scale != nullptr) { (void)hipFree(s.d_qsa_k_scale); s.d_qsa_k_scale = nullptr; }
+        if (s.h_stage_qsa_i8_pinned != nullptr) { (void)hipHostFree(s.h_stage_qsa_i8_pinned); s.h_stage_qsa_i8_pinned = nullptr; }
+        if (s.h_stage_qsa_sc_pinned != nullptr) { (void)hipHostFree(s.h_stage_qsa_sc_pinned); s.h_stage_qsa_sc_pinned = nullptr; }
+        s.qsa_blocks_cap = 0u;
+        s.h_stage_qsa_blocks_cap = 0u;
+        const std::size_t i8_bytes =
+            static_cast<std::size_t>(kMuseQsaGlobalLayers) * want_qsa * kMuseQsaHeadDim;
+        const std::size_t sc_bytes =
+            static_cast<std::size_t>(kMuseQsaGlobalLayers) * want_qsa * sizeof(float);
+        if (hipMalloc(&s.d_qsa_k_i8, i8_bytes) != hipSuccess ||
+            hipMalloc(&s.d_qsa_k_scale, sc_bytes) != hipSuccess ||
+            hipHostMalloc(reinterpret_cast<void**>(&s.h_stage_qsa_i8_pinned), i8_bytes, hipHostMallocDefault) != hipSuccess ||
+            hipHostMalloc(reinterpret_cast<void**>(&s.h_stage_qsa_sc_pinned), sc_bytes, hipHostMallocDefault) != hipSuccess) {
+            if (s.d_qsa_k_i8 != nullptr) { (void)hipFree(s.d_qsa_k_i8); s.d_qsa_k_i8 = nullptr; }
+            if (s.d_qsa_k_scale != nullptr) { (void)hipFree(s.d_qsa_k_scale); s.d_qsa_k_scale = nullptr; }
+            if (s.h_stage_qsa_i8_pinned != nullptr) { (void)hipHostFree(s.h_stage_qsa_i8_pinned); s.h_stage_qsa_i8_pinned = nullptr; }
+            if (s.h_stage_qsa_sc_pinned != nullptr) { (void)hipHostFree(s.h_stage_qsa_sc_pinned); s.h_stage_qsa_sc_pinned = nullptr; }
+            return Status::hip_error("kv_bank prealloc QSA scratch", "allocation failed", __FILE__, __LINE__);
+        }
+        s.qsa_blocks_cap = want_qsa;
+        s.h_stage_qsa_blocks_cap = want_qsa;
+    }
+
+    if (need_bt) {
+        const std::uint32_t prev_seq = s.bt_max_seq;
+        const std::uint32_t prev_stride = s.bt_stride;
+        if (s.d_block_tables != nullptr) { (void)hipFree(s.d_block_tables); s.d_block_tables = nullptr; }
+        s.bt_max_seq = 0u;
+        s.bt_stride = 0u;
+        const std::uint32_t alloc_seq = std::max(want_seq, prev_seq);
+        const std::uint32_t alloc_stride = std::max(want_stride, prev_stride);
+        const std::size_t bt_bytes =
+            static_cast<std::size_t>(alloc_seq) * alloc_stride * sizeof(std::uint32_t);
+        if (hipMalloc(&s.d_block_tables, bt_bytes) != hipSuccess) {
+            return Status::hip_error("kv_bank prealloc d_block_tables", "hipMalloc failed", __FILE__, __LINE__);
+        }
+        s.bt_max_seq = alloc_seq;
+        s.bt_stride = alloc_stride;
+    }
+
+    if (need_pos) {
+        if (s.d_shifted_pos != nullptr) { (void)hipFree(s.d_shifted_pos); s.d_shifted_pos = nullptr; s.pos_cap = 0u; }
+        if (hipMalloc(&s.d_shifted_pos,
+                      static_cast<std::size_t>(want_rows) * sizeof(std::uint32_t)) != hipSuccess) {
+            return Status::hip_error("kv_bank prealloc d_shifted_pos", "hipMalloc failed", __FILE__, __LINE__);
+        }
+        s.pos_cap = want_rows;
+    }
+
+    if (need_stage_kv) {
+        if (s.h_stage_kv_pinned != nullptr) { (void)hipHostFree(s.h_stage_kv_pinned); s.h_stage_kv_pinned = nullptr; s.h_stage_kv_bytes = 0u; }
+        if (hipHostMalloc(reinterpret_cast<void**>(&s.h_stage_kv_pinned),
+                          kKvBankStageKvBytes, hipHostMallocDefault) != hipSuccess) {
+            return Status::hip_error("kv_bank prealloc h_stage_kv_pinned", "hipHostMalloc failed", __FILE__, __LINE__);
+        }
+        s.h_stage_kv_bytes = kKvBankStageKvBytes;
+    }
+
+    if (need_meta) {
+        if (s.h_capture_meta_pinned != nullptr) { (void)hipHostFree(s.h_capture_meta_pinned); s.h_capture_meta_pinned = nullptr; s.h_capture_meta_cap = 0u; }
+        if (hipHostMalloc(reinterpret_cast<void**>(&s.h_capture_meta_pinned),
+                          static_cast<std::size_t>(want_meta) * sizeof(std::uint32_t),
+                          hipHostMallocDefault) != hipSuccess) {
+            return Status::hip_error("kv_bank prealloc h_capture_meta_pinned", "hipHostMalloc failed", __FILE__, __LINE__);
+        }
+        s.h_capture_meta_cap = want_meta;
+    }
+
+    if (need_toks) {
+        if (s.h_capture_tokens_pinned != nullptr) { (void)hipHostFree(s.h_capture_tokens_pinned); s.h_capture_tokens_pinned = nullptr; s.h_capture_tokens_cap = 0u; }
+        if (hipHostMalloc(reinterpret_cast<void**>(&s.h_capture_tokens_pinned),
+                          static_cast<std::size_t>(want_rows) * sizeof(std::int32_t),
+                          hipHostMallocDefault) != hipSuccess) {
+            return Status::hip_error("kv_bank prealloc h_capture_tokens_pinned", "hipHostMalloc failed", __FILE__, __LINE__);
+        }
+        s.h_capture_tokens_cap = want_rows;
+    }
+
+    return Status::make_ok();
+}
+
+Status MuseKvBankRuntime::preallocate_device(
+    int device_id,
+    std::uint32_t max_sequences,
+    std::uint32_t block_table_stride,
+    std::uint32_t max_batch_rows,
+    std::uint32_t max_bank_pages) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::uint32_t pages = std::max<std::uint32_t>(max_bank_pages, kKvBankPreallocMaxPages);
+    const std::uint32_t seqs = std::max<std::uint32_t>(max_sequences, 1u);
+    const std::uint32_t bt_stride = std::max<std::uint32_t>(block_table_stride, 1u) + pages;
+    const std::uint32_t rows = std::max<std::uint32_t>(max_batch_rows, 8192u);
+    return ensure_device_scratch_locked(device_id, pages, pages * 4u, seqs, bt_stride, rows);
+}
+
+Status MuseKvBankRuntime::unmount_all_locked(
+    ::shelf::state::PagedKVPool* fallback_pool) noexcept {
+    Status first = Status::make_ok();
+    for (std::size_t i = 0u; i < kMaxDevices; ++i) {
+        auto& dm = devices_[i];
+        if (!dm.mounted_pages.empty()) {
+            auto* target_pool = (dm.pool != nullptr) ? dm.pool : fallback_pool;
+            if (target_pool != nullptr) {
+                const Status st = target_pool->release_many(dm.mounted_pages);
+                if (!st.ok() && first.ok()) first = st;
+            }
+            dm.mounted_pages.clear();
+        }
+        dm.pool = nullptr;
+        dm.scratch.qsa_uploaded = false;
+    }
+    active_mount_devices_.clear();
+    mounted_chunk_ids_.clear();
+    mounted_qsa_blocks_ = 0u;
+    mount_flag_.store(false, std::memory_order_release);
+    mounted_tokens_.store(0u, std::memory_order_release);
+    return first;
+}
+
+MuseKvBankRuntime::DeviceMountState*
+MuseKvBankRuntime::find_mount_by_device_locked(int device_id) noexcept {
+    if (device_id >= 0 && static_cast<std::size_t>(device_id) < kMaxDevices) {
+        return &devices_[static_cast<std::size_t>(device_id)];
+    }
+    if (!active_mount_devices_.empty()) {
+        const int d = active_mount_devices_.front();
+        if (d >= 0 && static_cast<std::size_t>(d) < kMaxDevices) {
+            return &devices_[static_cast<std::size_t>(d)];
+        }
+    }
+    return &devices_[0];
 }
 
 Status MuseKvBankRuntime::maybe_capture_prefill(
     const ::shelf::runtime::HostExecutionContext& ctx,
     int device_id,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t tp_rank,
+    std::uint32_t tp_size) {
     if (!capture_armed()) return Status::make_ok();
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!capture_armed_) return Status::make_ok();
     if (ctx.num_requests != 1u || ctx.actual_rows <= 1u ||
         ctx.row_sequence_slots == nullptr || ctx.model_state.block_table.block_tables == nullptr) {
         return Status::make_ok();
     }
-    if (ctx.model_state.kv_dtype != static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::ROTG4)) {
-        capture_armed_ = false;
-        capture_flag_.store(false, std::memory_order_release);
-        return Status::unsupported("kv_bank: only RotG4 KV capture is supported", __FILE__, __LINE__);
-    }
-    const auto& rkv = ctx.model_state.kv_rotg4;
-    if (rkv.num_attention_layers == 0u || rkv.page_tokens == 0u ||
-        rkv.k_bytes_per_page == 0u || rkv.v_bytes_per_page == 0u) {
-        return Status::invalid_state("kv_bank: invalid RotG4 KV view", __FILE__, __LINE__);
-    }
-    const std::uint32_t stride = ctx.model_state.block_table.block_table_stride;
-    if (capture_start_page_ >= stride ||
-        capture_num_pages_ == 0u ||
-        capture_start_page_ + capture_num_pages_ > stride) {
-        capture_armed_ = false;
-        capture_flag_.store(false, std::memory_order_release);
-        return Status::invalid_argument("kv_bank: capture page range exceeds stride", __FILE__, __LINE__);
+
+    const std::uint32_t eff_tp_size = (tp_size > 1u) ? tp_size : 1u;
+    const std::uint32_t eff_tp_rank = (eff_tp_size > 1u) ? tp_rank : 0u;
+
+    std::uint64_t local_gen = 0u;
+    std::uint32_t start_page = 0u;
+    std::uint32_t num_pages = 0u;
+    bool need_dev_tokens = false;
+    std::uint8_t* h_stage_kv = nullptr;
+    std::size_t h_stage_kv_bytes = 0u;
+    std::uint32_t* h_meta = nullptr;
+    std::uint32_t h_meta_cap = 0u;
+    std::int32_t* h_toks = nullptr;
+    std::uint32_t h_toks_cap = 0u;
+    std::int8_t* h_qsa_i8 = nullptr;
+    float* h_qsa_sc = nullptr;
+    std::uint32_t h_qsa_cap = 0u;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!capture_armed_) return Status::make_ok();
+        if (eff_tp_rank >= eff_tp_size) {
+            reset_capture_state_locked();
+            return Status::invalid_argument("kv_bank: invalid tp_rank for capture", __FILE__, __LINE__);
+        }
+        if (pending_capture_.tp_size != 0u) {
+            if (pending_capture_.tp_size != eff_tp_size) {
+                reset_capture_state_locked();
+                return Status::invalid_state("kv_bank: tp_size changed mid-capture", __FILE__, __LINE__);
+            }
+            if (eff_tp_rank < pending_capture_.ranks.size() &&
+                pending_capture_.ranks[eff_tp_rank].captured) {
+                return Status::make_ok();
+            }
+        }
+        if (ctx.model_state.kv_dtype != static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::ROTG4)) {
+            reset_capture_state_locked();
+            return Status::unsupported("kv_bank: only RotG4 KV capture is supported", __FILE__, __LINE__);
+        }
+        const auto& rkv_chk = ctx.model_state.kv_rotg4;
+        if (rkv_chk.num_attention_layers == 0u || rkv_chk.page_tokens == 0u ||
+            rkv_chk.k_bytes_per_page == 0u || rkv_chk.v_bytes_per_page == 0u) {
+            return Status::invalid_state("kv_bank: invalid RotG4 KV view", __FILE__, __LINE__);
+        }
+        const std::uint32_t stride_chk = ctx.model_state.block_table.block_table_stride;
+        if (capture_start_page_ >= stride_chk ||
+            capture_num_pages_ == 0u ||
+            capture_start_page_ + capture_num_pages_ > stride_chk) {
+            reset_capture_state_locked();
+            return Status::invalid_argument("kv_bank: capture page range exceeds stride", __FILE__, __LINE__);
+        }
+        local_gen = capture_generation_;
+        start_page = capture_start_page_;
+        num_pages = capture_num_pages_;
+        need_dev_tokens = capture_explicit_tokens_.empty();
+        if (device_id >= 0 && static_cast<std::size_t>(device_id) < kMaxDevices) {
+            const auto& sc = devices_[static_cast<std::size_t>(device_id)].scratch;
+            h_stage_kv = sc.h_stage_kv_pinned;
+            h_stage_kv_bytes = sc.h_stage_kv_bytes;
+            h_meta = sc.h_capture_meta_pinned;
+            h_meta_cap = sc.h_capture_meta_cap;
+            h_toks = sc.h_capture_tokens_pinned;
+            h_toks_cap = sc.h_capture_tokens_cap;
+            h_qsa_i8 = sc.h_stage_qsa_i8_pinned;
+            h_qsa_sc = sc.h_stage_qsa_sc_pinned;
+            h_qsa_cap = sc.h_stage_qsa_blocks_cap;
+        }
     }
 
-    if (hipStreamSynchronize(stream) != hipSuccess) {
-        return Status::hip_error("kv_bank capture sync", "hipStreamSynchronize failed", __FILE__, __LINE__);
+    auto abort_capture = [&](Status err) -> Status {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (capture_generation_ == local_gen) {
+            reset_capture_state_locked();
+        }
+        return err;
+    };
+
+    std::optional<::shelf::gpu::ScopedDevice> dev_scope;
+    if (device_id >= 0) {
+        auto sc = ::shelf::gpu::ScopedDevice::create(device_id);
+        if (!sc.ok()) return abort_capture(sc.status());
+        dev_scope.emplace(sc.release());
+    }
+
+    const auto& rkv = ctx.model_state.kv_rotg4;
+    const std::uint32_t stride = ctx.model_state.block_table.block_table_stride;
+
+    auto read_u32_d2h = [&](const std::uint32_t* dev_src, std::uint32_t count, std::uint32_t* host_dst) -> bool {
+        if (h_meta != nullptr && count <= h_meta_cap) {
+            if (hipMemcpyAsync(h_meta, dev_src, static_cast<std::size_t>(count) * sizeof(std::uint32_t),
+                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                return false;
+            }
+            std::memcpy(host_dst, h_meta, static_cast<std::size_t>(count) * sizeof(std::uint32_t));
+            return true;
+        }
+        if (hipStreamSynchronize(stream) != hipSuccess) return false;
+        return hipMemcpy(host_dst, dev_src, static_cast<std::size_t>(count) * sizeof(std::uint32_t),
+                         hipMemcpyDeviceToHost) == hipSuccess;
+    };
+
+    std::uint32_t first_pos = 0u;
+    bool have_first_pos = false;
+    if (ctx.row_positions != nullptr) {
+        if (!read_u32_d2h(ctx.row_positions, 1u, &first_pos)) {
+            return abort_capture(
+                Status::hip_error("kv_bank capture pos", "D2H failed", __FILE__, __LINE__));
+        }
+        have_first_pos = true;
+        const std::uint32_t cap_last_page_begin =
+            (start_page + num_pages - 1u) * rkv.page_tokens;
+        if (first_pos + ctx.actual_rows <= cap_last_page_begin) {
+            return Status::make_ok();
+        }
     }
 
     std::uint32_t slot = 0u;
-    if (hipMemcpy(&slot, ctx.row_sequence_slots, sizeof(slot), hipMemcpyDeviceToHost) != hipSuccess) {
-        return Status::hip_error("kv_bank capture slot", "hipMemcpy failed", __FILE__, __LINE__);
+    if (!read_u32_d2h(ctx.row_sequence_slots, 1u, &slot)) {
+        return abort_capture(
+            Status::hip_error("kv_bank capture slot", "D2H failed", __FILE__, __LINE__));
     }
     if (slot >= ctx.model_state.block_table.max_sequences) {
-        return Status::invalid_state("kv_bank: sequence slot out of range", __FILE__, __LINE__);
+        return abort_capture(
+            Status::invalid_state("kv_bank: sequence slot out of range", __FILE__, __LINE__));
     }
 
-    std::vector<std::uint32_t> src_pages(capture_num_pages_, 0u);
+    std::vector<std::uint32_t> src_pages(num_pages, 0u);
     const std::uint32_t* bt_row =
         ctx.model_state.block_table.block_tables + static_cast<std::size_t>(slot) * stride +
-        capture_start_page_;
-    if (hipMemcpy(src_pages.data(), bt_row,
-                  static_cast<std::size_t>(capture_num_pages_) * sizeof(std::uint32_t),
-                  hipMemcpyDeviceToHost) != hipSuccess) {
-        return Status::hip_error("kv_bank capture block_table", "hipMemcpy failed", __FILE__, __LINE__);
+        start_page;
+    if (!read_u32_d2h(bt_row, num_pages, src_pages.data())) {
+        return abort_capture(
+            Status::hip_error("kv_bank capture block_table", "D2H failed", __FILE__, __LINE__));
     }
 
-    MuseKvBankChunk chunk{};
-    chunk.chunk_id = next_chunk_id_++;
-    chunk.timestamp_unix = now_unix_seconds();
-    chunk.num_pages = capture_num_pages_;
-    chunk.page_tokens = rkv.page_tokens;
-    chunk.num_layers = rkv.num_attention_layers;
-    chunk.kv_heads = rkv.kv_heads;
-    chunk.head_dim = rkv.head_dim;
-    chunk.k_bytes_per_page = rkv.k_bytes_per_page;
-    chunk.v_bytes_per_page = rkv.v_bytes_per_page;
-    chunk.dtype = ::shelf::kernel::KVCacheDType::ROTG4;
-    chunk.rotg4_format = rkv.format;
-    chunk.role = capture_role_;
-    chunk.tag = capture_tag_;
-    chunk.entity_keys = capture_entity_keys_;
-
-    if (!capture_explicit_tokens_.empty()) {
-        chunk.token_ids = capture_explicit_tokens_;
-    } else if (ctx.external_input_count >= 1u && ctx.external_inputs[0] != nullptr &&
-               ctx.row_positions != nullptr) {
-        std::uint32_t first_pos = 0u;
-        if (hipMemcpy(&first_pos, ctx.row_positions, sizeof(first_pos), hipMemcpyDeviceToHost) == hipSuccess) {
-            const std::uint32_t cap_begin = capture_start_page_ * rkv.page_tokens;
-            const std::uint32_t cap_end = (capture_start_page_ + capture_num_pages_) * rkv.page_tokens;
-            const std::uint32_t batch_end = first_pos + ctx.actual_rows;
-            const std::uint32_t ov_begin = std::max(cap_begin, first_pos);
-            const std::uint32_t ov_end = std::min(cap_end, batch_end);
-            if (ov_end > ov_begin) {
-                const std::uint32_t cnt = ov_end - ov_begin;
-                const std::uint32_t off = ov_begin - first_pos;
-                chunk.token_ids.resize(cnt);
-                const auto* dev_toks = static_cast<const std::int32_t*>(ctx.external_inputs[0]) + off;
-                if (hipMemcpy(chunk.token_ids.data(), dev_toks,
-                              static_cast<std::size_t>(cnt) * sizeof(std::int32_t),
-                              hipMemcpyDeviceToHost) != hipSuccess) {
-                    chunk.token_ids.clear();
-                }
-            }
-        }
-    }
+    PendingRankCapture rc{};
+    rc.captured = true;
+    rc.num_pages = num_pages;
+    rc.page_tokens = rkv.page_tokens;
+    rc.num_layers = rkv.num_attention_layers;
+    rc.kv_heads = rkv.kv_heads;
+    rc.head_dim = rkv.head_dim;
+    rc.k_bytes_per_page = rkv.k_bytes_per_page;
+    rc.v_bytes_per_page = rkv.v_bytes_per_page;
+    rc.rotg4_format = rkv.format;
 
     const std::size_t k_layer_stride = static_cast<std::size_t>(rkv.k_bytes_per_layer);
     const std::size_t v_layer_stride = static_cast<std::size_t>(rkv.v_bytes_per_layer);
@@ -1377,16 +1778,37 @@ Status MuseKvBankRuntime::maybe_capture_prefill(
     const std::size_t v_host_layer_stride =
         static_cast<std::size_t>(rkv.host_num_pages) * rkv.v_bytes_per_page;
 
-    chunk.k_bytes.resize(static_cast<std::size_t>(chunk.num_layers) * chunk.num_pages * chunk.k_bytes_per_page);
-    chunk.v_bytes.resize(static_cast<std::size_t>(chunk.num_layers) * chunk.num_pages * chunk.v_bytes_per_page);
+    rc.k_bytes.resize(static_cast<std::size_t>(rc.num_layers) * rc.num_pages * rc.k_bytes_per_page);
+    rc.v_bytes.resize(static_cast<std::size_t>(rc.num_layers) * rc.num_pages * rc.v_bytes_per_page);
 
-    for (std::uint32_t l = 0u; l < chunk.num_layers; ++l) {
-        for (std::uint32_t p = 0u; p < chunk.num_pages; ++p) {
+    struct StageCopyOp {
+        std::uint8_t* dst;
+        std::size_t off;
+        std::size_t len;
+    };
+    const std::size_t pair_bytes =
+        static_cast<std::size_t>(rc.k_bytes_per_page) + rc.v_bytes_per_page;
+    const bool use_pinned_kv_d2h = (h_stage_kv != nullptr && h_stage_kv_bytes >= pair_bytes);
+    std::vector<StageCopyOp> pending_ops;
+    std::size_t stage_used = 0u;
+
+    auto flush_d2h_stage = [&]() -> bool {
+        if (pending_ops.empty()) return true;
+        if (hipStreamSynchronize(stream) != hipSuccess) return false;
+        for (const auto& op : pending_ops) {
+            std::memcpy(op.dst, h_stage_kv + op.off, op.len);
+        }
+        pending_ops.clear();
+        stage_used = 0u;
+        return true;
+    };
+
+    for (std::uint32_t l = 0u; l < rc.num_layers; ++l) {
+        for (std::uint32_t p = 0u; p < rc.num_pages; ++p) {
             const std::uint32_t phys = src_pages[p];
             if (phys >= rkv.num_pages) {
-                capture_armed_ = false;
-                capture_flag_.store(false, std::memory_order_release);
-                return Status::invalid_state("kv_bank: captured page out of range", __FILE__, __LINE__);
+                return abort_capture(
+                    Status::invalid_state("kv_bank: captured page out of range", __FILE__, __LINE__));
             }
             const bool is_host = (rkv.k_host_pool != nullptr && rkv.v_host_pool != nullptr &&
                                   phys >= rkv.vram_num_pages);
@@ -1401,46 +1823,231 @@ Status MuseKvBankRuntime::maybe_capture_prefill(
                    static_cast<std::size_t>(lp) * rkv.v_bytes_per_page)
                 : (rkv.v_pool + static_cast<std::size_t>(l) * v_layer_stride +
                    static_cast<std::size_t>(lp) * rkv.v_bytes_per_page);
-            std::uint8_t* dst_k = chunk.k_bytes.data() +
-                (static_cast<std::size_t>(l) * chunk.num_pages + p) * chunk.k_bytes_per_page;
-            std::uint8_t* dst_v = chunk.v_bytes.data() +
-                (static_cast<std::size_t>(l) * chunk.num_pages + p) * chunk.v_bytes_per_page;
-            if (hipMemcpy(dst_k, src_k, chunk.k_bytes_per_page, hipMemcpyDeviceToHost) != hipSuccess ||
-                hipMemcpy(dst_v, src_v, chunk.v_bytes_per_page, hipMemcpyDeviceToHost) != hipSuccess) {
-                return Status::hip_error("kv_bank capture page D2H", "hipMemcpy failed", __FILE__, __LINE__);
+            std::uint8_t* dst_k = rc.k_bytes.data() +
+                (static_cast<std::size_t>(l) * rc.num_pages + p) * rc.k_bytes_per_page;
+            std::uint8_t* dst_v = rc.v_bytes.data() +
+                (static_cast<std::size_t>(l) * rc.num_pages + p) * rc.v_bytes_per_page;
+            if (use_pinned_kv_d2h) {
+                if (stage_used + pair_bytes > h_stage_kv_bytes) {
+                    if (!flush_d2h_stage()) {
+                        return abort_capture(
+                            Status::hip_error("kv_bank capture stage sync", "hipStreamSynchronize failed", __FILE__, __LINE__));
+                    }
+                }
+                const std::size_t off_k = stage_used;
+                const std::size_t off_v = stage_used + rc.k_bytes_per_page;
+                stage_used += pair_bytes;
+                if (hipMemcpyAsync(h_stage_kv + off_k, src_k, rc.k_bytes_per_page, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipMemcpyAsync(h_stage_kv + off_v, src_v, rc.v_bytes_per_page, hipMemcpyDeviceToHost, stream) != hipSuccess) {
+                    return abort_capture(
+                        Status::hip_error("kv_bank capture page D2H", "hipMemcpyAsync failed", __FILE__, __LINE__));
+                }
+                pending_ops.push_back(StageCopyOp{dst_k, off_k, rc.k_bytes_per_page});
+                pending_ops.push_back(StageCopyOp{dst_v, off_v, rc.v_bytes_per_page});
+            } else {
+                if (hipMemcpy(dst_k, src_k, rc.k_bytes_per_page, hipMemcpyDeviceToHost) != hipSuccess ||
+                    hipMemcpy(dst_v, src_v, rc.v_bytes_per_page, hipMemcpyDeviceToHost) != hipSuccess) {
+                    return abort_capture(
+                        Status::hip_error("kv_bank capture page D2H", "hipMemcpy failed", __FILE__, __LINE__));
+                }
+            }
+        }
+    }
+    if (use_pinned_kv_d2h && !flush_d2h_stage()) {
+        return abort_capture(
+            Status::hip_error("kv_bank capture stage sync", "hipStreamSynchronize failed", __FILE__, __LINE__));
+    }
+
+    std::vector<std::int32_t> captured_tokens;
+    bool captured_tokens_ok = false;
+    bool captured_qsa_ok = false;
+    std::vector<std::int8_t> captured_qsa_i8;
+    std::vector<float> captured_qsa_sc;
+
+    if (eff_tp_rank == 0u) {
+        if (need_dev_tokens && have_first_pos &&
+            ctx.external_input_count >= 1u && ctx.external_inputs[0] != nullptr) {
+            const std::uint32_t cap_begin = start_page * rkv.page_tokens;
+            const std::uint32_t cap_end = (start_page + num_pages) * rkv.page_tokens;
+            const std::uint32_t batch_end = first_pos + ctx.actual_rows;
+            const std::uint32_t ov_begin = std::max(cap_begin, first_pos);
+            const std::uint32_t ov_end = std::min(cap_end, batch_end);
+            if (ov_end > ov_begin) {
+                const std::uint32_t cnt = ov_end - ov_begin;
+                const std::uint32_t off = ov_begin - first_pos;
+                captured_tokens.resize(cnt);
+                const auto* dev_toks = static_cast<const std::int32_t*>(ctx.external_inputs[0]) + off;
+                const std::size_t tok_bytes = static_cast<std::size_t>(cnt) * sizeof(std::int32_t);
+                if (h_toks != nullptr && cnt <= h_toks_cap) {
+                    if (hipMemcpyAsync(h_toks, dev_toks, tok_bytes, hipMemcpyDeviceToHost, stream) == hipSuccess &&
+                        hipStreamSynchronize(stream) == hipSuccess) {
+                        std::memcpy(captured_tokens.data(), h_toks, tok_bytes);
+                        captured_tokens_ok = true;
+                    } else {
+                        captured_tokens.clear();
+                    }
+                } else if (hipMemcpy(captured_tokens.data(), dev_toks, tok_bytes, hipMemcpyDeviceToHost) == hipSuccess) {
+                    captured_tokens_ok = true;
+                } else {
+                    captured_tokens.clear();
+                }
+            }
+        }
+
+        if (global_muse_qsa_sidecar().fast_active()) {
+            const MuseQsaDeviceView qv = global_muse_qsa_sidecar().device_view(device_id);
+            const std::uint32_t blk_start = start_page * 4u;
+            const std::uint32_t blk_count = num_pages * 4u;
+            if (qv.k_cache_i8 != nullptr && qv.k_cache_scale != nullptr &&
+                slot < qv.max_sequences && blk_start + blk_count <= qv.max_blocks) {
+                captured_qsa_i8.resize(
+                    static_cast<std::size_t>(kMuseQsaGlobalLayers) * blk_count * kMuseQsaHeadDim);
+                captured_qsa_sc.resize(
+                    static_cast<std::size_t>(kMuseQsaGlobalLayers) * blk_count);
+                const bool use_pinned_qsa =
+                    (h_qsa_i8 != nullptr && h_qsa_sc != nullptr && blk_count <= h_qsa_cap);
+                for (std::uint32_t gl = 0u; gl < kMuseQsaGlobalLayers; ++gl) {
+                    const std::size_t src_base =
+                        (static_cast<std::size_t>(slot) * kMuseQsaGlobalLayers + gl) * qv.max_blocks +
+                        blk_start;
+                    const std::size_t dst_base = static_cast<std::size_t>(gl) * blk_count;
+                    const std::size_t i8_b = static_cast<std::size_t>(blk_count) * kMuseQsaHeadDim * sizeof(std::int8_t);
+                    const std::size_t sc_b = static_cast<std::size_t>(blk_count) * sizeof(float);
+                    if (use_pinned_qsa) {
+                        if (hipMemcpyAsync(h_qsa_i8 + dst_base * kMuseQsaHeadDim,
+                                           qv.k_cache_i8 + src_base * kMuseQsaHeadDim,
+                                           i8_b, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                            hipMemcpyAsync(h_qsa_sc + dst_base,
+                                           qv.k_cache_scale + src_base,
+                                           sc_b, hipMemcpyDeviceToHost, stream) != hipSuccess) {
+                            return abort_capture(
+                                Status::hip_error("kv_bank capture QSA D2H", "hipMemcpyAsync failed", __FILE__, __LINE__));
+                        }
+                    } else {
+                        if (hipMemcpy(captured_qsa_i8.data() + dst_base * kMuseQsaHeadDim,
+                                      qv.k_cache_i8 + src_base * kMuseQsaHeadDim,
+                                      i8_b, hipMemcpyDeviceToHost) != hipSuccess ||
+                            hipMemcpy(captured_qsa_sc.data() + dst_base,
+                                      qv.k_cache_scale + src_base,
+                                      sc_b, hipMemcpyDeviceToHost) != hipSuccess) {
+                            return abort_capture(
+                                Status::hip_error("kv_bank capture QSA D2H", "hipMemcpy failed", __FILE__, __LINE__));
+                        }
+                    }
+                }
+                if (use_pinned_qsa) {
+                    if (hipStreamSynchronize(stream) != hipSuccess) {
+                        return abort_capture(
+                            Status::hip_error("kv_bank capture QSA sync", "hipStreamSynchronize failed", __FILE__, __LINE__));
+                    }
+                    std::memcpy(captured_qsa_i8.data(), h_qsa_i8, captured_qsa_i8.size());
+                    std::memcpy(captured_qsa_sc.data(), h_qsa_sc, captured_qsa_sc.size() * sizeof(float));
+                }
+                captured_qsa_ok = true;
             }
         }
     }
 
-    if (global_muse_qsa_sidecar().fast_active()) {
-        const MuseQsaDeviceView qv = global_muse_qsa_sidecar().device_view(device_id);
-        const std::uint32_t blk_start = capture_start_page_ * 4u;
-        const std::uint32_t blk_count = capture_num_pages_ * 4u;
-        if (qv.k_cache_i8 != nullptr && qv.k_cache_scale != nullptr &&
-            slot < qv.max_sequences && blk_start + blk_count <= qv.max_blocks) {
-            chunk.has_qsa = true;
-            chunk.qsa_k_i8.resize(
-                static_cast<std::size_t>(kMuseQsaGlobalLayers) * blk_count * kMuseQsaHeadDim);
-            chunk.qsa_k_scale.resize(
-                static_cast<std::size_t>(kMuseQsaGlobalLayers) * blk_count);
-            for (std::uint32_t gl = 0u; gl < kMuseQsaGlobalLayers; ++gl) {
-                const std::size_t src_base =
-                    (static_cast<std::size_t>(slot) * kMuseQsaGlobalLayers + gl) * qv.max_blocks +
-                    blk_start;
-                const std::size_t dst_base = static_cast<std::size_t>(gl) * blk_count;
-                if (hipMemcpy(chunk.qsa_k_i8.data() + dst_base * kMuseQsaHeadDim,
-                              qv.k_cache_i8 + src_base * kMuseQsaHeadDim,
-                              static_cast<std::size_t>(blk_count) * kMuseQsaHeadDim * sizeof(std::int8_t),
-                              hipMemcpyDeviceToHost) != hipSuccess ||
-                    hipMemcpy(chunk.qsa_k_scale.data() + dst_base,
-                              qv.k_cache_scale + src_base,
-                              static_cast<std::size_t>(blk_count) * sizeof(float),
-                              hipMemcpyDeviceToHost) != hipSuccess) {
-                    return Status::hip_error("kv_bank capture QSA D2H", "hipMemcpy failed", __FILE__, __LINE__);
-                }
-            }
-            compute_qsa_centroid(chunk);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!capture_armed_ || capture_generation_ != local_gen) {
+        return Status::make_ok();
+    }
+    if (pending_capture_.tp_size == 0u) {
+        pending_capture_.tp_size = eff_tp_size;
+        pending_capture_.ranks.resize(eff_tp_size);
+    } else if (pending_capture_.tp_size != eff_tp_size) {
+        reset_capture_state_locked();
+        return Status::invalid_state("kv_bank: tp_size mismatch during capture commit", __FILE__, __LINE__);
+    }
+    if (pending_capture_.ranks[eff_tp_rank].captured) {
+        return Status::make_ok();
+    }
+    pending_capture_.ranks[eff_tp_rank] = std::move(rc);
+    pending_capture_.captured_count += 1u;
+    if (eff_tp_rank == 0u) {
+        if (captured_tokens_ok) {
+            pending_capture_.has_tokens = true;
+            pending_capture_.token_ids = std::move(captured_tokens);
         }
+        if (captured_qsa_ok) {
+            pending_capture_.has_qsa = true;
+            pending_capture_.qsa_k_i8 = std::move(captured_qsa_i8);
+            pending_capture_.qsa_k_scale = std::move(captured_qsa_sc);
+        }
+    }
+    if (pending_capture_.captured_count < eff_tp_size) {
+        return Status::make_ok();
+    }
+
+    const auto& r0 = pending_capture_.ranks[0];
+    std::vector<const std::vector<std::uint8_t>*> k_ptrs;
+    std::vector<const std::vector<std::uint8_t>*> v_ptrs;
+    k_ptrs.reserve(eff_tp_size);
+    v_ptrs.reserve(eff_tp_size);
+    for (std::uint32_t r = 0u; r < eff_tp_size; ++r) {
+        const auto& rk = pending_capture_.ranks[r];
+        if (!rk.captured ||
+            rk.num_pages != r0.num_pages ||
+            rk.page_tokens != r0.page_tokens ||
+            rk.num_layers != r0.num_layers ||
+            rk.kv_heads != r0.kv_heads ||
+            rk.head_dim != r0.head_dim ||
+            rk.k_bytes_per_page != r0.k_bytes_per_page ||
+            rk.v_bytes_per_page != r0.v_bytes_per_page ||
+            rk.rotg4_format.k_bits != r0.rotg4_format.k_bits ||
+            rk.rotg4_format.v_bits != r0.rotg4_format.v_bits) {
+            reset_capture_state_locked();
+            return Status::invalid_state("kv_bank: rank capture layout mismatch", __FILE__, __LINE__);
+        }
+        k_ptrs.push_back(&rk.k_bytes);
+        v_ptrs.push_back(&rk.v_bytes);
+    }
+
+    MuseKvBankChunk chunk{};
+    chunk.chunk_id = next_chunk_id_++;
+    chunk.timestamp_unix = now_unix_seconds();
+    chunk.num_pages = r0.num_pages;
+    chunk.page_tokens = r0.page_tokens;
+    chunk.num_layers = r0.num_layers;
+    chunk.kv_heads = r0.kv_heads * eff_tp_size;
+    chunk.head_dim = r0.head_dim;
+    chunk.k_bytes_per_page = r0.k_bytes_per_page * eff_tp_size;
+    chunk.v_bytes_per_page = r0.v_bytes_per_page * eff_tp_size;
+    chunk.dtype = ::shelf::kernel::KVCacheDType::ROTG4;
+    chunk.rotg4_format = r0.rotg4_format;
+    chunk.role = capture_role_;
+    chunk.tag = capture_tag_;
+    chunk.entity_keys = capture_entity_keys_;
+
+    if (eff_tp_size == 1u) {
+        chunk.k_bytes = std::move(pending_capture_.ranks[0].k_bytes);
+        chunk.v_bytes = std::move(pending_capture_.ranks[0].v_bytes);
+    } else {
+        const Status mk = kv_bank_merge_rank_kv_bytes(
+            k_ptrs, r0.num_layers, r0.num_pages, r0.page_tokens, r0.k_bytes_per_page, chunk.k_bytes);
+        if (!mk.ok()) {
+            reset_capture_state_locked();
+            return mk;
+        }
+        const Status mv = kv_bank_merge_rank_kv_bytes(
+            v_ptrs, r0.num_layers, r0.num_pages, r0.page_tokens, r0.v_bytes_per_page, chunk.v_bytes);
+        if (!mv.ok()) {
+            reset_capture_state_locked();
+            return mv;
+        }
+    }
+
+    if (!capture_explicit_tokens_.empty()) {
+        chunk.token_ids = capture_explicit_tokens_;
+    } else if (pending_capture_.has_tokens) {
+        chunk.token_ids = std::move(pending_capture_.token_ids);
+    }
+
+    if (pending_capture_.has_qsa) {
+        chunk.has_qsa = true;
+        chunk.qsa_k_i8 = std::move(pending_capture_.qsa_k_i8);
+        chunk.qsa_k_scale = std::move(pending_capture_.qsa_k_scale);
+        compute_qsa_centroid(chunk);
     }
 
     if (!capture_append_) {
@@ -1457,42 +2064,59 @@ Status MuseKvBankRuntime::maybe_capture_prefill(
     captures_completed_ += 1u;
     chunks_.push_back(std::move(chunk));
     index_dirty_ = true;
-    capture_armed_ = false;
-    capture_tag_.clear();
-    capture_entity_keys_.clear();
-    capture_explicit_tokens_.clear();
-    capture_role_ = MuseKvBankRole::User;
-    capture_auto_tombstone_require_key_match_ = false;
-    capture_flag_.store(false, std::memory_order_release);
+    reset_capture_state_locked();
     return Status::make_ok();
 }
 
-Status MuseKvBankRuntime::mount_selected_locked(
-    ::shelf::state::PagedKVPool& kv_pool,
-    int device_id,
-    hipStream_t stream,
-    const std::vector<const MuseKvBankChunk*>& selected) {
+Status MuseKvBankRuntime::mount_selected_ranks_locked(
+    const std::vector<MuseKvBankMountTarget>& targets,
+    const std::vector<const MuseKvBankChunk*>& selected,
+    std::uint32_t prealloc_max_sequences,
+    std::uint32_t prealloc_block_table_stride,
+    std::uint32_t prealloc_max_batch_rows) {
+    if (targets.empty()) {
+        return Status::invalid_argument("kv_bank: empty mount targets", __FILE__, __LINE__);
+    }
+    for (const auto& t : targets) {
+        if (t.kv_pool == nullptr || t.tp_size == 0u || t.tp_rank >= t.tp_size ||
+            t.device_id < 0 || static_cast<std::size_t>(t.device_id) >= kMaxDevices) {
+            return Status::invalid_argument("kv_bank: invalid mount target", __FILE__, __LINE__);
+        }
+    }
+
     std::vector<std::uint64_t> want_ids;
     want_ids.reserve(selected.size());
     for (const auto* c : selected) {
         if (c != nullptr) want_ids.push_back(c->chunk_id);
     }
-    if (mounted_pool_ == &kv_pool && mounted_device_ == device_id &&
-        mounted_chunk_ids_ == want_ids &&
-        (!want_ids.empty() || mounted_pages_.empty())) {
+
+    bool same_targets = (active_mount_devices_.size() == targets.size());
+    bool all_pages_empty = true;
+    bool all_pages_nonempty = !active_mount_devices_.empty();
+    if (same_targets) {
+        for (std::size_t i = 0u; i < targets.size(); ++i) {
+            const auto& t = targets[i];
+            if (active_mount_devices_[i] != t.device_id) {
+                same_targets = false;
+                break;
+            }
+            const auto& dm = devices_[static_cast<std::size_t>(t.device_id)];
+            if (dm.pool != t.kv_pool || dm.device_id != t.device_id ||
+                dm.tp_rank != t.tp_rank || dm.tp_size != t.tp_size) {
+                same_targets = false;
+                break;
+            }
+            if (!dm.mounted_pages.empty()) all_pages_empty = false;
+            else all_pages_nonempty = false;
+        }
+    }
+    if (same_targets && mounted_chunk_ids_ == want_ids &&
+        ((want_ids.empty() && all_pages_empty) || (!want_ids.empty() && all_pages_nonempty))) {
         return Status::make_ok();
     }
 
-    if (!mounted_pages_.empty()) {
-        auto* prev_pool = (mounted_pool_ != nullptr) ? mounted_pool_ : &kv_pool;
-        const Status ust = prev_pool->release_many(mounted_pages_);
-        mounted_pages_.clear();
-        mounted_chunk_ids_.clear();
-        mounted_pool_ = nullptr;
-        mount_flag_.store(false, std::memory_order_release);
-        mounted_tokens_.store(0u, std::memory_order_release);
-        if (!ust.ok()) return ust;
-    }
+    const Status ust = unmount_all_locked(nullptr);
+    if (!ust.ok()) return ust;
 
     std::uint32_t total_pages = 0u;
     bool all_have_qsa = !selected.empty();
@@ -1505,161 +2129,252 @@ Status MuseKvBankRuntime::mount_selected_locked(
     }
     if (total_pages == 0u || first_live == nullptr) {
         mounted_qsa_blocks_ = 0u;
-        scratch_.qsa_uploaded = false;
         mounted_chunk_ids_.clear();
         return Status::make_ok();
     }
 
-    if (kv_pool.dtype() != ::shelf::kernel::KVCacheDType::ROTG4 ||
-        kv_pool.num_attention_layers() != first_live->num_layers ||
-        kv_pool.page_tokens() != first_live->page_tokens) {
-        return Status::invalid_argument("kv_bank: mount pool layout mismatch", __FILE__, __LINE__);
-    }
-    if (device_id >= 0 && hipSetDevice(device_id) != hipSuccess) {
-        return Status::hip_error("kv_bank mount hipSetDevice", "failed", __FILE__, __LINE__);
-    }
-
-    std::vector<::shelf::state::PageId> alloc_pages;
-    alloc_pages.reserve(total_pages);
-    for (std::uint32_t i = 0u; i < total_pages; ++i) {
-        auto res = kv_pool.allocate();
-        if (!res.ok()) {
-            (void)kv_pool.release_many(alloc_pages);
-            return res.status();
+    for (const auto& t : targets) {
+        const auto& pool = *t.kv_pool;
+        if (pool.dtype() != ::shelf::kernel::KVCacheDType::ROTG4 ||
+            pool.num_attention_layers() != first_live->num_layers ||
+            pool.page_tokens() != first_live->page_tokens) {
+            return Status::invalid_argument("kv_bank: mount pool layout mismatch", __FILE__, __LINE__);
         }
-        alloc_pages.push_back(res.value());
+        const auto rkv = ::shelf::state::make_paged_kv_rotg4_view(pool);
+        for (const auto* cp : selected) {
+            if (cp == nullptr || cp->tombstone || cp->num_pages == 0u) continue;
+            const auto& c = *cp;
+            if (c.num_layers != pool.num_attention_layers() ||
+                c.page_tokens != pool.page_tokens() ||
+                c.head_dim != rkv.head_dim ||
+                c.kv_heads != rkv.kv_heads * t.tp_size ||
+                c.k_bytes_per_page != rkv.k_bytes_per_page * t.tp_size ||
+                c.v_bytes_per_page != rkv.v_bytes_per_page * t.tp_size ||
+                c.rotg4_format.k_bits != rkv.format.k_bits ||
+                c.rotg4_format.v_bits != rkv.format.v_bits) {
+                return Status::invalid_argument("kv_bank: chunk layout incompatible with rank KV pool", __FILE__, __LINE__);
+            }
+            const std::size_t need_k =
+                static_cast<std::size_t>(c.num_layers) * c.num_pages * c.k_bytes_per_page;
+            const std::size_t need_v =
+                static_cast<std::size_t>(c.num_layers) * c.num_pages * c.v_bytes_per_page;
+            if (c.k_bytes.size() < need_k || c.v_bytes.size() < need_v) {
+                return Status::invalid_argument("kv_bank: truncated chunk KV payload", __FILE__, __LINE__);
+            }
+        }
     }
 
-    const auto rkv = ::shelf::state::make_paged_kv_rotg4_view(kv_pool);
-    const std::size_t k_layer_stride = static_cast<std::size_t>(rkv.k_bytes_per_layer);
-    const std::size_t v_layer_stride = static_cast<std::size_t>(rkv.v_bytes_per_layer);
-    const std::size_t k_host_layer_stride =
-        static_cast<std::size_t>(rkv.host_num_pages) * rkv.k_bytes_per_page;
-    const std::size_t v_host_layer_stride =
-        static_cast<std::size_t>(rkv.host_num_pages) * rkv.v_bytes_per_page;
+    const std::uint32_t total_qsa_blocks = all_have_qsa ? (total_pages * 4u) : 0u;
+    const std::uint32_t pre_seq = std::max<std::uint32_t>(1u, prealloc_max_sequences);
+    const std::uint32_t pre_rows = std::max<std::uint32_t>(prealloc_max_batch_rows, 8192u);
+    for (const auto& t : targets) {
+        const std::uint32_t base_stride = prealloc_block_table_stride > 0u
+            ? prealloc_block_table_stride
+            : (std::max<std::uint32_t>(t.kv_pool->num_pages(), 8192u) + kKvBankPreallocMaxPages);
+        const std::uint32_t extra_pages =
+            (total_pages > kKvBankPreallocMaxPages) ? (total_pages - kKvBankPreallocMaxPages) : 0u;
+        const std::uint32_t need_stride = std::max<std::uint32_t>(base_stride + extra_pages, total_pages);
+        const Status est = ensure_device_scratch_locked(
+            t.device_id, total_pages, total_qsa_blocks, pre_seq, need_stride, pre_rows);
+        if (!est.ok()) return est;
+    }
 
-    std::uint32_t page_cursor = 0u;
-    for (const auto* cp : selected) {
-        if (cp == nullptr || cp->tombstone || cp->num_pages == 0u) continue;
-        const auto& c = *cp;
-        for (std::uint32_t p = 0u; p < c.num_pages; ++p) {
-            const std::uint32_t dst_page = alloc_pages[page_cursor + p];
-            const Status cst = kv_pool.clear_sink_device_if_dirty(dst_page, stream);
-            if (!cst.ok()) {
-                (void)kv_pool.release_many(alloc_pages);
-                return cst;
+    std::vector<std::vector<::shelf::state::PageId>> alloc_per_target(targets.size());
+    auto rollback_all = [&]() noexcept {
+        for (std::size_t ti = 0u; ti < targets.size(); ++ti) {
+            if (!alloc_per_target[ti].empty()) {
+                (void)targets[ti].kv_pool->release_many(alloc_per_target[ti]);
+                alloc_per_target[ti].clear();
             }
-            const bool is_host = (rkv.k_host_pool != nullptr && rkv.v_host_pool != nullptr &&
-                                  dst_page >= rkv.vram_num_pages);
-            const std::uint32_t lp = is_host ? (dst_page - rkv.vram_num_pages) : dst_page;
-            for (std::uint32_t l = 0u; l < c.num_layers; ++l) {
-                std::uint8_t* dst_k = is_host
-                    ? (rkv.k_host_pool + static_cast<std::size_t>(l) * k_host_layer_stride +
-                       static_cast<std::size_t>(lp) * rkv.k_bytes_per_page)
-                    : (rkv.k_pool + static_cast<std::size_t>(l) * k_layer_stride +
-                       static_cast<std::size_t>(lp) * rkv.k_bytes_per_page);
-                std::uint8_t* dst_v = is_host
-                    ? (rkv.v_host_pool + static_cast<std::size_t>(l) * v_host_layer_stride +
-                       static_cast<std::size_t>(lp) * rkv.v_bytes_per_page)
-                    : (rkv.v_pool + static_cast<std::size_t>(l) * v_layer_stride +
-                       static_cast<std::size_t>(lp) * rkv.v_bytes_per_page);
-                const std::uint8_t* src_k = c.k_bytes.data() +
-                    (static_cast<std::size_t>(l) * c.num_pages + p) * c.k_bytes_per_page;
-                const std::uint8_t* src_v = c.v_bytes.data() +
-                    (static_cast<std::size_t>(l) * c.num_pages + p) * c.v_bytes_per_page;
-                if (hipMemcpyAsync(dst_k, src_k, c.k_bytes_per_page, hipMemcpyHostToDevice, stream) != hipSuccess ||
-                    hipMemcpyAsync(dst_v, src_v, c.v_bytes_per_page, hipMemcpyHostToDevice, stream) != hipSuccess) {
-                    (void)kv_pool.release_many(alloc_pages);
-                    return Status::hip_error("kv_bank mount page H2D", "hipMemcpyAsync failed", __FILE__, __LINE__);
+        }
+    };
+
+    for (std::size_t ti = 0u; ti < targets.size(); ++ti) {
+        alloc_per_target[ti].reserve(total_pages);
+        for (std::uint32_t i = 0u; i < total_pages; ++i) {
+            auto res = targets[ti].kv_pool->allocate();
+            if (!res.ok()) {
+                rollback_all();
+                return res.status();
+            }
+            alloc_per_target[ti].push_back(res.value());
+        }
+    }
+
+    for (std::size_t ti = 0u; ti < targets.size(); ++ti) {
+        const auto& t = targets[ti];
+        auto& dm = devices_[static_cast<std::size_t>(t.device_id)];
+        dm.pool = t.kv_pool;
+        dm.device_id = t.device_id;
+        dm.tp_rank = t.tp_rank;
+        dm.tp_size = t.tp_size;
+        auto& kv_pool = *t.kv_pool;
+        auto& alloc_pages = alloc_per_target[ti];
+        auto& sc = dm.scratch;
+
+        auto dev_scope = ::shelf::gpu::ScopedDevice::create(t.device_id);
+        if (!dev_scope.ok()) {
+            rollback_all();
+            return dev_scope.status();
+        }
+
+        const auto rkv = ::shelf::state::make_paged_kv_rotg4_view(kv_pool);
+        const std::size_t k_layer_stride = static_cast<std::size_t>(rkv.k_bytes_per_layer);
+        const std::size_t v_layer_stride = static_cast<std::size_t>(rkv.v_bytes_per_layer);
+        const std::size_t k_host_layer_stride =
+            static_cast<std::size_t>(rkv.host_num_pages) * rkv.k_bytes_per_page;
+        const std::size_t v_host_layer_stride =
+            static_cast<std::size_t>(rkv.host_num_pages) * rkv.v_bytes_per_page;
+        const std::size_t pair_bytes =
+            static_cast<std::size_t>(rkv.k_bytes_per_page) + rkv.v_bytes_per_page;
+        std::size_t stage_used = 0u;
+
+        std::uint32_t page_cursor = 0u;
+        for (const auto* cp : selected) {
+            if (cp == nullptr || cp->tombstone || cp->num_pages == 0u) continue;
+            const auto& c = *cp;
+            for (std::uint32_t p = 0u; p < c.num_pages; ++p) {
+                const std::uint32_t global_p = page_cursor + p;
+                const std::uint32_t dst_page = alloc_pages[global_p];
+                const Status cst = kv_pool.clear_sink_device_if_dirty(dst_page, t.stream);
+                if (!cst.ok()) {
+                    rollback_all();
+                    return cst;
+                }
+                const bool is_host = (rkv.k_host_pool != nullptr && rkv.v_host_pool != nullptr &&
+                                      dst_page >= rkv.vram_num_pages);
+                const std::uint32_t lp = is_host ? (dst_page - rkv.vram_num_pages) : dst_page;
+                for (std::uint32_t l = 0u; l < c.num_layers; ++l) {
+                    std::uint8_t* dst_k = is_host
+                        ? (rkv.k_host_pool + static_cast<std::size_t>(l) * k_host_layer_stride +
+                           static_cast<std::size_t>(lp) * rkv.k_bytes_per_page)
+                        : (rkv.k_pool + static_cast<std::size_t>(l) * k_layer_stride +
+                           static_cast<std::size_t>(lp) * rkv.k_bytes_per_page);
+                    std::uint8_t* dst_v = is_host
+                        ? (rkv.v_host_pool + static_cast<std::size_t>(l) * v_host_layer_stride +
+                           static_cast<std::size_t>(lp) * rkv.v_bytes_per_page)
+                        : (rkv.v_pool + static_cast<std::size_t>(l) * v_layer_stride +
+                           static_cast<std::size_t>(lp) * rkv.v_bytes_per_page);
+                    const std::uint8_t* full_k = c.k_bytes.data() +
+                        (static_cast<std::size_t>(l) * c.num_pages + p) * c.k_bytes_per_page;
+                    const std::uint8_t* full_v = c.v_bytes.data() +
+                        (static_cast<std::size_t>(l) * c.num_pages + p) * c.v_bytes_per_page;
+                    if (stage_used + pair_bytes > sc.h_stage_kv_bytes) {
+                        if (hipStreamSynchronize(t.stream) != hipSuccess) {
+                            rollback_all();
+                            return Status::hip_error("kv_bank mount stage sync", "hipStreamSynchronize failed", __FILE__, __LINE__);
+                        }
+                        stage_used = 0u;
+                    }
+                    std::uint8_t* sk = sc.h_stage_kv_pinned + stage_used;
+                    std::uint8_t* sv = sk + rkv.k_bytes_per_page;
+                    stage_used += pair_bytes;
+                    if (t.tp_size > 1u) {
+                        const Status stk = kv_bank_slice_rank_kv_page(
+                            full_k, c.page_tokens, c.k_bytes_per_page, t.tp_rank, t.tp_size, sk);
+                        if (!stk.ok()) {
+                            rollback_all();
+                            return stk;
+                        }
+                        const Status stv = kv_bank_slice_rank_kv_page(
+                            full_v, c.page_tokens, c.v_bytes_per_page, t.tp_rank, t.tp_size, sv);
+                        if (!stv.ok()) {
+                            rollback_all();
+                            return stv;
+                        }
+                    } else {
+                        std::memcpy(sk, full_k, rkv.k_bytes_per_page);
+                        std::memcpy(sv, full_v, rkv.v_bytes_per_page);
+                    }
+                    if (hipMemcpyAsync(dst_k, sk, rkv.k_bytes_per_page, hipMemcpyHostToDevice, t.stream) != hipSuccess ||
+                        hipMemcpyAsync(dst_v, sv, rkv.v_bytes_per_page, hipMemcpyHostToDevice, t.stream) != hipSuccess) {
+                        rollback_all();
+                        return Status::hip_error("kv_bank mount page H2D", "hipMemcpyAsync failed", __FILE__, __LINE__);
+                    }
                 }
             }
+            page_cursor += c.num_pages;
         }
-        page_cursor += c.num_pages;
-    }
 
-    if (mounted_device_ != device_id) {
-        (void)release_device_scratch_locked();
-        mounted_device_ = device_id;
-    }
-    if (scratch_.bank_pages_cap < total_pages) {
-        if (scratch_.d_bank_pages != nullptr) (void)hipFree(scratch_.d_bank_pages);
-        scratch_.d_bank_pages = nullptr;
-        scratch_.bank_pages_cap = 0u;
-        if (hipMalloc(&scratch_.d_bank_pages,
-                      static_cast<std::size_t>(total_pages) * sizeof(std::uint32_t)) != hipSuccess) {
-            (void)kv_pool.release_many(alloc_pages);
-            return Status::hip_error("kv_bank alloc d_bank_pages", "hipMalloc failed", __FILE__, __LINE__);
+        const std::size_t pages_bytes = static_cast<std::size_t>(total_pages) * sizeof(std::uint32_t);
+        std::memcpy(sc.h_stage_pages_pinned, alloc_pages.data(), pages_bytes);
+        if (hipMemcpyAsync(sc.d_bank_pages, sc.h_stage_pages_pinned, pages_bytes,
+                           hipMemcpyHostToDevice, t.stream) != hipSuccess) {
+            rollback_all();
+            return Status::hip_error("kv_bank upload d_bank_pages", "hipMemcpyAsync failed", __FILE__, __LINE__);
         }
-        scratch_.bank_pages_cap = total_pages;
-    }
-    if (hipMemcpyAsync(scratch_.d_bank_pages, alloc_pages.data(),
-                       static_cast<std::size_t>(total_pages) * sizeof(std::uint32_t),
-                       hipMemcpyHostToDevice, stream) != hipSuccess) {
-        (void)kv_pool.release_many(alloc_pages);
-        return Status::hip_error("kv_bank upload d_bank_pages", "hipMemcpyAsync failed", __FILE__, __LINE__);
-    }
 
-    mounted_qsa_blocks_ = 0u;
-    scratch_.qsa_uploaded = false;
-    if (all_have_qsa) {
-        const std::uint32_t total_qsa_blocks = total_pages * 4u;
-        if (scratch_.qsa_blocks_cap < total_qsa_blocks) {
-            if (scratch_.d_qsa_k_i8 != nullptr) (void)hipFree(scratch_.d_qsa_k_i8);
-            if (scratch_.d_qsa_k_scale != nullptr) (void)hipFree(scratch_.d_qsa_k_scale);
-            scratch_.d_qsa_k_i8 = nullptr;
-            scratch_.d_qsa_k_scale = nullptr;
-            scratch_.qsa_blocks_cap = 0u;
+        sc.qsa_uploaded = false;
+        if (all_have_qsa) {
+            std::uint32_t blk_cursor = 0u;
+            for (const auto* cp : selected) {
+                if (cp == nullptr || cp->tombstone || cp->num_pages == 0u) continue;
+                const auto& c = *cp;
+                const std::uint32_t cb = c.num_pages * 4u;
+                for (std::uint32_t gl = 0u; gl < kMuseQsaGlobalLayers; ++gl) {
+                    std::memcpy(
+                        sc.h_stage_qsa_i8_pinned +
+                            (static_cast<std::size_t>(gl) * total_qsa_blocks + blk_cursor) * kMuseQsaHeadDim,
+                        c.qsa_k_i8.data() + static_cast<std::size_t>(gl) * cb * kMuseQsaHeadDim,
+                        static_cast<std::size_t>(cb) * kMuseQsaHeadDim);
+                    std::memcpy(
+                        sc.h_stage_qsa_sc_pinned +
+                            static_cast<std::size_t>(gl) * total_qsa_blocks + blk_cursor,
+                        c.qsa_k_scale.data() + static_cast<std::size_t>(gl) * cb,
+                        static_cast<std::size_t>(cb) * sizeof(float));
+                }
+                blk_cursor += cb;
+            }
             const std::size_t i8_bytes =
                 static_cast<std::size_t>(kMuseQsaGlobalLayers) * total_qsa_blocks * kMuseQsaHeadDim;
             const std::size_t sc_bytes =
                 static_cast<std::size_t>(kMuseQsaGlobalLayers) * total_qsa_blocks * sizeof(float);
-            if (hipMalloc(&scratch_.d_qsa_k_i8, i8_bytes) != hipSuccess ||
-                hipMalloc(&scratch_.d_qsa_k_scale, sc_bytes) != hipSuccess) {
-                (void)kv_pool.release_many(alloc_pages);
-                return Status::hip_error("kv_bank alloc QSA scratch", "hipMalloc failed", __FILE__, __LINE__);
+            if (hipMemcpyAsync(sc.d_qsa_k_i8, sc.h_stage_qsa_i8_pinned, i8_bytes,
+                               hipMemcpyHostToDevice, t.stream) != hipSuccess ||
+                hipMemcpyAsync(sc.d_qsa_k_scale, sc.h_stage_qsa_sc_pinned, sc_bytes,
+                               hipMemcpyHostToDevice, t.stream) != hipSuccess) {
+                rollback_all();
+                return Status::hip_error("kv_bank upload QSA keys", "hipMemcpyAsync failed", __FILE__, __LINE__);
             }
-            scratch_.qsa_blocks_cap = total_qsa_blocks;
+            sc.qsa_uploaded = true;
         }
-        std::vector<std::int8_t> merged_i8(
-            static_cast<std::size_t>(kMuseQsaGlobalLayers) * total_qsa_blocks * kMuseQsaHeadDim);
-        std::vector<float> merged_sc(
-            static_cast<std::size_t>(kMuseQsaGlobalLayers) * total_qsa_blocks);
-        std::uint32_t blk_cursor = 0u;
-        for (const auto* cp : selected) {
-            if (cp == nullptr || cp->tombstone || cp->num_pages == 0u) continue;
-            const auto& c = *cp;
-            const std::uint32_t cb = c.num_pages * 4u;
-            for (std::uint32_t gl = 0u; gl < kMuseQsaGlobalLayers; ++gl) {
-                std::memcpy(
-                    merged_i8.data() + (static_cast<std::size_t>(gl) * total_qsa_blocks + blk_cursor) * kMuseQsaHeadDim,
-                    c.qsa_k_i8.data() + static_cast<std::size_t>(gl) * cb * kMuseQsaHeadDim,
-                    static_cast<std::size_t>(cb) * kMuseQsaHeadDim);
-                std::memcpy(
-                    merged_sc.data() + static_cast<std::size_t>(gl) * total_qsa_blocks + blk_cursor,
-                    c.qsa_k_scale.data() + static_cast<std::size_t>(gl) * cb,
-                    static_cast<std::size_t>(cb) * sizeof(float));
-            }
-            blk_cursor += cb;
-        }
-        if (hipMemcpyAsync(scratch_.d_qsa_k_i8, merged_i8.data(), merged_i8.size(),
-                           hipMemcpyHostToDevice, stream) != hipSuccess ||
-            hipMemcpyAsync(scratch_.d_qsa_k_scale, merged_sc.data(), merged_sc.size() * sizeof(float),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
-            (void)kv_pool.release_many(alloc_pages);
-            return Status::hip_error("kv_bank upload QSA keys", "hipMemcpyAsync failed", __FILE__, __LINE__);
-        }
-        mounted_qsa_blocks_ = total_qsa_blocks;
-        scratch_.qsa_uploaded = true;
     }
 
-    if (hipStreamSynchronize(stream) != hipSuccess) {
-        (void)kv_pool.release_many(alloc_pages);
-        return Status::hip_error("kv_bank mount sync", "hipStreamSynchronize failed", __FILE__, __LINE__);
+    for (std::size_t ti = 0u; ti < targets.size(); ++ti) {
+        const auto& t = targets[ti];
+        auto dev_scope = ::shelf::gpu::ScopedDevice::create(t.device_id);
+        if (!dev_scope.ok()) {
+            rollback_all();
+            return dev_scope.status();
+        }
+        if (hipStreamSynchronize(t.stream) != hipSuccess) {
+            rollback_all();
+            return Status::hip_error("kv_bank mount sync", "hipStreamSynchronize failed", __FILE__, __LINE__);
+        }
+        auto& dm = devices_[static_cast<std::size_t>(t.device_id)];
+        if (dm.scratch.qsa_uploaded && total_qsa_blocks > 0u &&
+            global_muse_qsa_sidecar().fast_active()) {
+            const std::uint32_t qsa_len = std::max<std::uint32_t>(4096u, dm.scratch.bt_stride * 16u);
+            const Status qst = global_muse_qsa_sidecar().ensure_device_ready(
+                t.device_id, pre_seq, qsa_len, pre_rows);
+            if (!qst.ok()) {
+                rollback_all();
+                return qst;
+            }
+        }
     }
 
-    mounted_pages_ = std::move(alloc_pages);
+    active_mount_devices_.clear();
+    active_mount_devices_.reserve(targets.size());
+    for (std::size_t ti = 0u; ti < targets.size(); ++ti) {
+        const int dev = targets[ti].device_id;
+        auto& dm = devices_[static_cast<std::size_t>(dev)];
+        dm.mounted_pages = std::move(alloc_per_target[ti]);
+        dm.pool = targets[ti].kv_pool;
+        active_mount_devices_.push_back(dev);
+    }
+    mounted_qsa_blocks_ = total_qsa_blocks;
     mounted_chunk_ids_ = std::move(want_ids);
-    mounted_pool_ = &kv_pool;
     mounted_tokens_.store(total_pages * first_live->page_tokens, std::memory_order_release);
     mount_flag_.store(true, std::memory_order_release);
     return Status::make_ok();
@@ -1668,7 +2383,36 @@ Status MuseKvBankRuntime::mount_selected_locked(
 Status MuseKvBankRuntime::mount(
     ::shelf::state::PagedKVPool& kv_pool,
     int device_id,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t prealloc_max_sequences,
+    std::uint32_t prealloc_block_table_stride,
+    std::uint32_t prealloc_max_batch_rows) {
+    std::vector<MuseKvBankMountTarget> targets{
+        MuseKvBankMountTarget{&kv_pool, device_id, stream, 0u, 1u}
+    };
+    return mount_ranks(targets, prealloc_max_sequences, prealloc_block_table_stride, prealloc_max_batch_rows);
+}
+
+Status MuseKvBankRuntime::mount_chunks(
+    ::shelf::state::PagedKVPool& kv_pool,
+    int device_id,
+    hipStream_t stream,
+    const std::vector<std::uint64_t>& chunk_ids,
+    std::uint32_t prealloc_max_sequences,
+    std::uint32_t prealloc_block_table_stride,
+    std::uint32_t prealloc_max_batch_rows) {
+    std::vector<MuseKvBankMountTarget> targets{
+        MuseKvBankMountTarget{&kv_pool, device_id, stream, 0u, 1u}
+    };
+    return mount_chunks_ranks(
+        targets, chunk_ids, prealloc_max_sequences, prealloc_block_table_stride, prealloc_max_batch_rows);
+}
+
+Status MuseKvBankRuntime::mount_ranks(
+    const std::vector<MuseKvBankMountTarget>& targets,
+    std::uint32_t prealloc_max_sequences,
+    std::uint32_t prealloc_block_table_stride,
+    std::uint32_t prealloc_max_batch_rows) {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<const MuseKvBankChunk*> live;
     live.reserve(chunks_.size());
@@ -1677,14 +2421,16 @@ Status MuseKvBankRuntime::mount(
             live.push_back(&c);
         }
     }
-    return mount_selected_locked(kv_pool, device_id, stream, live);
+    return mount_selected_ranks_locked(
+        targets, live, prealloc_max_sequences, prealloc_block_table_stride, prealloc_max_batch_rows);
 }
 
-Status MuseKvBankRuntime::mount_chunks(
-    ::shelf::state::PagedKVPool& kv_pool,
-    int device_id,
-    hipStream_t stream,
-    const std::vector<std::uint64_t>& chunk_ids) {
+Status MuseKvBankRuntime::mount_chunks_ranks(
+    const std::vector<MuseKvBankMountTarget>& targets,
+    const std::vector<std::uint64_t>& chunk_ids,
+    std::uint32_t prealloc_max_sequences,
+    std::uint32_t prealloc_block_table_stride,
+    std::uint32_t prealloc_max_batch_rows) {
     std::lock_guard<std::mutex> lk(mu_);
     std::vector<const MuseKvBankChunk*> selected;
     selected.reserve(chunk_ids.size());
@@ -1696,71 +2442,46 @@ Status MuseKvBankRuntime::mount_chunks(
             }
         }
     }
-    return mount_selected_locked(kv_pool, device_id, stream, selected);
+    return mount_selected_ranks_locked(
+        targets, selected, prealloc_max_sequences, prealloc_block_table_stride, prealloc_max_batch_rows);
 }
 
 Status MuseKvBankRuntime::unmount(::shelf::state::PagedKVPool* kv_pool) {
     std::lock_guard<std::mutex> lk(mu_);
-    Status st = Status::make_ok();
-    auto* target_pool = (kv_pool != nullptr) ? kv_pool : mounted_pool_;
-    if (!mounted_pages_.empty() && target_pool != nullptr) {
-        st = target_pool->release_many(mounted_pages_);
-    }
-    mounted_pages_.clear();
-    mounted_chunk_ids_.clear();
-    mounted_pool_ = nullptr;
-    mounted_qsa_blocks_ = 0u;
-    scratch_.qsa_uploaded = false;
-    mount_flag_.store(false, std::memory_order_release);
-    mounted_tokens_.store(0u, std::memory_order_release);
-    return st;
+    return unmount_all_locked(kv_pool);
+}
+
+Status MuseKvBankRuntime::unmount_all() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return unmount_all_locked(nullptr);
 }
 
 Status MuseKvBankRuntime::clear(::shelf::state::PagedKVPool* kv_pool) {
-    Status first = unmount(kv_pool);
     std::lock_guard<std::mutex> lk(mu_);
-    capture_armed_ = false;
-    capture_tag_.clear();
-    capture_entity_keys_.clear();
-    capture_explicit_tokens_.clear();
-    capture_role_ = MuseKvBankRole::User;
-    capture_auto_tombstone_require_key_match_ = false;
-    capture_flag_.store(false, std::memory_order_release);
+    Status first = unmount_all_locked(kv_pool);
+    reset_capture_state_locked();
     chunks_.clear();
     token_to_chunks_.clear();
     bigram_to_chunks_.clear();
     indexed_live_chunks_ = 0u;
     index_dirty_ = true;
-    const Status sst = release_device_scratch_locked();
-    if (first.ok() && !sst.ok()) first = sst;
     return first;
+}
+
+Status MuseKvBankRuntime::clear_all() {
+    return clear(nullptr);
 }
 
 Status MuseKvBankRuntime::shutdown() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
-    Status first = Status::make_ok();
-    if (!mounted_pages_.empty() && mounted_pool_ != nullptr) {
-        first = mounted_pool_->release_many(mounted_pages_);
-    }
-    mounted_pages_.clear();
-    mounted_chunk_ids_.clear();
-    mounted_pool_ = nullptr;
-    mounted_qsa_blocks_ = 0u;
-    mount_flag_.store(false, std::memory_order_release);
-    mounted_tokens_.store(0u, std::memory_order_release);
-    capture_armed_ = false;
-    capture_tag_.clear();
-    capture_entity_keys_.clear();
-    capture_explicit_tokens_.clear();
-    capture_role_ = MuseKvBankRole::User;
-    capture_auto_tombstone_require_key_match_ = false;
-    capture_flag_.store(false, std::memory_order_release);
+    Status first = unmount_all_locked(nullptr);
+    reset_capture_state_locked();
     chunks_.clear();
     token_to_chunks_.clear();
     bigram_to_chunks_.clear();
     indexed_live_chunks_ = 0u;
     index_dirty_ = true;
-    const Status sst = release_device_scratch_locked();
+    const Status sst = release_all_device_scratch_locked();
     if (first.ok() && !sst.ok()) first = sst;
     return first;
 }
@@ -1774,42 +2495,35 @@ Status MuseKvBankRuntime::prepare_step_view(
     out_view = MuseKvBankStepView{};
     if (!mount_active()) return Status::make_ok();
     std::lock_guard<std::mutex> lk(mu_);
-    if (mounted_pages_.empty() || ctx.num_requests != 1u ||
+    if (ctx.num_requests != 1u ||
         ctx.actual_rows == 0u || ctx.row_sequence_slots == nullptr ||
         ctx.row_positions == nullptr || ctx.model_state.block_table.block_tables == nullptr) {
         return Status::make_ok();
     }
-    if (mounted_device_ >= 0 && device_id >= 0 && mounted_device_ != device_id) {
+    DeviceMountState* dm = find_mount_by_device_locked(device_id);
+    if (dm == nullptr || dm->mounted_pages.empty()) {
         return Status::make_ok();
     }
 
-    const std::uint32_t m_pages = static_cast<std::uint32_t>(mounted_pages_.size());
+    std::optional<::shelf::gpu::ScopedDevice> dev_scope;
+    if (dm->device_id >= 0) {
+        auto sc = ::shelf::gpu::ScopedDevice::create(dm->device_id);
+        if (!sc.ok()) return sc.status();
+        dev_scope.emplace(sc.release());
+    }
+
+    auto& scratch = dm->scratch;
+    const std::uint32_t m_pages = static_cast<std::uint32_t>(dm->mounted_pages.size());
     const std::uint32_t orig_stride = ctx.model_state.block_table.block_table_stride;
     const std::uint32_t max_seq = std::max<std::uint32_t>(1u, ctx.model_state.block_table.max_sequences);
     const std::uint32_t dst_stride = orig_stride + m_pages;
-    if (scratch_.bt_max_seq < max_seq || scratch_.bt_stride < dst_stride) {
-        if (scratch_.d_block_tables != nullptr) (void)hipFree(scratch_.d_block_tables);
-        scratch_.d_block_tables = nullptr;
-        scratch_.bt_max_seq = 0u;
-        scratch_.bt_stride = 0u;
-        const std::size_t bytes =
-            static_cast<std::size_t>(max_seq) * dst_stride * sizeof(std::uint32_t);
-        if (hipMalloc(&scratch_.d_block_tables, bytes) != hipSuccess) {
-            return Status::hip_error("kv_bank alloc d_block_tables", "hipMalloc failed", __FILE__, __LINE__);
-        }
-        scratch_.bt_max_seq = max_seq;
-        scratch_.bt_stride = dst_stride;
+    if (scratch.d_block_tables == nullptr || scratch.d_bank_pages == nullptr ||
+        scratch.bt_max_seq < max_seq || scratch.bt_stride < dst_stride) {
+        return Status::make_ok();
     }
-
-    if (build_shifted_positions && scratch_.pos_cap < ctx.actual_rows) {
-        if (scratch_.d_shifted_pos != nullptr) (void)hipFree(scratch_.d_shifted_pos);
-        scratch_.d_shifted_pos = nullptr;
-        scratch_.pos_cap = 0u;
-        if (hipMalloc(&scratch_.d_shifted_pos,
-                      static_cast<std::size_t>(ctx.actual_rows) * sizeof(std::uint32_t)) != hipSuccess) {
-            return Status::hip_error("kv_bank alloc d_shifted_pos", "hipMalloc failed", __FILE__, __LINE__);
-        }
-        scratch_.pos_cap = ctx.actual_rows;
+    if (build_shifted_positions &&
+        (scratch.d_shifted_pos == nullptr || scratch.pos_cap < ctx.actual_rows)) {
+        return Status::make_ok();
     }
 
     const std::uint32_t pos_offset = mounted_tokens_.load(std::memory_order_acquire);
@@ -1820,24 +2534,21 @@ Status MuseKvBankRuntime::prepare_step_view(
         ctx.model_state.block_table.block_tables,
         orig_stride,
         max_seq,
-        scratch_.d_bank_pages,
+        scratch.d_bank_pages,
         m_pages,
-        scratch_.d_block_tables,
-        scratch_.bt_stride,
+        scratch.d_block_tables,
+        scratch.bt_stride,
         build_shifted_positions ? ctx.row_positions : nullptr,
-        build_shifted_positions ? scratch_.d_shifted_pos : nullptr,
+        build_shifted_positions ? scratch.d_shifted_pos : nullptr,
         ctx.actual_rows,
         pos_offset);
     if (hipGetLastError() != hipSuccess) {
         return Status::hip_error("kv_bank build_step kernel", "launch failed", __FILE__, __LINE__);
     }
 
-    if (build_shifted_positions && scratch_.qsa_uploaded && mounted_qsa_blocks_ > 0u &&
+    if (build_shifted_positions && scratch.qsa_uploaded && mounted_qsa_blocks_ > 0u &&
         global_muse_qsa_sidecar().fast_active()) {
-        const std::uint32_t max_seq_len = std::max<std::uint32_t>(4096u, scratch_.bt_stride * 16u);
-        const Status qst = global_muse_qsa_sidecar().ensure_device_ready(device_id, max_seq, max_seq_len);
-        if (!qst.ok()) return qst;
-        const MuseQsaDeviceView qv = global_muse_qsa_sidecar().device_view(device_id);
+        const MuseQsaDeviceView qv = global_muse_qsa_sidecar().device_view(dm->device_id);
         if (qv.k_cache_i8 != nullptr && qv.k_cache_scale != nullptr &&
             mounted_qsa_blocks_ <= qv.max_blocks) {
             hipLaunchKernelGGL(
@@ -1845,8 +2556,8 @@ Status MuseKvBankRuntime::prepare_step_view(
                 dim3(kMuseQsaGlobalLayers), dim3(256u), 0u, stream,
                 ctx.row_sequence_slots,
                 ctx.row_positions,
-                scratch_.d_qsa_k_i8,
-                scratch_.d_qsa_k_scale,
+                scratch.d_qsa_k_i8,
+                scratch.d_qsa_k_scale,
                 mounted_qsa_blocks_,
                 qv.k_cache_i8,
                 qv.k_cache_scale,
@@ -1859,10 +2570,10 @@ Status MuseKvBankRuntime::prepare_step_view(
     }
 
     out_view.active = true;
-    out_view.table.block_tables = scratch_.d_block_tables;
+    out_view.table.block_tables = scratch.d_block_tables;
     out_view.table.max_sequences = max_seq;
-    out_view.table.block_table_stride = scratch_.bt_stride;
-    out_view.shifted_positions = build_shifted_positions ? scratch_.d_shifted_pos : nullptr;
+    out_view.table.block_table_stride = scratch.bt_stride;
+    out_view.shifted_positions = build_shifted_positions ? scratch.d_shifted_pos : nullptr;
     out_view.pos_offset = pos_offset;
     out_view.bank_pages = m_pages;
     return Status::make_ok();
@@ -1872,7 +2583,15 @@ MuseKvBankSnapshot MuseKvBankRuntime::snapshot() const {
     std::lock_guard<std::mutex> lk(mu_);
     MuseKvBankSnapshot s{};
     s.capture_armed = capture_armed_;
-    s.mounted = !mounted_pages_.empty();
+    std::uint32_t mpages = 0u;
+    for (int dev : active_mount_devices_) {
+        if (dev >= 0 && static_cast<std::size_t>(dev) < kMaxDevices &&
+            !devices_[static_cast<std::size_t>(dev)].mounted_pages.empty()) {
+            mpages = static_cast<std::uint32_t>(devices_[static_cast<std::size_t>(dev)].mounted_pages.size());
+            break;
+        }
+    }
+    s.mounted = (mpages > 0u);
     s.total_chunks = static_cast<std::uint32_t>(chunks_.size());
     std::uint32_t live = 0u;
     std::uint32_t lpages = 0u;
@@ -1888,7 +2607,7 @@ MuseKvBankSnapshot MuseKvBankRuntime::snapshot() const {
     }
     s.live_chunks = live;
     s.live_pages = lpages;
-    s.mounted_pages = static_cast<std::uint32_t>(mounted_pages_.size());
+    s.mounted_pages = mpages;
     s.mounted_tokens = mounted_tokens_.load(std::memory_order_acquire);
     s.total_bytes = bytes;
     s.last_captured_chunk_id = last_captured_chunk_id_;

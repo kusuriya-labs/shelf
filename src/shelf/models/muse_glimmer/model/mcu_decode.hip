@@ -408,6 +408,8 @@ struct MuseGlimmerMcuSession::Impl {
 
     std::vector<mcu::McuRuntimeNodeBinding> base_bindings;
     std::vector<mcu::McuRuntimeNodeBinding> host_bindings;
+    mcu::McuRuntimeNodeBinding* host_bindings_pinned = nullptr;
+    std::size_t host_bindings_pinned_count = 0u;
     std::vector<McuNodeMeta> node_meta;
 
     Status init(
@@ -850,6 +852,19 @@ struct MuseGlimmerMcuSession::Impl {
         std::array<mcu::GpuMcuRetainedPacket, kMcuVariantCount> h_ret{};
         for (std::uint32_t i = 0u; i < kMcuVariantCount; ++i) h_ret[i] = h_vars[i].packet;
 
+        if (!base_bindings.empty()) {
+            const std::size_t bind_bytes =
+                base_bindings.size() * sizeof(mcu::McuRuntimeNodeBinding);
+            if (hipHostMalloc(reinterpret_cast<void**>(&host_bindings_pinned),
+                              bind_bytes, hipHostMallocDefault) != hipSuccess) {
+                (void)shutdown();
+                return Status::hip_error("hipHostMalloc(muse_glimmer mcu bindings)",
+                                         "allocation failed", __FILE__, __LINE__);
+            }
+            host_bindings_pinned_count = base_bindings.size();
+            std::memcpy(host_bindings_pinned, base_bindings.data(), bind_bytes);
+        }
+
         if (const Status s = session.upload_tables(
                 h_ptrs.data(), h_ptrs.size(),
                 h_plan.data(), h_plan.size(),
@@ -925,6 +940,14 @@ struct MuseGlimmerMcuSession::Impl {
             }
             host_ds_scratch = nullptr;
             dev_ds_scratch = nullptr;
+        }
+        if (host_bindings_pinned != nullptr) {
+            if (hipHostFree(host_bindings_pinned) != hipSuccess) {
+                note(Status::hip_error("hipHostFree(muse_glimmer mcu bindings)", "free failed",
+                                       __FILE__, __LINE__));
+            }
+            host_bindings_pinned = nullptr;
+            host_bindings_pinned_count = 0u;
         }
         cached_tail_valid = false;
         note(mod.shutdown());
@@ -1415,42 +1438,36 @@ Status try_muse_glimmer_mcu(
     }
     bool want_qsa = false;
     if (rows == 1u && qsa_rt.fast_active()) {
-        const std::uint32_t max_seq =
-            std::max<std::uint32_t>(1u, ctx.model_state.block_table.max_sequences);
-        const std::uint32_t max_seq_len =
-            std::max<std::uint32_t>(4096u, ctx.model_state.block_table.block_table_stride * 16u);
-        if (qsa_rt.ensure_device_ready(rt->device, max_seq, max_seq_len).ok()) {
-            const MuseQsaDeviceView qv = qsa_rt.device_view(rt->device);
-            if (qv.w_q != nullptr && qv.w_k != nullptr && qv.k_cache_i8 != nullptr) {
-                want_qsa = true;
-                dyn.qsa_active = 1u;
-                dyn.qsa_w_q = qv.w_q;
-                dyn.qsa_w_q_scale = qv.w_q_scale;
-                dyn.qsa_w_k = qv.w_k;
-                dyn.qsa_w_k_scale = qv.w_k_scale;
-                dyn.qsa_q_ln = qv.q_ln;
-                dyn.qsa_k_ln = qv.k_ln;
-                dyn.qsa_head_scale = qv.head_scale;
-                dyn.qsa_head_bias = qv.head_bias;
-                dyn.qsa_k_cache_i8 = qv.k_cache_i8;
-                dyn.qsa_k_cache_scale = qv.k_cache_scale;
-                dyn.qsa_k_partial = qv.k_partial;
-                dyn.qsa_q_scratch = qv.q_scratch;
-                dyn.qsa_score_scratch = qv.score_scratch;
-                dyn.qsa_cta_sum_scratch = qv.cta_sum_scratch;
-                dyn.qsa_sel_pages = qv.sel_pages;
-                dyn.qsa_sel_page_counts = qv.sel_page_counts;
-                dyn.qsa_fallback_flags = qv.fallback_flags;
-                dyn.qsa_stats = qv.stats;
-                dyn.qsa_max_sequences = qv.max_sequences;
-                dyn.qsa_max_blocks = qv.max_blocks;
-                dyn.qsa_sink_blocks = qv.sink_blocks;
-                dyn.qsa_local_blocks = qv.local_blocks;
-                dyn.qsa_budget_blocks = qv.budget_blocks;
-                dyn.qsa_min_sparse_tokens = qv.min_sparse_tokens;
-                dyn.qsa_fallback_mass_th = qv.fallback_mass_th;
-                dyn.qsa_force_full_ga = qv.force_full_ga;
-            }
+        const MuseQsaDeviceView qv = qsa_rt.device_view(rt->device);
+        if (qv.w_q != nullptr && qv.w_k != nullptr && qv.k_cache_i8 != nullptr) {
+            want_qsa = true;
+            dyn.qsa_active = 1u;
+            dyn.qsa_w_q = qv.w_q;
+            dyn.qsa_w_q_scale = qv.w_q_scale;
+            dyn.qsa_w_k = qv.w_k;
+            dyn.qsa_w_k_scale = qv.w_k_scale;
+            dyn.qsa_q_ln = qv.q_ln;
+            dyn.qsa_k_ln = qv.k_ln;
+            dyn.qsa_head_scale = qv.head_scale;
+            dyn.qsa_head_bias = qv.head_bias;
+            dyn.qsa_k_cache_i8 = qv.k_cache_i8;
+            dyn.qsa_k_cache_scale = qv.k_cache_scale;
+            dyn.qsa_k_partial = qv.k_partial;
+            dyn.qsa_q_scratch = qv.q_scratch;
+            dyn.qsa_score_scratch = qv.score_scratch;
+            dyn.qsa_cta_sum_scratch = qv.cta_sum_scratch;
+            dyn.qsa_sel_pages = qv.sel_pages;
+            dyn.qsa_sel_page_counts = qv.sel_page_counts;
+            dyn.qsa_fallback_flags = qv.fallback_flags;
+            dyn.qsa_stats = qv.stats;
+            dyn.qsa_max_sequences = qv.max_sequences;
+            dyn.qsa_max_blocks = qv.max_blocks;
+            dyn.qsa_sink_blocks = qv.sink_blocks;
+            dyn.qsa_local_blocks = qv.local_blocks;
+            dyn.qsa_budget_blocks = qv.budget_blocks;
+            dyn.qsa_min_sparse_tokens = qv.min_sparse_tokens;
+            dyn.qsa_fallback_mass_th = qv.fallback_mass_th;
+            dyn.qsa_force_full_ga = qv.force_full_ga;
         }
     }
 
@@ -1609,8 +1626,14 @@ Status try_muse_glimmer_mcu(
                     break;
             }
         }
-        if (hipMemcpyAsync(rt->session.bindings(), h_bind.data(),
-                           h_bind.size() * sizeof(mcu::McuRuntimeNodeBinding),
+        const std::size_t bind_bytes = h_bind.size() * sizeof(mcu::McuRuntimeNodeBinding);
+        const void* bind_src = h_bind.data();
+        if (rt->host_bindings_pinned != nullptr && rt->host_bindings_pinned_count >= h_bind.size()) {
+            std::memcpy(rt->host_bindings_pinned, h_bind.data(), bind_bytes);
+            bind_src = rt->host_bindings_pinned;
+        }
+        if (hipMemcpyAsync(rt->session.bindings(), bind_src,
+                           bind_bytes,
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
             return Status::hip_error("hipMemcpyAsync(muse_glimmer mcu bindings)", "upload failed",
                                      __FILE__, __LINE__);
@@ -1934,8 +1957,14 @@ Status run_muse_glimmer_mcu_dstreamer_draft(
                 break;
         }
     }
-    if (hipMemcpyAsync(rt->session.bindings(), h_bind.data(),
-                       h_bind.size() * sizeof(mcu::McuRuntimeNodeBinding),
+    const std::size_t ds_bind_bytes = h_bind.size() * sizeof(mcu::McuRuntimeNodeBinding);
+    const void* ds_bind_src = h_bind.data();
+    if (rt->host_bindings_pinned != nullptr && rt->host_bindings_pinned_count >= h_bind.size()) {
+        std::memcpy(rt->host_bindings_pinned, h_bind.data(), ds_bind_bytes);
+        ds_bind_src = rt->host_bindings_pinned;
+    }
+    if (hipMemcpyAsync(rt->session.bindings(), ds_bind_src,
+                       ds_bind_bytes,
                        hipMemcpyHostToDevice, stream) != hipSuccess) {
         return Status::hip_error("hipMemcpyAsync(dstreamer bindings)", "upload failed", __FILE__, __LINE__);
     }

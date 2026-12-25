@@ -6,6 +6,7 @@
 #include <shelf/runtime/executor.h>
 #include <hip/hip_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -111,6 +112,33 @@ struct MuseKvBankStepView {
     std::uint32_t bank_pages = 0u;
 };
 
+constexpr std::uint32_t kKvBankPreallocMaxPages = 512u;
+constexpr std::size_t kKvBankStageKvBytes = 4u * 1024u * 1024u;
+
+struct MuseKvBankMountTarget {
+    ::shelf::state::PagedKVPool* kv_pool = nullptr;
+    int device_id = 0;
+    hipStream_t stream = nullptr;
+    std::uint32_t tp_rank = 0u;
+    std::uint32_t tp_size = 1u;
+};
+
+Status kv_bank_merge_rank_kv_bytes(
+    const std::vector<const std::vector<std::uint8_t>*>& rank_bytes,
+    std::uint32_t num_layers,
+    std::uint32_t num_pages,
+    std::uint32_t page_tokens,
+    std::uint32_t rank_bytes_per_page,
+    std::vector<std::uint8_t>& out_merged);
+
+Status kv_bank_slice_rank_kv_page(
+    const std::uint8_t* full_page,
+    std::uint32_t page_tokens,
+    std::uint32_t full_bytes_per_page,
+    std::uint32_t tp_rank,
+    std::uint32_t tp_size,
+    std::uint8_t* out_rank_page);
+
 struct MuseKvBankSnapshot {
     bool capture_armed = false;
     bool mounted = false;
@@ -190,24 +218,54 @@ public:
         std::uint32_t max_chunks = 64u) const;
     bool mounted_matches(const std::vector<std::uint64_t>& chunk_ids) const;
 
+    Status preallocate_device(
+        int device_id,
+        std::uint32_t max_sequences,
+        std::uint32_t block_table_stride,
+        std::uint32_t max_batch_rows,
+        std::uint32_t max_bank_pages = kKvBankPreallocMaxPages);
+
     Status maybe_capture_prefill(
         const ::shelf::runtime::HostExecutionContext& ctx,
         int device_id,
-        hipStream_t stream);
+        hipStream_t stream,
+        std::uint32_t tp_rank = 0u,
+        std::uint32_t tp_size = 1u);
 
     Status mount(
         ::shelf::state::PagedKVPool& kv_pool,
         int device_id,
-        hipStream_t stream);
+        hipStream_t stream,
+        std::uint32_t prealloc_max_sequences = 0u,
+        std::uint32_t prealloc_block_table_stride = 0u,
+        std::uint32_t prealloc_max_batch_rows = 0u);
 
     Status mount_chunks(
         ::shelf::state::PagedKVPool& kv_pool,
         int device_id,
         hipStream_t stream,
-        const std::vector<std::uint64_t>& chunk_ids);
+        const std::vector<std::uint64_t>& chunk_ids,
+        std::uint32_t prealloc_max_sequences = 0u,
+        std::uint32_t prealloc_block_table_stride = 0u,
+        std::uint32_t prealloc_max_batch_rows = 0u);
+
+    Status mount_ranks(
+        const std::vector<MuseKvBankMountTarget>& targets,
+        std::uint32_t prealloc_max_sequences = 0u,
+        std::uint32_t prealloc_block_table_stride = 0u,
+        std::uint32_t prealloc_max_batch_rows = 0u);
+
+    Status mount_chunks_ranks(
+        const std::vector<MuseKvBankMountTarget>& targets,
+        const std::vector<std::uint64_t>& chunk_ids,
+        std::uint32_t prealloc_max_sequences = 0u,
+        std::uint32_t prealloc_block_table_stride = 0u,
+        std::uint32_t prealloc_max_batch_rows = 0u);
 
     Status unmount(::shelf::state::PagedKVPool* kv_pool);
+    Status unmount_all();
     Status clear(::shelf::state::PagedKVPool* kv_pool);
+    Status clear_all();
     Status shutdown() noexcept;
 
     Status prepare_step_view(
@@ -220,6 +278,8 @@ public:
     MuseKvBankSnapshot snapshot() const;
 
 private:
+    static constexpr std::size_t kMaxDevices = 8u;
+
     struct DeviceScratch {
         std::uint32_t* d_bank_pages = nullptr;
         std::uint32_t bank_pages_cap = 0u;
@@ -231,7 +291,52 @@ private:
         std::int8_t* d_qsa_k_i8 = nullptr;
         float* d_qsa_k_scale = nullptr;
         std::uint32_t qsa_blocks_cap = 0u;
+        std::uint8_t* h_stage_kv_pinned = nullptr;
+        std::size_t h_stage_kv_bytes = 0u;
+        std::uint32_t* h_stage_pages_pinned = nullptr;
+        std::uint32_t h_stage_pages_cap = 0u;
+        std::int8_t* h_stage_qsa_i8_pinned = nullptr;
+        float* h_stage_qsa_sc_pinned = nullptr;
+        std::uint32_t h_stage_qsa_blocks_cap = 0u;
+        std::uint32_t* h_capture_meta_pinned = nullptr;
+        std::uint32_t h_capture_meta_cap = 0u;
+        std::int32_t* h_capture_tokens_pinned = nullptr;
+        std::uint32_t h_capture_tokens_cap = 0u;
         bool qsa_uploaded = false;
+    };
+
+    struct DeviceMountState {
+        ::shelf::state::PagedKVPool* pool = nullptr;
+        int device_id = -1;
+        std::uint32_t tp_rank = 0u;
+        std::uint32_t tp_size = 1u;
+        std::vector<::shelf::state::PageId> mounted_pages;
+        DeviceScratch scratch{};
+    };
+
+    struct PendingRankCapture {
+        bool captured = false;
+        std::uint32_t num_pages = 0u;
+        std::uint32_t page_tokens = 0u;
+        std::uint32_t num_layers = 0u;
+        std::uint32_t kv_heads = 0u;
+        std::uint32_t head_dim = 0u;
+        std::uint32_t k_bytes_per_page = 0u;
+        std::uint32_t v_bytes_per_page = 0u;
+        ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+        std::vector<std::uint8_t> k_bytes;
+        std::vector<std::uint8_t> v_bytes;
+    };
+
+    struct PendingTpCapture {
+        std::uint32_t tp_size = 0u;
+        std::uint32_t captured_count = 0u;
+        std::vector<PendingRankCapture> ranks;
+        bool has_tokens = false;
+        std::vector<std::int32_t> token_ids;
+        bool has_qsa = false;
+        std::vector<std::int8_t> qsa_k_i8;
+        std::vector<float> qsa_k_scale;
     };
 
     static std::uint64_t now_unix_seconds() noexcept;
@@ -240,18 +345,30 @@ private:
     static bool has_shared_entity_key(
         const std::vector<std::string>& a,
         const std::vector<std::string>& b) noexcept;
+    void reset_capture_state_locked();
     void apply_auto_tombstone_locked(
         const MuseKvBankChunk& incoming,
         bool auto_tombstone_tag,
         float auto_tombstone_qsa_th,
         bool auto_tombstone_require_key_match);
     void rebuild_index_locked();
-    Status release_device_scratch_locked() noexcept;
-    Status mount_selected_locked(
-        ::shelf::state::PagedKVPool& kv_pool,
+    static Status release_single_scratch_locked(int device_id, DeviceScratch& scratch) noexcept;
+    Status release_all_device_scratch_locked() noexcept;
+    Status ensure_device_scratch_locked(
         int device_id,
-        hipStream_t stream,
-        const std::vector<const MuseKvBankChunk*>& selected);
+        std::uint32_t min_bank_pages,
+        std::uint32_t min_qsa_blocks,
+        std::uint32_t min_max_seq,
+        std::uint32_t min_bt_stride,
+        std::uint32_t min_pos_rows);
+    Status unmount_all_locked(::shelf::state::PagedKVPool* fallback_pool) noexcept;
+    DeviceMountState* find_mount_by_device_locked(int device_id) noexcept;
+    Status mount_selected_ranks_locked(
+        const std::vector<MuseKvBankMountTarget>& targets,
+        const std::vector<const MuseKvBankChunk*>& selected,
+        std::uint32_t prealloc_max_sequences,
+        std::uint32_t prealloc_block_table_stride,
+        std::uint32_t prealloc_max_batch_rows);
 
     mutable std::mutex mu_;
     std::atomic<bool> mount_flag_{false};
@@ -259,6 +376,7 @@ private:
     std::atomic<std::uint32_t> mounted_tokens_{0u};
 
     bool capture_armed_ = false;
+    std::uint64_t capture_generation_ = 0u;
     bool capture_append_ = true;
     std::uint32_t capture_start_page_ = 0u;
     std::uint32_t capture_num_pages_ = 0u;
@@ -269,6 +387,7 @@ private:
     MuseKvBankRole capture_role_ = MuseKvBankRole::User;
     std::vector<std::string> capture_entity_keys_;
     std::vector<std::int32_t> capture_explicit_tokens_;
+    PendingTpCapture pending_capture_{};
 
     std::uint64_t next_chunk_id_ = 1u;
     std::uint64_t last_captured_chunk_id_ = 0u;
@@ -280,12 +399,10 @@ private:
     std::unordered_map<std::int32_t, std::vector<std::uint32_t>> token_to_chunks_;
     std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> bigram_to_chunks_;
 
-    ::shelf::state::PagedKVPool* mounted_pool_ = nullptr;
-    int mounted_device_ = -1;
-    std::vector<::shelf::state::PageId> mounted_pages_;
+    std::array<DeviceMountState, kMaxDevices> devices_{};
+    std::vector<int> active_mount_devices_;
     std::vector<std::uint64_t> mounted_chunk_ids_;
     std::uint32_t mounted_qsa_blocks_ = 0u;
-    DeviceScratch scratch_{};
 };
 
 MuseKvBankRuntime& global_muse_kv_bank() noexcept;

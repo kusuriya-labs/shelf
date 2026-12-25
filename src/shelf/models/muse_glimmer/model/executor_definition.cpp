@@ -1,6 +1,7 @@
 #include <shelf/models/muse_glimmer/model/executor_definition.h>
 #include <shelf/models/muse_glimmer/dstreamer.h>
 #include <shelf/models/muse_glimmer/franken_ple.h>
+#include <shelf/models/muse_glimmer/kv_bank.h>
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
 #include <shelf/models/muse_glimmer/kernels/nope_crystal_spike.h>
@@ -253,6 +254,30 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
                     global_muse_dstreamer().record_round_stats(
                         proposed, accepted, draft_ms, verify_ms);
                 };
+            }
+        }
+        if (state_ref && ex.sequence_pool != nullptr && ex.kv_pool != nullptr) {
+            int dev_id = 0;
+            if (hipGetDevice(&dev_id) == hipSuccess && dev_id >= 0) {
+                const auto bt = ex.sequence_pool->device_view();
+                const std::uint32_t max_seq = std::max<std::uint32_t>(1u, bt.max_sequences);
+                const std::uint32_t page_toks = std::max<std::uint32_t>(1u, ex.kv_pool->page_tokens());
+                const std::uint32_t max_seq_len =
+                    std::max<std::uint32_t>(4096u, (bt.block_table_stride + kKvBankPreallocMaxPages) * page_toks);
+                const std::uint32_t max_rows = std::max<std::uint32_t>(state_ref->max_batch_rows, 8192u);
+                if (global_muse_qsa_sidecar().fast_active()) {
+                    const Status qst = global_muse_qsa_sidecar().ensure_device_ready(
+                        dev_id, max_seq, max_seq_len, max_rows);
+                    if (!qst.ok()) return qst;
+                }
+                if (global_muse_franken_ple().shallow_ple_loaded()) {
+                    const Status pst = global_muse_franken_ple().ensure_shallow_device(
+                        dev_id, max_rows);
+                    if (!pst.ok()) return pst;
+                }
+                const Status kbst = global_muse_kv_bank().preallocate_device(
+                    dev_id, max_seq, bt.block_table_stride, max_rows, kKvBankPreallocMaxPages);
+                if (!kbst.ok()) return kbst;
             }
         }
         if (!state_ref || !muse_glimmer_sparse_env_enabled() ||

@@ -48,15 +48,25 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     assert resolved["telemetry_dir"] == str(model_dir / ".shelf_sidecar/telemetry")
     assert resolved["online_train_enabled"] is True
     assert resolved["train_gpus"] == [2, 3]
-    assert resolved["kv_bank_path"] is None
-    assert resolved["kv_bank_auto_capture"] is False
+    assert resolved["kv_bank_path"] == str(model_dir / ".shelf_sidecar/work/memory.sfkvbank")
+    assert resolved["kv_bank_auto_capture"] is True
     assert resolved["kv_fork_enabled"] is True
     assert resolved["kv_fork_step"] == 2400
+
+    opts_tp4 = shelf_server.parse_args(["--model-dir", str(model_dir), "--device", "0,1,2,3", "--tensor-parallel", "4"])
+    resolved_tp4 = shelf_server.resolve_muse_sidecar_v7_defaults(
+        opts_tp4, str(model_dir), is_muse_glimmer=True, available_gpu_indices=[0, 1, 2, 3]
+    )
+    assert resolved_tp4["kv_bank_path"] is None
+    assert resolved_tp4["kv_bank_auto_capture"] is False
+    assert resolved_tp4["kv_fork_enabled"] is False
 
     opts_dp2 = shelf_server.parse_args(["--model-dir", str(model_dir), "--device", "0,1", "--data-parallel", "2"])
     resolved_dp2 = shelf_server.resolve_muse_sidecar_v7_defaults(
         opts_dp2, str(model_dir), is_muse_glimmer=True, available_gpu_indices=[0, 1]
     )
+    assert resolved_dp2["kv_bank_path"] is None
+    assert resolved_dp2["kv_bank_auto_capture"] is False
     assert resolved_dp2["kv_fork_enabled"] is False
 
     opts_tp1 = shelf_server.parse_args(["--model-dir", str(model_dir), "--device", "0"])

@@ -394,6 +394,9 @@ struct DFlash2SpecBatchContext {
     bool initialized = false;
     int32_t* verify_token_ids_device = nullptr;
     int32_t* decision_staging_device = nullptr;
+    int32_t* verify_upload_host_pinned = nullptr;
+    int32_t* decision_host_pinned = nullptr;
+    int host_pinned_device = -1;
     bool tree_budget_auto = false;
     bool adaptive = false;
 };

@@ -553,6 +553,28 @@ class FamilyPrefixState {
             : 0u;
     }
 
+    Status synchronize_ranks(hipStream_t stream) {
+        for (uint32_t r = 0; r < ranks_.size(); ++r) {
+            PrefixRank& rank = ranks_[r];
+            hipStream_t use = stream;
+            std::optional<gpu::ScopedDevice> scope;
+            if (rank.device >= 0) {
+                auto created = gpu::ScopedDevice::create(rank.device);
+                if (!created.ok()) return created.status();
+                scope.emplace(created.release());
+                use = rank.stream;
+            }
+            if (use != nullptr) {
+                const hipError_t err = hipStreamSynchronize(use);
+                if (err != hipSuccess) {
+                    return Status::hip_error("prefix checkpoint reuse sync",
+                                             hipGetErrorString(err), __FILE__, __LINE__);
+                }
+            }
+        }
+        return Status::make_ok();
+    }
+
     Status capture_gdn(uint32_t capture_slot, const PrefixSequenceSetAdapter& seqs,
                        hipStream_t stream) {
         for (uint32_t r = 0; r < ranks_.size(); ++r) {
@@ -1069,9 +1091,11 @@ PrefixCache::CaptureState* PrefixCache::resolve_capture(
     return &state;
 }
 
-Result<uint32_t> PrefixCache::acquire_state_slot(hipStream_t) {
+Result<uint32_t> PrefixCache::acquire_state_slot(hipStream_t stream) {
     auto checkpoint = state_->acquire_checkpoint_slot();
     if (checkpoint.ok()) return checkpoint;
+    const Status sync_st = state_->synchronize_ranks(stream);
+    if (!sync_st.ok()) return sync_st;
     auto evicted = kv_->evict_lru();
     if (!evicted.ok()) return checkpoint;
     return state_->acquire_checkpoint_slot();
@@ -1080,9 +1104,11 @@ Result<uint32_t> PrefixCache::acquire_state_slot(hipStream_t) {
 Result<uint32_t> PrefixCache::acquire_state_slot_for_save(
     std::span<const uint32_t> tokens,
     uint32_t position,
-    hipStream_t) {
+    hipStream_t stream) {
     auto checkpoint = state_->acquire_checkpoint_slot();
     if (checkpoint.ok()) return checkpoint;
+    const Status sync_st = state_->synchronize_ranks(stream);
+    if (!sync_st.ok()) return sync_st;
     auto evicted = kv_->evict_for_save(tokens, position);
     if (!evicted.ok()) return checkpoint;
     return state_->acquire_checkpoint_slot();

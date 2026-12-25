@@ -128,6 +128,26 @@ Result<DFlash2SpecBatchContext> create_dflash2_spec_batch_context(
             ctx.compact_bytes += states * (dper + kper + aper) * sizeof(float);
         }
     }
+    {
+        auto scope = shelf::gpu::ScopedDevice::create(bindings.front().device);
+        if (scope.ok()) {
+            int32_t* up_pinned = nullptr;
+            int32_t* dec_pinned = nullptr;
+            if (hipHostMalloc(reinterpret_cast<void**>(&up_pinned),
+                              static_cast<std::size_t>(max_rows) * sizeof(int32_t),
+                              hipHostMallocDefault) == hipSuccess) {
+                if (hipHostMalloc(reinterpret_cast<void**>(&dec_pinned),
+                                  2u * static_cast<std::size_t>(max_rows) * sizeof(int32_t),
+                                  hipHostMallocDefault) == hipSuccess) {
+                    ctx.verify_upload_host_pinned = up_pinned;
+                    ctx.decision_host_pinned = dec_pinned;
+                    ctx.host_pinned_device = bindings.front().device;
+                } else {
+                    (void)hipHostFree(up_pinned);
+                }
+            }
+        }
+    }
     ctx.initialized = true;
     return ctx;
 }
@@ -159,6 +179,29 @@ Status shutdown_dflash2_spec_batch_context(DFlash2SpecBatchContext& context) noe
     context.compact_bytes = 0u;
     context.verify_token_ids_device = nullptr;
     context.decision_staging_device = nullptr;
+    if (context.verify_upload_host_pinned != nullptr || context.decision_host_pinned != nullptr) {
+        int prev_dev = -1;
+        const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+        if (context.host_pinned_device >= 0) (void)hipSetDevice(context.host_pinned_device);
+        if (context.verify_upload_host_pinned != nullptr) {
+            const hipError_t e = hipHostFree(context.verify_upload_host_pinned);
+            if (e != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("hipHostFree dflash2 verify_upload_host_pinned",
+                                                hipGetErrorString(e), __FILE__, __LINE__);
+            }
+            context.verify_upload_host_pinned = nullptr;
+        }
+        if (context.decision_host_pinned != nullptr) {
+            const hipError_t e = hipHostFree(context.decision_host_pinned);
+            if (e != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("hipHostFree dflash2 decision_host_pinned",
+                                                hipGetErrorString(e), __FILE__, __LINE__);
+            }
+            context.decision_host_pinned = nullptr;
+        }
+        context.host_pinned_device = -1;
+        if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+    }
     context.initialized = false;
     return first_error;
 }

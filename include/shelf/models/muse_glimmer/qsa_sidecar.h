@@ -103,7 +103,11 @@ public:
         return loaded_flag_.load(std::memory_order_acquire);
     }
 
-    Status ensure_device_ready(int device_id, std::uint32_t max_sequences, std::uint32_t max_seq_len);
+    Status ensure_device_ready(
+        int device_id,
+        std::uint32_t max_sequences,
+        std::uint32_t max_seq_len,
+        std::uint32_t max_prefill_rows = 8192u);
     MuseQsaDeviceView device_view(int device_id = -1) const noexcept;
     Status reset_sequence(std::uint32_t slot, hipStream_t stream);
     Status reset_stats(hipStream_t stream);

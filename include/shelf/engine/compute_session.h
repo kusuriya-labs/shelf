@@ -329,6 +329,10 @@ class ComputeSession {
     Status finish_parallel_case();
     Status sync_all_ranks() const;
     runtime::TpCoordinator* tp_coordinator() noexcept;
+    void sidecar_prealloc_bounds(
+        uint32_t& max_sequences,
+        uint32_t& max_seq_len,
+        uint32_t& max_batch_rows) const noexcept;
     Status release_resident_decode() noexcept;
     Status synchronize() const;
     Status copy_logits(std::vector<float>& out, std::size_t& rows,

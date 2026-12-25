@@ -920,15 +920,17 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     cfg.fallback_mass_th = request.value("fallback_mass_th", cfg.fallback_mass_th);
                     qsa.set_config(cfg);
                     if (qsa.fast_active()) {
+                        (void)runtime.release_resident_decode();
                         std::vector<int> qsa_devs = runtime.config().devices;
                         if (qsa_devs.empty()) qsa_devs.push_back(0);
-                        const std::uint32_t prealloc_seq =
-                            std::max<std::uint32_t>(1u, runtime.config().max_concurrent_requests);
-                        const std::uint32_t prealloc_len =
-                            std::max<std::uint32_t>(4096u, runtime.config().max_seq_len);
+                        std::uint32_t prealloc_seq = 1u;
+                        std::uint32_t prealloc_len = 4096u;
+                        std::uint32_t prealloc_rows = 8192u;
+                        runtime.sidecar_prealloc_bounds(prealloc_seq, prealloc_len, prealloc_rows);
                         bool prealloc_ok = true;
                         for (int d : qsa_devs) {
-                            const auto pst = qsa.ensure_device_ready(d, prealloc_seq, prealloc_len);
+                            const auto pst = qsa.ensure_device_ready(
+                                d, prealloc_seq, prealloc_len, prealloc_rows);
                             if (!pst.ok()) {
                                 emit_error_with_code(nullptr, "internal", pst.message());
                                 prealloc_ok = false;
@@ -974,9 +976,13 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         if (!shp.empty()) {
                             std::vector<int> ple_devs = runtime.config().devices;
                             if (ple_devs.empty()) ple_devs.push_back(0);
+                            std::uint32_t prealloc_seq = 1u;
+                            std::uint32_t prealloc_len = 4096u;
+                            std::uint32_t prealloc_rows = 8192u;
+                            runtime.sidecar_prealloc_bounds(prealloc_seq, prealloc_len, prealloc_rows);
                             bool ok_dev = true;
                             for (int d : ple_devs) {
-                                const auto st = ple.load_shallow_ple_file(shp, d);
+                                const auto st = ple.load_shallow_ple_file(shp, d, prealloc_rows);
                                 if (!st.ok()) {
                                     emit_error_with_code(nullptr, "invalid_argument", st.message());
                                     ok_dev = false;

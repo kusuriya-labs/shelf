@@ -1427,16 +1427,43 @@ Status ComputeSession::cancel_all() {
 
 Status ComputeSession::mount_muse_kv_bank() {
     Impl& state = *impl_;
-    if (!state.local_.kv_pool_ready()) {
-        return Status::invalid_state("kv_bank: kv_pool not ready", __FILE__, __LINE__);
-    }
-    if (state.local_.executor_ready()) {
-        const Status rst = state.local_.executor().release_resident_decode();
+    std::vector<shelf::muse_glimmer::MuseKvBankMountTarget> targets;
+    uint32_t page_toks = 16u;
+    if (state.tp_coordinator_ != nullptr) {
+        const Status rst = state.tp_coordinator_->release_resident_decode();
         if (!rst.ok()) return rst;
+        const int tp_n = state.tp_coordinator_->tp_size();
+        targets.reserve(static_cast<std::size_t>(tp_n));
+        for (int r = 0; r < tp_n; ++r) {
+            auto& rank = state.tp_coordinator_->rank(static_cast<std::size_t>(r));
+            if (!rank.local().kv_pool_ready()) {
+                return Status::invalid_state("kv_bank: tp rank kv_pool not ready", __FILE__, __LINE__);
+            }
+            if (r == 0) page_toks = std::max<uint32_t>(1u, rank.kv_pool().page_tokens());
+            targets.push_back(shelf::muse_glimmer::MuseKvBankMountTarget{
+                &rank.kv_pool(), rank.device_id(), rank.stream(),
+                static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(tp_n)});
+        }
+    } else {
+        if (!state.local_.kv_pool_ready()) {
+            return Status::invalid_state("kv_bank: kv_pool not ready", __FILE__, __LINE__);
+        }
+        if (state.local_.executor_ready()) {
+            const Status rst = state.local_.executor().release_resident_decode();
+            if (!rst.ok()) return rst;
+        }
+        page_toks = std::max<uint32_t>(1u, state.local_.kv_pool().page_tokens());
+        const int dev = state.config_.devices.empty() ? 0 : state.config_.devices.front();
+        targets.push_back(shelf::muse_glimmer::MuseKvBankMountTarget{
+            &state.local_.kv_pool(), dev, state.stream_, 0u, 1u});
     }
-    const int dev = state.config_.devices.empty() ? 0 : state.config_.devices.front();
-    return shelf::muse_glimmer::global_muse_kv_bank().mount(
-        state.local_.kv_pool(), dev, state.stream_);
+    uint32_t pre_seq = 1u;
+    uint32_t pre_len = 4096u;
+    uint32_t pre_rows = 8192u;
+    sidecar_prealloc_bounds(pre_seq, pre_len, pre_rows);
+    const uint32_t pre_stride = (pre_len + page_toks - 1u) / page_toks;
+    return shelf::muse_glimmer::global_muse_kv_bank().mount_ranks(
+        targets, pre_seq, pre_stride, pre_rows);
 }
 
 Status ComputeSession::mount_muse_kv_bank_chunks(const std::vector<std::uint64_t>& chunk_ids) {
@@ -1444,6 +1471,33 @@ Status ComputeSession::mount_muse_kv_bank_chunks(const std::vector<std::uint64_t
     auto& bank = shelf::muse_glimmer::global_muse_kv_bank();
     if (bank.mounted_matches(chunk_ids)) {
         return Status::make_ok();
+    }
+    uint32_t pre_seq = 1u;
+    uint32_t pre_len = 4096u;
+    uint32_t pre_rows = 8192u;
+    sidecar_prealloc_bounds(pre_seq, pre_len, pre_rows);
+    if (state.tp_coordinator_ != nullptr) {
+        const Status rst = state.tp_coordinator_->release_resident_decode();
+        if (!rst.ok()) return rst;
+        if (chunk_ids.empty()) {
+            return bank.unmount_all();
+        }
+        const int tp_n = state.tp_coordinator_->tp_size();
+        std::vector<shelf::muse_glimmer::MuseKvBankMountTarget> targets;
+        targets.reserve(static_cast<std::size_t>(tp_n));
+        uint32_t page_toks = 16u;
+        for (int r = 0; r < tp_n; ++r) {
+            auto& rank = state.tp_coordinator_->rank(static_cast<std::size_t>(r));
+            if (!rank.local().kv_pool_ready()) {
+                return Status::invalid_state("kv_bank: tp rank kv_pool not ready", __FILE__, __LINE__);
+            }
+            if (r == 0) page_toks = std::max<uint32_t>(1u, rank.kv_pool().page_tokens());
+            targets.push_back(shelf::muse_glimmer::MuseKvBankMountTarget{
+                &rank.kv_pool(), rank.device_id(), rank.stream(),
+                static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(tp_n)});
+        }
+        const uint32_t pre_stride = (pre_len + page_toks - 1u) / page_toks;
+        return bank.mount_chunks_ranks(targets, chunk_ids, pre_seq, pre_stride, pre_rows);
     }
     if (!state.local_.kv_pool_ready()) {
         return Status::invalid_state("kv_bank: kv_pool not ready", __FILE__, __LINE__);
@@ -1456,11 +1510,19 @@ Status ComputeSession::mount_muse_kv_bank_chunks(const std::vector<std::uint64_t
         return bank.unmount(&state.local_.kv_pool());
     }
     const int dev = state.config_.devices.empty() ? 0 : state.config_.devices.front();
-    return bank.mount_chunks(state.local_.kv_pool(), dev, state.stream_, chunk_ids);
+    const uint32_t page_toks = std::max<uint32_t>(1u, state.local_.kv_pool().page_tokens());
+    const uint32_t pre_stride = (pre_len + page_toks - 1u) / page_toks;
+    return bank.mount_chunks(
+        state.local_.kv_pool(), dev, state.stream_, chunk_ids, pre_seq, pre_stride, pre_rows);
 }
 
 Status ComputeSession::unmount_muse_kv_bank() {
     Impl& state = *impl_;
+    if (state.tp_coordinator_ != nullptr) {
+        const Status rst = state.tp_coordinator_->release_resident_decode();
+        if (!rst.ok()) return rst;
+        return shelf::muse_glimmer::global_muse_kv_bank().unmount_all();
+    }
     if (state.local_.executor_ready()) {
         const Status rst = state.local_.executor().release_resident_decode();
         if (!rst.ok()) return rst;
@@ -1471,6 +1533,11 @@ Status ComputeSession::unmount_muse_kv_bank() {
 
 Status ComputeSession::clear_muse_kv_bank() {
     Impl& state = *impl_;
+    if (state.tp_coordinator_ != nullptr) {
+        const Status rst = state.tp_coordinator_->release_resident_decode();
+        if (!rst.ok()) return rst;
+        return shelf::muse_glimmer::global_muse_kv_bank().clear_all();
+    }
     if (state.local_.executor_ready()) {
         const Status rst = state.local_.executor().release_resident_decode();
         if (!rst.ok()) return rst;
@@ -1532,11 +1599,8 @@ Status ComputeSession::shutdown() {
         if (!st.ok()) return st;
     }
     first_error = release_requests();
-    if (state.local_.kv_pool_ready()) {
-        const Status kbst = shelf::muse_glimmer::global_muse_kv_bank().clear(&state.local_.kv_pool());
-        if (!kbst.ok() && first_error.ok()) first_error = kbst;
-    } else {
-        const Status kbst = shelf::muse_glimmer::global_muse_kv_bank().clear(nullptr);
+    {
+        const Status kbst = shelf::muse_glimmer::global_muse_kv_bank().shutdown();
         if (!kbst.ok() && first_error.ok()) first_error = kbst;
     }
     state.vision_encoder_.reset();
@@ -2114,6 +2178,44 @@ Status ComputeSession::copy_target_hidden(std::size_t index, std::vector<float>&
         std::memcpy(&out[i], &bits, sizeof(float));
     }
     return Status::make_ok();
+}
+
+void ComputeSession::sidecar_prealloc_bounds(
+    uint32_t& max_sequences,
+    uint32_t& max_seq_len,
+    uint32_t& max_batch_rows) const noexcept {
+    max_sequences = 1u;
+    max_seq_len = 4096u;
+    max_batch_rows = 8192u;
+    if (!impl_) return;
+    Impl& state = *impl_;
+    max_sequences = std::max<uint32_t>(1u, state.config_.max_concurrent_requests);
+    max_seq_len = std::max<uint32_t>(4096u, state.config_.max_seq_len);
+    max_batch_rows = std::max<uint32_t>(state.exec_max_tokens_, 8192u);
+    if (state.local_.executor_ready()) {
+        const auto& ex = state.local_.executor();
+        max_batch_rows = std::max(max_batch_rows, ex.config.max_batch_rows);
+        if (ex.sequence_pool != nullptr) {
+            const auto bt = ex.sequence_pool->device_view();
+            max_sequences = std::max(max_sequences, bt.max_sequences);
+            const uint32_t page_toks = ex.kv_pool != nullptr
+                ? std::max<uint32_t>(1u, ex.kv_pool->page_tokens())
+                : 16u;
+            max_seq_len = std::max(
+                max_seq_len,
+                (bt.block_table_stride + shelf::muse_glimmer::kKvBankPreallocMaxPages) * page_toks);
+        }
+    }
+    if (state.tp_coordinator_ != nullptr && state.tp_coordinator_->tp_size() > 0) {
+        auto& rank0 = state.tp_coordinator_->rank(0u);
+        const auto bt = rank0.sequence_pool().device_view();
+        max_sequences = std::max(max_sequences, bt.max_sequences);
+        const uint32_t page_toks = std::max<uint32_t>(1u, rank0.kv_pool().page_tokens());
+        max_seq_len = std::max(
+            max_seq_len,
+            (bt.block_table_stride + shelf::muse_glimmer::kKvBankPreallocMaxPages) * page_toks);
+        max_batch_rows = std::max(max_batch_rows, rank0.executor().config.max_batch_rows);
+    }
 }
 
 Status ComputeSession::release_resident_decode() noexcept {

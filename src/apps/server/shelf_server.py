@@ -1974,7 +1974,7 @@ def resolve_muse_sidecar_v7_defaults(
     dp_size = int(getattr(opts, "data_parallel", 1) or 1)
 
     kv_bank_enabled = (
-        tp_size == 1
+        tp_size <= 2
         and dp_size == 1
         and bool(getattr(opts, "kv_bank_enabled", True))
         and not _env_flag_disabled("SHELF_MUSE_KV_BANK")
@@ -3085,8 +3085,8 @@ async def _serve(opts) -> int:
         sv7_parts.append(f"Memory={'+'.join(mem_parts) if mem_parts else 'auto(no-file)'}")
         if resolved_kv_bank_path:
             sv7_parts.append(f"KV-Bank=on({'auto-cap' if resolved_kv_bank_auto_capture else 'read-only'})")
-        elif opts.tensor_parallel > 1:
-            sv7_parts.append("KV-Bank=off(tp>1)")
+        elif opts.tensor_parallel > 2:
+            sv7_parts.append("KV-Bank=off(tp>2)")
         elif opts.data_parallel > 1:
             sv7_parts.append("KV-Bank=off(dp>1)")
         else:

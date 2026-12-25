@@ -2993,8 +2993,13 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
             prepared.leader = &decoder;
         }
         if (prepared.bridge) {
+            const int32_t* anchor_src = &plan.anchor;
+            if (context.verify_upload_host_pinned != nullptr && plan.row_begin < context.max_rows) {
+                context.verify_upload_host_pinned[plan.row_begin] = plan.anchor;
+                anchor_src = context.verify_upload_host_pinned + plan.row_begin;
+            }
             const hipError_t anchor_err = hipMemcpyAsync(
-                context.verify_token_ids_device + plan.row_begin, &plan.anchor,
+                context.verify_token_ids_device + plan.row_begin, anchor_src,
                 sizeof(int32_t), hipMemcpyHostToDevice, decoder.stream);
             if (anchor_err != hipSuccess) {
                 return Status::hip_error("batch anchor upload",
@@ -3006,7 +3011,10 @@ Result<DFlash2SpecBatchPrepared> dflash2_spec_prepare_batch(
             std::copy_n(plan.slot.precomputed_drafts, plan.drafts, plan.draft_tokens.begin());
             if (prepared.bridge) {
                 int32_t* dst_host =
-                    precomputed_upload_host.data() + i * kDFlash2SpecMaxVerifyRows;
+                    (context.verify_upload_host_pinned != nullptr &&
+                     plan.row_begin + 1u + plan.drafts <= context.max_rows)
+                        ? (context.verify_upload_host_pinned + plan.row_begin)
+                        : (precomputed_upload_host.data() + i * kDFlash2SpecMaxVerifyRows);
                 dst_host[0] = plan.anchor;
                 std::copy_n(plan.slot.precomputed_drafts, plan.drafts, dst_host + 1u);
                 const hipError_t upload_err = hipMemcpyAsync(
@@ -3991,7 +3999,14 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
         }
         if (prepared.bridge) {
             const std::size_t copy_rows = static_cast<std::size_t>(prepared.total_rows);
-            decision_host.assign(2u * copy_rows, 0);
+            int32_t* decision_dst = nullptr;
+            if (context.decision_host_pinned != nullptr &&
+                prepared.total_rows <= context.max_rows) {
+                decision_dst = context.decision_host_pinned;
+            } else {
+                decision_host.assign(2u * copy_rows, 0);
+                decision_dst = decision_host.data();
+            }
             hipError_t relay = hipMemcpyAsync(
                 context.decision_staging_device, context.verify_token_ids_device,
                 copy_rows * sizeof(int32_t),
@@ -4010,7 +4025,7 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
                                          hipGetErrorString(relay), __FILE__, __LINE__);
             }
             const hipError_t err = hipMemcpyAsync(
-                decision_host.data(), context.decision_staging_device,
+                decision_dst, context.decision_staging_device,
                 2u * copy_rows * sizeof(int32_t), hipMemcpyDeviceToHost, leader.stream);
             if (err != hipSuccess) {
                 return Status::hip_error("batch decision copy", hipGetErrorString(err),
@@ -4020,6 +4035,9 @@ Result<DFlash2SpecBatchOutput> dflash2_spec_step_batch(
                 return Status::hip_error("batch decision sync",
                                          hipGetErrorString(hipGetLastError()), __FILE__,
                                          __LINE__);
+            }
+            if (decision_dst == context.decision_host_pinned) {
+                decision_host.assign(decision_dst, decision_dst + 2u * copy_rows);
             }
         } else {
             sampled.resize(prepared.total_rows);
