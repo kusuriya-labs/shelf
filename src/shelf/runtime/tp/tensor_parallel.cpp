@@ -1025,6 +1025,92 @@ Status TpCoordinator::on_sequence_created(const PagedSequenceState& source) {
     return register_sequence_mirrors(mirrors_, mirror_ranks_, source);
 }
 
+Status TpCoordinator::fork_sequence_mirrors(
+    const PagedSequenceState& source,
+    const PagedSequenceState& dst,
+    std::uint32_t shared_prefix_limit_tokens) {
+    Status reg_st = on_sequence_created(dst);
+    if (!reg_st.ok()) return reg_st;
+    auto rollback = [&](Status cause) -> Status {
+        (void)on_sequence_released(dst);
+        return cause;
+    };
+    const std::uint64_t src_key = ::shelf::runtime::request_handle_key(source.request_handle());
+    const std::uint64_t dst_key = ::shelf::runtime::request_handle_key(dst.request_handle());
+    auto src_it = mirrors_.find(src_key);
+    auto dst_it = mirrors_.find(dst_key);
+    if (src_it == mirrors_.end() || dst_it == mirrors_.end()) {
+        return rollback(Status::invalid_state("tp fork_sequence_mirrors: missing mirror entry", __FILE__, __LINE__));
+    }
+    const std::size_t mirror_count = dst_it->second.states.size();
+    if (src_it->second.states.size() != mirror_count) {
+        return rollback(Status::invalid_state("tp fork_sequence_mirrors: rank count mismatch", __FILE__, __LINE__));
+    }
+    for (std::size_t i = 0u; i < mirror_count; ++i) {
+        TpRankRuntime& rank = *ranks_[i + 1u];
+        auto scope = shelf::gpu::ScopedDevice::create(rank.device_id());
+        if (!scope.ok()) return rollback(scope.status());
+        const PagedSequenceState& src_m = src_it->second.states[i];
+        PagedSequenceState& dst_m = dst_it->second.states[i];
+        if (src_m.slot != source.slot || dst_m.slot != dst.slot) {
+            return rollback(Status::invalid_state("tp fork_sequence_mirrors: slot mismatch across ranks", __FILE__, __LINE__));
+        }
+        PagedKVPool& kv_pool = rank.kv_pool();
+        hipStream_t stream = rank.stream();
+        const std::uint32_t page_tokens = kv_pool.page_tokens();
+        const std::uint32_t pos = source.position;
+        const std::uint32_t full_pages = pos / page_tokens;
+        const std::uint32_t rem = pos % page_tokens;
+        const std::uint32_t needed_pages = full_pages + (rem > 0u ? 1u : 0u);
+        if (needed_pages > src_m.block_table.size()) {
+            return rollback(Status::invalid_state("tp fork_sequence_mirrors: source mirror shorter than position", __FILE__, __LINE__));
+        }
+        const std::uint32_t max_shared_pages = shared_prefix_limit_tokens / page_tokens;
+        const std::uint32_t shared_pages = std::min(full_pages, max_shared_pages);
+
+        std::vector<state::PageId> dst_pages;
+        std::vector<std::uint8_t> owned_flags;
+        std::vector<std::pair<state::PageId, state::PageId>> copy_pairs;
+        dst_pages.reserve(needed_pages);
+        owned_flags.reserve(needed_pages);
+        for (std::uint32_t p = 0u; p < shared_pages; ++p) {
+            dst_pages.push_back(src_m.block_table[p]);
+            owned_flags.push_back(0u);
+        }
+        std::vector<state::PageId> allocated_owned;
+        for (std::uint32_t p = shared_pages; p < needed_pages; ++p) {
+            auto alloc_res = kv_pool.allocate();
+            if (!alloc_res.ok()) {
+                (void)kv_pool.release_many(allocated_owned);
+                return rollback(alloc_res.status());
+            }
+            const state::PageId pid = alloc_res.value();
+            allocated_owned.push_back(pid);
+            dst_pages.push_back(pid);
+            owned_flags.push_back(1u);
+            copy_pairs.emplace_back(pid, src_m.block_table[p]);
+        }
+        Status st = dst_m.append_pages(dst_pages, owned_flags, stream);
+        if (!st.ok()) {
+            (void)kv_pool.release_many(allocated_owned);
+            return rollback(st);
+        }
+        for (const auto& [dst_p, src_p] : copy_pairs) {
+            st = kv_pool.copy_page_from(dst_p, kv_pool, src_p, stream);
+            if (!st.ok()) return rollback(st);
+        }
+        dst_m.position = pos;
+        st = rank.executor().state_pools.copy_all_slots(
+            dst_m.slot, rank.executor().state_pools, src_m.slot, stream);
+        if (!st.ok()) return rollback(st);
+        const hipError_t sync_err = hipStreamSynchronize(stream);
+        if (sync_err != hipSuccess) {
+            return rollback(Status::hip_error("tp fork_sequence_mirrors sync", hipGetErrorString(sync_err), __FILE__, __LINE__));
+        }
+    }
+    return Status::make_ok();
+}
+
 Status TpCoordinator::on_prefix_restored(const PagedSequenceState& source,
                                          std::span<const int32_t> tokens) {
     Status first_error = Status::make_ok();

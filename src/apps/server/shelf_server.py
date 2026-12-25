@@ -1742,10 +1742,20 @@ def build_server_parser(basic_only: bool = False):
                         help="MuseGlimmer の StopToAnswer を無効化")
     parser.add_argument("--muse-rollback", action="store_true", default=False,
                         help="MuseGlimmer の Anchor 巻き戻し分岐（ROLLBACK、既定 OFF）を有効化")
+    parser.add_argument("--muse-kv-fork", dest="muse_kv_fork_enabled", action="store_true", default=True,
+                        help="MuseGlimmer TP=1/TP=2 難問並列探索（B=2 非対称 KV-Fork + S0-2_mass）を有効化（既定 ON）")
+    parser.add_argument("--no-muse-kv-fork", dest="muse_kv_fork_enabled", action="store_false",
+                        help="MuseGlimmer 難問並列探索（KV-Fork）の既定自動有効化を無効化")
+    parser.add_argument("--muse-kv-fork-step", type=int, default=2400,
+                        help="MuseGlimmer 難問並列探索の分岐・NoPE 結晶化発火ステップ数（既定 2400）")
     parser.add_argument("--kv-bank", default=None,
-                        help="MuseGlimmer NoPE Global 13 層 長期 KV バンクファイル（.sfkvbank）")
-    parser.add_argument("--kv-bank-auto-capture", action="store_true", default=False,
-                        help="ユーザー発話の情報提供ターンを自動的に .sfkvbank へ記録する")
+                        help="MuseGlimmer NoPE Global 13 層 長期 KV バンクファイル（.sfkvbank、既定 ON: <data_dir>/work/memory.sfkvbank）")
+    parser.add_argument("--no-kv-bank", dest="kv_bank_enabled", action="store_false", default=True,
+                        help="MuseGlimmer 長期 KV バンク（.sfkvbank）の既定自動有効化を無効化")
+    parser.add_argument("--kv-bank-auto-capture", dest="kv_bank_auto_capture", action="store_true", default=True,
+                        help="ユーザー発話の情報提供ターンを自動的に .sfkvbank へ記録する（既定 ON）")
+    parser.add_argument("--no-kv-bank-auto-capture", dest="kv_bank_auto_capture", action="store_false",
+                        help="KV バンクの自動記録を無効化（既存バンクの検索マウントのみ継続）")
     parser.add_argument("--kv-bank-top-k", type=int, default=4,
                         help="KV バンク検索でマウントする最大チャンク数（既定 4）")
     parser.add_argument("--kv-bank-min-score", type=float, default=1.25,
@@ -1874,6 +1884,10 @@ def resolve_muse_sidecar_v7_defaults(
         "telemetry_dir": None,
         "online_train_enabled": False,
         "train_gpus": [],
+        "kv_bank_path": None,
+        "kv_bank_auto_capture": False,
+        "kv_fork_enabled": False,
+        "kv_fork_step": 2400,
     }
     if not is_muse_glimmer:
         return empty
@@ -1956,6 +1970,36 @@ def resolve_muse_sidecar_v7_defaults(
             spare_gpus = [g for g in all_gpus if g not in used_gpus]
             train_gpus = spare_gpus[:2]
 
+    tp_size = int(getattr(opts, "tensor_parallel", 1) or 1)
+    dp_size = int(getattr(opts, "data_parallel", 1) or 1)
+
+    kv_bank_enabled = (
+        tp_size == 1
+        and dp_size == 1
+        and bool(getattr(opts, "kv_bank_enabled", True))
+        and not _env_flag_disabled("SHELF_MUSE_KV_BANK")
+    )
+    kv_bank_path = None
+    if kv_bank_enabled:
+        explicit_kv_bank = getattr(opts, "kv_bank", None) or os.environ.get("SHELF_MUSE_KV_BANK")
+        if explicit_kv_bank and explicit_kv_bank.strip().lower() not in ("1", "true", "yes", "on"):
+            kv_bank_path = str(Path(explicit_kv_bank).expanduser())
+        else:
+            kv_bank_path = str(work_dir / "memory.sfkvbank")
+    kv_bank_auto_capture = bool(
+        kv_bank_enabled
+        and getattr(opts, "kv_bank_auto_capture", True)
+        and not _env_flag_disabled("SHELF_MUSE_KV_BANK_AUTO_CAPTURE")
+    )
+
+    kv_fork_step = max(256, int(getattr(opts, "muse_kv_fork_step", 2400) or 2400))
+    kv_fork_enabled = bool(
+        tp_size <= 2
+        and dp_size == 1
+        and getattr(opts, "muse_kv_fork_enabled", True)
+        and not _env_flag_disabled("SHELF_MUSE_KV_FORK")
+    )
+
     return {
         "qsa_path": qsa_path,
         "qsa_sparse_prefill": bool(getattr(opts, "sidecar_v7_qsa_sparse_prefill", True)),
@@ -1967,6 +2011,10 @@ def resolve_muse_sidecar_v7_defaults(
         "telemetry_dir": telemetry_dir,
         "online_train_enabled": online_train_enabled,
         "train_gpus": train_gpus,
+        "kv_bank_path": kv_bank_path,
+        "kv_bank_auto_capture": kv_bank_auto_capture,
+        "kv_fork_enabled": kv_fork_enabled,
+        "kv_fork_step": kv_fork_step,
     }
 
 
@@ -1980,6 +2028,7 @@ def estimate_muse_sidecar_vram_reserve_mb(
         sv7_defaults.get("sleep_lora_path")
         or sv7_defaults.get("shallow_ple_path")
         or sv7_defaults.get("online_train_enabled")
+        or sv7_defaults.get("kv_bank_path")
         or getattr(opts, "sidecar_v7_weights", None)
         or getattr(opts, "sidecar_v7_loop_lora", None)
         or getattr(opts, "sidecar_v7_dflash_lora", None)
@@ -2189,6 +2238,8 @@ def parse_args(argv=None):
         opts.dfly_drafts = 4
     if opts.dfly_adaptive is None:
         opts.dfly_adaptive = False
+    if opts.muse_kv_fork_step < 256:
+        parser.error("--muse-kv-fork-step must be >= 256")
     return opts
 
 
@@ -2671,8 +2722,11 @@ async def _serve(opts) -> int:
             )
             _log(f"MuseGlimmer In-Model DStreamer enabled (path={opts.sidecar_v7_dstreamer})")
 
-    resolved_kv_bank_path = getattr(opts, "kv_bank", None) if is_muse_glimmer else None
-    if is_muse_glimmer and resolved_kv_bank_path and Path(resolved_kv_bank_path).is_file():
+    resolved_kv_bank_path = sv7_defaults["kv_bank_path"] if is_muse_glimmer else None
+    resolved_kv_bank_auto_capture = bool(sv7_defaults["kv_bank_auto_capture"]) if is_muse_glimmer else False
+    resolved_kv_fork_enabled = bool(sv7_defaults["kv_fork_enabled"]) if is_muse_glimmer else False
+    resolved_kv_fork_step = int(sv7_defaults["kv_fork_step"]) if is_muse_glimmer else 2400
+    if is_muse_glimmer and resolved_kv_bank_path and hasattr(compute, "kv_bank") and Path(resolved_kv_bank_path).is_file():
         kb_res = await compute.kv_bank("load", path=resolved_kv_bank_path)
         _log(
             f"MuseGlimmer KV Bank loaded (path={resolved_kv_bank_path}, "
@@ -2719,11 +2773,13 @@ async def _serve(opts) -> int:
         sidecar_v7_profile=getattr(opts, "sidecar_v7_profile", "observe"),
         sidecar_v7_telemetry_dir=resolved_telemetry_dir,
         kv_bank_path=resolved_kv_bank_path,
-        kv_bank_auto_capture=bool(getattr(opts, "kv_bank_auto_capture", False)),
+        kv_bank_auto_capture=resolved_kv_bank_auto_capture,
         kv_bank_top_k=int(getattr(opts, "kv_bank_top_k", 4)),
         kv_bank_min_score=float(getattr(opts, "kv_bank_min_score", 1.25)),
         kv_bank_max_mount_pages=int(getattr(opts, "kv_bank_max_mount_pages", 64)),
         kv_bank_max_pages=int(getattr(opts, "kv_bank_max_pages", 4096)),
+        kv_fork_enabled=resolved_kv_fork_enabled,
+        kv_fork_step=resolved_kv_fork_step,
     )
 
     if warm_plamo_exl3 and opts.max_seq_len >= 64:
@@ -3027,6 +3083,22 @@ async def _serve(opts) -> int:
         if resolved_shallow_ple_path:
             mem_parts.append("Shallow")
         sv7_parts.append(f"Memory={'+'.join(mem_parts) if mem_parts else 'auto(no-file)'}")
+        if resolved_kv_bank_path:
+            sv7_parts.append(f"KV-Bank=on({'auto-cap' if resolved_kv_bank_auto_capture else 'read-only'})")
+        elif opts.tensor_parallel > 1:
+            sv7_parts.append("KV-Bank=off(tp>1)")
+        elif opts.data_parallel > 1:
+            sv7_parts.append("KV-Bank=off(dp>1)")
+        else:
+            sv7_parts.append("KV-Bank=off")
+        if resolved_kv_fork_enabled:
+            sv7_parts.append(f"KV-Fork=on(@{resolved_kv_fork_step})")
+        elif opts.tensor_parallel > 2:
+            sv7_parts.append("KV-Fork=off(tp>2)")
+        elif opts.data_parallel > 1:
+            sv7_parts.append("KV-Fork=off(dp>1)")
+        else:
+            sv7_parts.append("KV-Fork=off")
         if sv7_defaults["online_train_enabled"]:
             if trainer_proc is not None and trainer_proc.poll() is None:
                 sv7_parts.append(f"Online/Sleep=on(gpus={','.join(str(g) for g in sv7_defaults['train_gpus'])})")
@@ -3120,10 +3192,13 @@ async def _serve(opts) -> int:
         except asyncio.CancelledError:
             pass
     _log("Shelf Server shutting down...")
-    if resolved_kv_bank_path and compute.is_alive():
+    if resolved_kv_bank_path and hasattr(compute, "kv_bank") and compute.is_alive():
         try:
-            await compute.kv_bank("save", path=resolved_kv_bank_path)
-            _log(f"MuseGlimmer KV Bank saved (path={resolved_kv_bank_path})")
+            kb_st = await compute.kv_bank("status")
+            if int(kb_st.get("live_chunks", 0)) > 0 or Path(resolved_kv_bank_path).is_file():
+                Path(resolved_kv_bank_path).parent.mkdir(parents=True, exist_ok=True)
+                await compute.kv_bank("save", path=resolved_kv_bank_path)
+                _log(f"MuseGlimmer KV Bank saved (path={resolved_kv_bank_path})")
         except Exception as exc:
             _log(f"MuseGlimmer KV Bank save failed: {exc}")
     _stop_subprocess_gracefully(trainer_proc)

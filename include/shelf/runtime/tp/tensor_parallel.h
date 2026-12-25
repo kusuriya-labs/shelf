@@ -293,6 +293,10 @@ public:
         const PagedSequenceState& source, uint32_t rank) override;
     bool has_sequence_registration(const PagedSequenceState& source) const override;
     Status on_sequence_created(const PagedSequenceState& source) override;
+    Status fork_sequence_mirrors(
+        const PagedSequenceState& source,
+        const PagedSequenceState& dst,
+        std::uint32_t shared_prefix_limit_tokens);
     Status on_sequence_released(const PagedSequenceState& source) override;
     Result<BatchExecutionOutput> on_execute(const ScheduledBatch& batch) override;
     Result<BatchExecutionOutput> on_execute(const ScheduledBatch& batch,

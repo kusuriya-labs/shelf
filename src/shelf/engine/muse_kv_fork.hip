@@ -1,5 +1,6 @@
 #include "compute_session_impl.h"
 
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/components/sampling/muse_reasoning_guard.h>
 #include <shelf/components/spec/speculative_budget.h>
 #include <shelf/engine/muse_kv_fork.h>
@@ -331,11 +332,20 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     if (!impl_ || impl_->shutdown_) {
         return Status::invalid_state("compute session is shut down", __FILE__, __LINE__);
     }
-    if (impl_->tp_group_ != nullptr) {
-        return Status::unsupported("muse kv_fork requires single-device session", __FILE__, __LINE__);
+    runtime::TpCoordinator* tp = impl_->tp_coordinator_;
+    const uint32_t tp_size = (tp != nullptr) ? static_cast<uint32_t>(tp->tp_size()) : 1u;
+    if (tp_size > 2u) {
+        return Status::unsupported("muse kv_fork supports TP=1 or TP=2", __FILE__, __LINE__);
     }
     if (req.input_ids.empty()) {
         return Status::invalid_argument("muse kv_fork: empty input_ids", __FILE__, __LINE__);
+    }
+
+    std::optional<gpu::ScopedDevice> dev_scope;
+    if (tp != nullptr) {
+        auto sc = gpu::ScopedDevice::create(tp->tp_rank_device(0u));
+        if (!sc.ok()) return sc.status();
+        dev_scope.emplace(sc.release());
     }
 
     const auto t_start = std::chrono::steady_clock::now();
@@ -343,6 +353,34 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     auto& kv_pool = impl_->kv_pool();
     auto& slot_pool = impl_->slot_pool();
     hipStream_t stream = impl_->stream();
+
+    auto run_batch = [&](const scheduling::ScheduledBatch& sb) -> Result<runtime::BatchExecutionOutput> {
+        if (tp != nullptr) {
+            return tp->on_execute(sb);
+        }
+        runtime::ExecuteBatchOptions opts{};
+        return runtime::execute_batch(executor, sb, stream, opts);
+    };
+
+    auto pause_resident = [&]() noexcept {
+        if (tp != nullptr) {
+            (void)tp->release_resident_decode();
+        } else {
+            (void)executor.release_resident_decode();
+        }
+    };
+
+    auto release_branch_seq = [&](ForkBranch& b) noexcept {
+        if (!b.seq.has_value() || !b.seq->is_allocated()) {
+            b.seq.reset();
+            return;
+        }
+        if (tp != nullptr && tp->has_sequence_registration(*b.seq)) {
+            (void)tp->on_sequence_released(*b.seq);
+        }
+        (void)state::release_paged_sequence_state(*b.seq, stream);
+        b.seq.reset();
+    };
 
     const uint32_t max_seq_len = impl_->config_.max_seq_len;
     const uint32_t prompt_len = static_cast<uint32_t>(req.input_ids.size());
@@ -369,16 +407,15 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     bool crystal_session_started = false;
 
     auto cleanup = [&]() noexcept {
+        pause_resident();
         if (crystal_session_started) {
             muse_glimmer::muse_nope_crystal_end_session();
             crystal_session_started = false;
         }
-        for (auto& b : branches) {
+        for (std::size_t idx = branches.size(); idx > 0u; --idx) {
+            auto& b = branches[idx - 1u];
             b.guard.release_buffers();
-            if (b.seq.has_value() && b.seq->is_allocated()) {
-                (void)state::release_paged_sequence_state(*b.seq, stream);
-            }
-            b.seq.reset();
+            release_branch_seq(b);
         }
         (void)hipStreamSynchronize(stream);
         if (d_topk != nullptr) (void)hipFree(d_topk);
@@ -430,6 +467,13 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     }
     branches[0].seq.emplace(seq0_res.release());
     branches[0].active = true;
+    if (tp != nullptr) {
+        Status mst = tp->on_sequence_created(*branches[0].seq);
+        if (!mst.ok()) {
+            cleanup();
+            return mst;
+        }
+    }
 
     runtime::MuseReasoningGuardConfig gcfg = runtime::muse_reasoning_guard_config();
     gcfg.stop_to_answer_enabled = true;
@@ -441,6 +485,43 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     const std::vector<int32_t>& stop_tokens = executor.config.stop_tokens;
     const uint32_t prefill_chunk = std::max<uint32_t>(
         1u, std::min<uint32_t>(executor.config.max_batch_rows, 2048u));
+
+    auto resolve_branch_sampling = [&](uint32_t branch_idx, bool in_thinking, uint32_t steps_since_fork) -> scheduling::SamplingConfig {
+        scheduling::SamplingConfig s{};
+        float temp = std::max(0.0f, req.config.temperature);
+        if (!in_thinking && req.config.post_thinking_temperature >= 0.0f) {
+            temp = req.config.post_thinking_temperature;
+        }
+        if (!req.config.asymmetric_crystal && branch_idx > 0u && temp == 0.0f) {
+            if (req.config.think_temp_ladder) {
+                if (in_thinking && !req.config.branch_think_temps.empty()) {
+                    const std::size_t ti = std::min<std::size_t>(
+                        branch_idx, req.config.branch_think_temps.size() - 1u);
+                    temp = std::max(0.0f, req.config.branch_think_temps[ti]);
+                }
+            } else if (steps_since_fork < req.config.diverge_steps &&
+                       req.config.diverge_temp > 0.0f) {
+                temp = req.config.diverge_temp;
+            }
+        }
+        const bool stoch = temp > 0.0f;
+        s.temperature = temp;
+        if (stoch) {
+            const bool legacy_diverge =
+                !req.config.asymmetric_crystal && req.config.temperature <= 0.0f;
+            s.top_p = legacy_diverge ? 0.95f : std::clamp(req.config.top_p, 1e-4f, 1.0f);
+            s.top_k = (req.config.top_k > 0u) ? req.config.top_k : (legacy_diverge ? 40u : 0u);
+        } else {
+            s.top_p = 1.0f;
+            s.top_k = 1u;
+        }
+        const uint64_t seed_off =
+            (req.config.asymmetric_crystal && req.config.crystal_same_seed)
+                ? 0ull
+                : static_cast<uint64_t>(branch_idx) * 997ull;
+        s.seed = req.config.seed + seed_off;
+        return s;
+    };
 
     MuseKvForkResult result{};
     const uint32_t gear_down_step =
@@ -485,7 +566,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
 
         auto dec_res = runtime::create_dflash2_spec_decoder(
             executor, *req.dflash2.executor, dslot.context, *branches[0].seq,
-            impl_->gdn_pool(), impl_->arena(), dcfg, stream, nullptr, nullptr,
+            impl_->gdn_pool(), impl_->arena(), dcfg, stream, req.dflash2.rank_bindings, tp,
             req.dflash2.step_workspace);
         if (!dec_res.ok()) {
             (void)req.dflash2.sessions->release(dflash_sess_idx);
@@ -498,12 +579,8 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             (void)req.dflash2.sessions->release(dflash_sess_idx);
         };
 
-        scheduling::SamplingConfig greedy_samp{};
-        greedy_samp.temperature = 0.0f;
-        greedy_samp.top_p = 1.0f;
-        greedy_samp.top_k = 1u;
-        greedy_samp.seed = req.config.seed;
-        runtime::dflash2_spec_decoder_set_sampling(decoder, greedy_samp);
+        runtime::dflash2_spec_decoder_set_sampling(
+            decoder, resolve_branch_sampling(0u, branches[0].guard.in_thinking, 0u));
 
         auto pref_res = runtime::dflash2_spec_prefill(
             decoder, req.input_ids.data(), prompt_len, 0u, 0u, {}, 0u);
@@ -514,9 +591,14 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         }
 
         int32_t pending = pref_res.value().pending_token;
+        const bool pre_in_thinking = branches[0].guard.in_thinking;
         branches[0].generated.push_back(pending);
         branches[0].pending_token = pending;
         branches[0].guard.ingest_token(pending, 1u, runtime::kMuseSidecarActionContinue);
+        if (branches[0].guard.in_thinking != pre_in_thinking) {
+            runtime::dflash2_spec_decoder_set_sampling(
+                decoder, resolve_branch_sampling(0u, branches[0].guard.in_thinking, 0u));
+        }
 
         runtime::OnlineNgramMatcher ngram(impl_->config_.ngram);
         if (impl_->config_.ngram.enabled) {
@@ -600,8 +682,12 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                     static_cast<uint32_t>(branches[0].generated.size()),
                     runtime::kMuseSidecarActionContinue);
             }
-            if (req.dflash2.adaptive && was_in_thinking && !branches[0].guard.in_thinking) {
-                controller.on_phase_boundary();
+            if (was_in_thinking != branches[0].guard.in_thinking) {
+                runtime::dflash2_spec_decoder_set_sampling(
+                    decoder, resolve_branch_sampling(0u, branches[0].guard.in_thinking, 0u));
+                if (req.dflash2.adaptive && was_in_thinking && !branches[0].guard.in_thinking) {
+                    controller.on_phase_boundary();
+                }
             }
             pending = step.pending_token;
             branches[0].pending_token = pending;
@@ -632,18 +718,23 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         result.dflash_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
         if (branches[0].active) {
             result.dflash_gear_shifted = true;
+            pause_resident();
             muse_glimmer::muse_nope_crystal_begin_session(
-                branches[0].seq->slot, req.config.crystal_w_obs);
+                branches[0].seq->slot, req.config.crystal_w_obs, tp_size);
             crystal_session_started = true;
         }
     } else {
         if (req.config.asymmetric_crystal) {
+            pause_resident();
             muse_glimmer::muse_nope_crystal_begin_session(
-                branches[0].seq->slot, req.config.crystal_w_obs);
+                branches[0].seq->slot, req.config.crystal_w_obs, tp_size);
             crystal_session_started = true;
         }
 
         TopKOut topk{};
+        int32_t sampled_first_tok = -1;
+        const auto pref_samp = resolve_branch_sampling(0u, branches[0].guard.in_thinking, 0u);
+        const bool pref_stoch = req.config.asymmetric_crystal && pref_samp.temperature > 0.0f;
         uint32_t pref_off = 0u;
         while (pref_off < prompt_len) {
             const uint32_t take = std::min<uint32_t>(prefill_chunk, prompt_len - pref_off);
@@ -661,7 +752,9 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             sr.num_tokens = take;
             sr.prefix_tokens = branches[0].seq->position;
             sr.compute_logits = is_last;
-            sr.sample = false;
+            sr.sample = is_last && pref_stoch;
+            sr.sampling = pref_samp;
+            sr.sampling_index = 0u;
             sr.num_output_rows = 1u;
 
             scheduling::ScheduledBatch sb{};
@@ -671,25 +764,34 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             sb.num_tokens = take;
             sb.num_requests = 1u;
             sb.num_prefill_requests = 1u;
-            sb.sampled_ids_only = !is_last;
+            sb.sampled_ids_only = !is_last || pref_stoch;
 
-            runtime::ExecuteBatchOptions opts{};
-            auto out_res = runtime::execute_batch(executor, sb, stream, opts);
+            auto out_res = run_batch(sb);
             if (!out_res.ok()) {
                 cleanup();
                 return out_res.status();
             }
             if (is_last) {
-                Status tst = extract_topk(out_res.value().logits, topk);
-                if (!tst.ok()) {
-                    cleanup();
-                    return tst;
+                if (pref_stoch) {
+                    if (hipMemcpyAsync(&sampled_first_tok,
+                                       out_res.value().sampled_tokens.data<int32_t>(),
+                                       sizeof(int32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                        hipStreamSynchronize(stream) != hipSuccess) {
+                        cleanup();
+                        return Status::hip_error("kv_fork D2H prefill sample", "failed", __FILE__, __LINE__);
+                    }
+                } else {
+                    Status tst = extract_topk(out_res.value().logits, topk);
+                    if (!tst.ok()) {
+                        cleanup();
+                        return tst;
+                    }
                 }
             }
             pref_off += take;
         }
 
-        int32_t first_tok = topk.ids[0];
+        int32_t first_tok = pref_stoch ? sampled_first_tok : topk.ids[0];
         branches[0].generated.push_back(first_tok);
         branches[0].pending_token = first_tok;
         branches[0].guard.ingest_token(first_tok, 1u, runtime::kMuseSidecarActionContinue);
@@ -726,6 +828,8 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 parent.guard.think_steps >= req.config.crystal_fork_step &&
                 parent.generated.size() > req.config.crystal_w_keep + 128u) {
                 const auto tf0 = std::chrono::steady_clock::now();
+                pause_resident();
+                (void)hipStreamSynchronize(stream);
                 auto fst = fork_sequence_cow_swa(
                     *parent.seq, slot_pool, executor.state_pools, kv_pool,
                     max_seq_len, prompt_len, stream);
@@ -736,6 +840,13 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 branches.resize(2u);
                 ForkBranch& p_ref = branches[0];
                 branches[1].seq.emplace(fst.release());
+                if (tp != nullptr) {
+                    Status mst = tp->fork_sequence_mirrors(*p_ref.seq, *branches[1].seq, prompt_len);
+                    if (!mst.ok()) {
+                        cleanup();
+                        return mst;
+                    }
+                }
                 branches[1].guard = p_ref.guard;
                 branches[1].guard.anchor_swa_buf.clear();
                 branches[1].generated = p_ref.generated;
@@ -779,10 +890,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             sr.prefix_tokens = parent.seq->position;
             sr.compute_logits = !forced_now;
             sr.sample = !forced_now && !monitor_now;
-            sr.sampling.temperature = 0.0f;
-            sr.sampling.top_p = 1.0f;
-            sr.sampling.top_k = 1u;
-            sr.sampling.seed = req.config.seed;
+            sr.sampling = resolve_branch_sampling(0u, parent.guard.in_thinking, 0u);
             sr.sampling_index = parent.generated.size();
             sr.num_output_rows = 1u;
 
@@ -795,8 +903,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             sb.num_decode_requests = 1u;
             sb.sampled_ids_only = !monitor_now;
 
-            runtime::ExecuteBatchOptions opts{};
-            auto out_res = runtime::execute_batch(executor, sb, stream, opts);
+            auto out_res = run_batch(sb);
             if (!out_res.ok()) {
                 cleanup();
                 return out_res.status();
@@ -874,6 +981,14 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                                     return fst.status();
                                 }
                                 branches[b].seq.emplace(fst.release());
+                                if (tp != nullptr) {
+                                    Status mst = tp->fork_sequence_mirrors(
+                                        *p_ref.seq, *branches[b].seq, p_ref.seq->position);
+                                    if (!mst.ok()) {
+                                        cleanup();
+                                        return mst;
+                                    }
+                                }
                                 branches[b].guard = p_ref.guard;
                                 branches[b].guard.anchor_swa_buf.clear();
                                 branches[b].generated = p_ref.generated;
@@ -966,24 +1081,8 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             sr.compute_logits = !forced;
             sr.sample = !forced;
             if (!forced) {
-                float temp = 0.0f;
-                if (!req.config.asymmetric_crystal && active_indices[i] > 0u) {
-                    if (req.config.think_temp_ladder) {
-                        if (br.guard.in_thinking && !req.config.branch_think_temps.empty()) {
-                            const std::size_t ti = std::min<std::size_t>(
-                                active_indices[i], req.config.branch_think_temps.size() - 1u);
-                            temp = std::max(0.0f, req.config.branch_think_temps[ti]);
-                        }
-                    } else if (br.steps_since_fork < req.config.diverge_steps &&
-                               req.config.diverge_temp > 0.0f) {
-                        temp = req.config.diverge_temp;
-                    }
-                }
-                const bool use_stoch = temp > 0.0f;
-                sr.sampling.temperature = temp;
-                sr.sampling.top_p = use_stoch ? 0.95f : 1.0f;
-                sr.sampling.top_k = use_stoch ? 40u : 1u;
-                sr.sampling.seed = req.config.seed + static_cast<uint64_t>(active_indices[i]) * 997u;
+                sr.sampling = resolve_branch_sampling(
+                    active_indices[i], br.guard.in_thinking, br.steps_since_fork);
                 sr.sampling_index = br.generated.size();
                 sr.num_output_rows = 1u;
                 ++sample_outputs;
@@ -1001,8 +1100,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         sb.num_decode_requests = B;
         sb.sampled_ids_only = true;
 
-        runtime::ExecuteBatchOptions opts{};
-        auto out_res = runtime::execute_batch(executor, sb, stream, opts);
+        auto out_res = run_batch(sb);
         if (!out_res.ok()) {
             cleanup();
             return out_res.status();
@@ -1057,8 +1155,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 br.killed = true;
                 br.truncated = true;
                 br.finish_reason = "killed";
-                (void)state::release_paged_sequence_state(*br.seq, stream);
-                br.seq.reset();
+                release_branch_seq(br);
             }
         }
     }
@@ -1124,8 +1221,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 jb.num_prefill_requests = J;
                 jb.sampled_ids_only = false;
 
-                runtime::ExecuteBatchOptions jopts{};
-                auto jout = runtime::execute_batch(executor, jb, stream, jopts);
+                auto jout = run_batch(jb);
                 if (jout.ok() && jout.value().logits.ndim() >= 2u && jout.value().logits.dim(0) >= J) {
                     const uint32_t vocab = static_cast<uint32_t>(jout.value().logits.dim(1));
                     const uint32_t stride = static_cast<uint32_t>(jout.value().logits.strides_data()[0]);

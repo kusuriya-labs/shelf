@@ -8,6 +8,7 @@
 
 namespace shelf::runtime {
 class DFlash2SessionPool;
+struct DFlash2GdnRankBinding;
 struct DFlash2SpecWorkspace;
 namespace dflash2 {
 struct DFlash2Executor;
@@ -20,6 +21,7 @@ struct MuseKvForkDFlash2Binding {
     runtime::dflash2::DFlash2Executor* executor = nullptr;
     runtime::DFlash2SessionPool* sessions = nullptr;
     runtime::DFlash2SpecWorkspace* step_workspace = nullptr;
+    const std::vector<runtime::DFlash2GdnRankBinding>* rank_bindings = nullptr;
     uint32_t num_drafts = 15u;
     bool adaptive = true;
     uint32_t spec_verify_budget = 0u;
@@ -47,6 +49,11 @@ struct MuseKvForkConfig {
     uint32_t repeat_ngram = 32u;
     uint32_t repeat_hits = 64u;
     float repeat_max_unique_4gram_ratio = 0.40f;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    uint32_t top_k = 0u;
+    float post_thinking_temperature = -1.0f;
+    bool crystal_same_seed = false;
     uint64_t seed = 42u;
 };
 

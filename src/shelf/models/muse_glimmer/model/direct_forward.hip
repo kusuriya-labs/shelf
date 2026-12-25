@@ -1109,7 +1109,8 @@ Status run_muse_glimmer_tp_direct(
     }
     std::uint32_t attn_sig = 0u;
     const bool use_prefill = ctx.role == RT::ExecutionRole::Prefill;
-    if (!muse_glimmer_attention_plan_sig(model_state, ctx, use_prefill, attn_sig)) {
+    if (muse_nope_crystal_any_active() ||
+        !muse_glimmer_attention_plan_sig(model_state, ctx, use_prefill, attn_sig)) {
         attn_sig = UINT32_MAX;
     }
     const std::uint32_t mo = ctx.actual_outputs != 0u ? ctx.actual_outputs : 1u;

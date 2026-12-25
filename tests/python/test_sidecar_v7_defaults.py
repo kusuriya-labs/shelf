@@ -20,6 +20,9 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
         "SHELF_SIDECAR_V7_ONLINE_TRAIN",
         "SHELF_SIDECAR_V7_TRAIN_GPUS",
         "SHELF_SIDECAR_V7_DATA_DIR",
+        "SHELF_MUSE_KV_BANK",
+        "SHELF_MUSE_KV_BANK_AUTO_CAPTURE",
+        "SHELF_MUSE_KV_FORK",
     ):
         monkeypatch.delenv(env_key, raising=False)
 
@@ -45,6 +48,25 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     assert resolved["telemetry_dir"] == str(model_dir / ".shelf_sidecar/telemetry")
     assert resolved["online_train_enabled"] is True
     assert resolved["train_gpus"] == [2, 3]
+    assert resolved["kv_bank_path"] is None
+    assert resolved["kv_bank_auto_capture"] is False
+    assert resolved["kv_fork_enabled"] is True
+    assert resolved["kv_fork_step"] == 2400
+
+    opts_dp2 = shelf_server.parse_args(["--model-dir", str(model_dir), "--device", "0,1", "--data-parallel", "2"])
+    resolved_dp2 = shelf_server.resolve_muse_sidecar_v7_defaults(
+        opts_dp2, str(model_dir), is_muse_glimmer=True, available_gpu_indices=[0, 1]
+    )
+    assert resolved_dp2["kv_fork_enabled"] is False
+
+    opts_tp1 = shelf_server.parse_args(["--model-dir", str(model_dir), "--device", "0"])
+    resolved_tp1 = shelf_server.resolve_muse_sidecar_v7_defaults(
+        opts_tp1, str(model_dir), is_muse_glimmer=True, available_gpu_indices=[0, 1]
+    )
+    assert resolved_tp1["kv_bank_path"] == str(model_dir / ".shelf_sidecar/work/memory.sfkvbank")
+    assert resolved_tp1["kv_bank_auto_capture"] is True
+    assert resolved_tp1["kv_fork_enabled"] is True
+    assert resolved_tp1["kv_fork_step"] == 2400
     reserve_mb = shelf_server.estimate_muse_sidecar_vram_reserve_mb(opts, resolved, 524288)
     assert reserve_mb >= 1200
 
@@ -55,6 +77,8 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     assert opts_non_muse["qsa_path"] is None
     assert opts_non_muse["online_train_enabled"] is False
     assert opts_non_muse["telemetry_dir"] is None
+    assert opts_non_muse["kv_bank_path"] is None
+    assert opts_non_muse["kv_fork_enabled"] is False
 
     opts_off = shelf_server.parse_args([
         "--model-dir", str(model_dir),
@@ -64,6 +88,9 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
         "--no-sidecar-v7-shallow-ple",
         "--no-sidecar-v7-online-train",
         "--no-sidecar-v7-telemetry",
+        "--no-kv-bank",
+        "--no-kv-bank-auto-capture",
+        "--no-muse-kv-fork",
     ])
     resolved_off = shelf_server.resolve_muse_sidecar_v7_defaults(
         opts_off, str(model_dir), is_muse_glimmer=True, available_gpu_indices=[0, 1, 2, 3]
@@ -75,6 +102,9 @@ def test_muse_sidecar_v7_defaults_auto_discover_and_opt_out(tmp_path: Path, monk
     assert resolved_off["telemetry_dir"] is None
     assert resolved_off["online_train_enabled"] is False
     assert resolved_off["train_gpus"] == []
+    assert resolved_off["kv_bank_path"] is None
+    assert resolved_off["kv_bank_auto_capture"] is False
+    assert resolved_off["kv_fork_enabled"] is False
 
 
 def test_muse_sidecar_v7_sleep_lora_never_picks_loop_lora_and_work_dir_takes_priority(tmp_path: Path, monkeypatch):
@@ -368,3 +398,180 @@ def test_kv_bank_cli_http_routes_and_shallow_ple_hot_export(tmp_path: Path):
     asyncio.run(run_http())
     assert ("tombstone", {"tombstone": True, "role": "tool", "chunk_id": 1}) in seen_calls
     assert ("compact", {"max_pages": 100, "redundancy_qsa_th": 0.9}) in seen_calls
+
+
+def test_chat_service_muse_kv_fork_default_and_fallbacks():
+    import asyncio
+    from serverlib.chat_service import ChatService, ContentDelta, ReasoningDelta, StreamDone
+    from serverlib.compute_client import ComputeCapabilities
+    from serverlib.openai_protocol import parse_chat_request
+
+    special = {
+        "<|begin_of_text|>": 200000,
+        "<|end_of_text|>": 200001,
+        "<|eom|>": 200007,
+        "<|eot|>": 200008,
+        "<|start|>": 200022,
+        "<|message|>": 200023,
+    }
+    rev = {v: k for k, v in special.items()}
+
+    class StubProcessor:
+        _shelf_muse_glimmer = True
+        model_type = "muse_glimmer"
+        vocab_size = 202048
+        model_max_length = 32768
+        eos_token_id = 200001
+        chat_template = "<atem:function_calls> to=self"
+
+        def encode(self, text, add_special_tokens=False):
+            if text in ("Yes", " Yes", "yes", " yes"):
+                return [5001]
+            if text in ("No", " No", "no", " no"):
+                return [5002]
+            out = []
+            i = 0
+            while i < len(text):
+                matched = False
+                for tok, tid in special.items():
+                    if text.startswith(tok, i):
+                        out.append(tid)
+                        i += len(tok)
+                        matched = True
+                        break
+                if not matched:
+                    out.append(300000 + ord(text[i]))
+                    i += 1
+            return out
+
+        def decode(self, ids, skip_special_tokens=False):
+            out = []
+            for tid in ids:
+                tid = int(tid)
+                if tid in rev:
+                    if not skip_special_tokens:
+                        out.append(rev[tid])
+                elif tid >= 300000:
+                    out.append(chr(tid - 300000))
+            return "".join(out)
+
+        def apply_chat_template(self, messages, **kwargs):
+            rendered = "<|start|>assistant"
+            return rendered if not kwargs.get("tokenize", True) else self.encode(rendered)
+
+    proc = StubProcessor()
+    win_ids = proc.encode(" to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>42<|eot|>")
+    gen_ids = proc.encode(" to=self<|message|>plain<|eom|><|start|>assistant to=user<|message|>99<|eot|>")
+
+    class StubCompute:
+        def __init__(self, *, kv_mounted: bool = False, fork_busy: bool = False):
+            self.capabilities = ComputeCapabilities(prefix_cache=False)
+            self.kv_mounted = kv_mounted
+            self.fork_busy = fork_busy
+            self.fork_calls = []
+            self.gen_calls = 0
+
+        async def kv_bank(self, action, **kw):
+            if action == "select_mount":
+                return {"ok": True, "zero_fired": not self.kv_mounted}
+            return {"ok": True}
+
+        async def kv_fork_generate(self, payload):
+            self.fork_calls.append(payload)
+            if self.fork_busy:
+                return None
+            return {
+                "event": "kv_fork_done",
+                "winner_index": 1,
+                "branches": [
+                    {"generated_ids": gen_ids, "finish_reason": "stop"},
+                    {"generated_ids": win_ids, "finish_reason": "stop"},
+                ],
+            }
+
+        async def generate(self, *args, **kwargs):
+            self.gen_calls += 1
+            return {"generated_ids": gen_ids, "finish_reason": "stop"}
+
+        async def generate_stream(self, *args, **kwargs):
+            self.gen_calls += 1
+            for tid in gen_ids:
+                yield {"token_id": tid}
+            yield {"done": {"generated_ids": gen_ids, "finish_reason": "stop"}}
+
+        def generate_stream_batched(self, *args, **kwargs):
+            return self.generate_stream(*args, **kwargs)
+
+    async def run_cases():
+        req_long = parse_chat_request({
+            "model": "shelf",
+            "messages": [{"role": "user", "content": "Solve hard problem?"}],
+            "max_tokens": 4096,
+            "temperature": 0.3,
+            "top_k": 40,
+            "seed": 123,
+        }, inference_budget_tokens=8192)
+
+        c1 = StubCompute(kv_mounted=False, fork_busy=False)
+        svc1 = ChatService(
+            proc, c1, "shelf", 16384, vocab_size=202048,
+            muse_glimmer=True, kv_bank_path="/tmp/fake.sfkvbank", kv_bank_auto_capture=True,
+            kv_fork_enabled=True, kv_fork_step=2400,
+        )
+        res1 = await svc1.complete(req_long)
+        assert res1.content == "42"
+        assert res1.reasoning_content == "plan"
+        assert len(c1.fork_calls) == 1 and c1.gen_calls == 0
+        assert c1.fork_calls[0]["temperature"] == 0.3
+        assert c1.fork_calls[0]["post_thinking_temperature"] == 0.0
+        assert c1.fork_calls[0]["top_k"] == 40
+        assert c1.fork_calls[0]["judge_yes_ids"] == [5001]
+        assert c1.fork_calls[0]["judge_no_ids"] == [5002]
+
+        stream_content, stream_reasoning, stream_done = [], [], None
+        async for ev in svc1.stream(req_long):
+            if isinstance(ev, ContentDelta):
+                stream_content.append(ev.text)
+            elif isinstance(ev, ReasoningDelta):
+                stream_reasoning.append(ev.text)
+            elif isinstance(ev, StreamDone):
+                stream_done = ev
+        assert "".join(stream_content) == "42"
+        assert "".join(stream_reasoning) == "plan"
+        assert stream_done is not None and stream_done.finish_reason == "stop"
+        assert len(c1.fork_calls) == 2 and c1.gen_calls == 0
+
+        c2 = StubCompute(kv_mounted=True, fork_busy=False)
+        svc2 = ChatService(
+            proc, c2, "shelf", 16384, vocab_size=202048,
+            muse_glimmer=True, kv_bank_path="/tmp/fake.sfkvbank", kv_bank_auto_capture=True,
+            kv_fork_enabled=True, kv_fork_step=2400,
+        )
+        res2 = await svc2.complete(req_long)
+        assert res2.content == "99"
+        assert len(c2.fork_calls) == 0 and c2.gen_calls == 1
+
+        c3 = StubCompute(kv_mounted=False, fork_busy=True)
+        svc3 = ChatService(
+            proc, c3, "shelf", 16384, vocab_size=202048,
+            muse_glimmer=True, kv_fork_enabled=True, kv_fork_step=2400,
+        )
+        res3 = await svc3.complete(req_long)
+        assert res3.content == "99"
+        assert len(c3.fork_calls) == 1 and c3.gen_calls == 1
+
+        req_short = parse_chat_request({
+            "model": "shelf",
+            "messages": [{"role": "user", "content": "Hi?"}],
+            "max_tokens": 512,
+        }, inference_budget_tokens=8192)
+        c4 = StubCompute(kv_mounted=False, fork_busy=False)
+        svc4 = ChatService(
+            proc, c4, "shelf", 16384, vocab_size=202048,
+            muse_glimmer=True, kv_fork_enabled=True, kv_fork_step=2400,
+        )
+        res4 = await svc4.complete(req_short)
+        assert res4.content == "99"
+        assert len(c4.fork_calls) == 0 and c4.gen_calls == 1
+
+    asyncio.run(run_cases())

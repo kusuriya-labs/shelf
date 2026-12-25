@@ -71,25 +71,26 @@ embeddings、audio、TLS 終端、複数モデルの同時配信は対象外。�
 - `--vision-device auto|gpu|cpu` で GPU ViT（既定、SHLFMM02）と CPU ViT（SHLFMM01、`--vision-cpu-dtype auto|fp32|int8|bf16`）を切替えられる。`--vision` 未指定時は追加 VRAM 消費 0 B でテキスト専用推論に影響しない。
 - 画像はアスペクト比を維持しつつ 28 画素単位（`patch_size=14 × merge_size=2`、上限 `max_image_tokens=4096`）へリサイズされ、`<|image_start|>` + `N` 個の `<|patch|>` + `<|image_end|>` へ展開される。URL 検証・MIME 検証・サイズ上限・一時ファイル管理は Qwen4 と共通。動画入力（`video_url` / `input_video` / `video`）および構造化出力 grammar との併用は HTTP 400（`unsupported_parameter`）を返す。
 
-## MuseGlimmer SidecarV7・長期 KV バンク（`.sfkvbank`）とオンライン・睡眠継続学習
+## MuseGlimmer SidecarV7・長期 KV バンク（`.sfkvbank`）・難問並列探索とオンライン・睡眠継続学習
 
-MuseGlimmer 1.5 では、実証済みの超長文スパース（ネイティブ QSA v2: `sparse_prefill=ON`・`pin_recent=2048`）・外付け長期記憶（L2 4 層 SwiGLU-LoRA・浅層 `SFMP0001`）・オンライン／睡眠継続学習ツール群が **`TP=1` / `TP=2` とも既定 ON** であり、加えて NoPE Global 13 層 長期 KV バンク（`.sfkvbank`）を `--kv-bank` で有効化できる。
+MuseGlimmer 1.5 では、実証済みの超長文スパース（ネイティブ QSA v2: `sparse_prefill=ON`・`pin_recent=2048`）・外付け長期記憶（L2 4 層 SwiGLU-LoRA・浅層 `SFMP0001`、および `TP=1` での **NoPE Global 13 層 長期 KV バンク `.sfkvbank` + 自動記録**）・**難問並列探索（`B=2` 非対称 `KV-Fork` ＋ `S0-2_mass` NoPE 結晶化 ＋ `DFlash2` ギアチェンジ ＋ GPU-MCU 統合、`TP=1` / `TP=2` 両対応）**・オンライン／睡眠継続学習ツール群が既定 ON で動作する。
 
-- **NoPE Global 13 層 長期 KV バンク（`--kv-bank`）**: `--kv-bank /path/to/memory.sfkvbank`（および自動記録時は `--kv-bank-auto-capture`）を指定すると、別セッション由来の記憶 KV を Global 13 層のみへ動的マウントし（無関係質問はゼロ発火でアンマウント）、`+1` 算術や複合推論まで 30B 本体の推論と一体で処理する。管理 API として `GET /v1/kv_bank/status`・`POST /v1/kv_bank/tombstone`・`POST /v1/kv_bank/compact`・`POST /v1/kv_bank/save`、および高ヒットチャンクを浅層 PLE 学習へ連携する `GET /v1/kv_bank/hot`・`POST /v1/kv_bank/export_hot` を提供する。
+- **NoPE Global 13 層 長期 KV バンク（`TP=1` 既定 ON、`--no-kv-bank` / `--no-kv-bank-auto-capture` で無効化可）**: 既定で `<data_dir>/work/memory.sfkvbank`（`--kv-bank <path>` で変更可）を使用し、情報提供ターンの自動記録と異セッション由来 KV の Global 13 層動的マウント（無関係質問はゼロ発火でアンマウント）を 30B 本体の推論と一体で処理する（`TP > 1` 構成では自動 OFF）。管理 API として `GET /v1/kv_bank/status`・`POST /v1/kv_bank/tombstone`・`POST /v1/kv_bank/compact`・`POST /v1/kv_bank/save`、および高ヒットチャンクを浅層 PLE 学習へ連携する `GET /v1/kv_bank/hot`・`POST /v1/kv_bank/export_hot` を提供する。
+- **難問並列探索（`B=2` 非対称 `KV-Fork`、`TP=1` / `TP=2` 既定 ON、`--no-muse-kv-fork` で無効化可）**: 思考が 2,400 トークン（`--muse-kv-fork-step`）を超える長考難問でのみ `DFlash2` から自動ギアチェンジし、Full KV 保護ブランチと `S0-2_mass` NoPE 結晶化ブランチを GPU-MCU 常駐カーネルで並走させて逆方向 Judge Pass で勝者を選出する。2,336 トークン未満の易問・中問は `DFlash2` ファストパスでゼロオーバーヘッド完走し、同時実行中・KV バンクマウント中・ツール／画像／grammar／`DP > 1` 構成では通常の `generate` 経路へ自動フォールバックする。
 - **チェックポイント自動検出**: `<data_dir>/work/` → `<model_dir>/sidecar/` → `<model_dir>/` から対応ファイル（`.sfqsa`, `*sleep*/*swiglu*.sflr`, `.sfmp`）を自動検出して有効化する（ファイル未配置時は待機状態で起動し、推論経路へ影響しない）。明示パス指定または `--no-sidecar-v7-qsa` / `--no-sidecar-v7-sleep-lora` / `--no-sidecar-v7-shallow-ple` で個別に制御できる。
 - **オンライン・睡眠継続学習の自動起動**: 起動時に `<model_dir>/.shelf_sidecar`（書込不可時は `~/.local/share/shelf/sidecar/<model_name>`）へ軽量対話テレメトリを書き出し、推論未使用の空き GPU を検出すると `tools/sidecar_v7_online_trainer.py`（QSA 自己修復・睡眠ルール抽出・`.sfkvbank` 高ヒットチャンク抽出・深層睡眠 SwiGLU-LoRA）を自動起動する。検証ゲート通過後に `POST /v1/sidecar_v7/reload` で無再起動ホットリロードされる（状態確認は `GET /v1/sidecar_v7/status`、`--no-sidecar-v7-online-train` / `--no-sidecar-v7-telemetry` で無効化可）。
 - **実験枠（既定 OFF）**: 神経修飾（`--sidecar-v7-weights`）・層内分散 Loop-LoRA（`--sidecar-v7-loop-lora --sidecar-v7-profile experimental`）・Stage D1/D2（`--sidecar-v7-dflash-lora` / `--sidecar-v7-dstreamer`）は明示指定時のみ有効化される。
 
 ```bash
-# 最小起動（モデル配下に sidecar/ を置けば QSA v2・長期記憶・空き GPU 継続学習が自動有効化）
+# 最小起動（QSA v2・長期 KV バンク・難問並列探索・空き GPU 継続学習がすべて自動有効化）
 ./build/shelf-server \
-    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0,1 --tensor-parallel 2
+    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0
 
-# 長期 KV バンク（.sfkvbank）自動記録＋継続学習 GPU を明示指定する例
+# TP=2 推論＋長期 KV バンク保存先と継続学習 GPU を明示指定する例（TP=2 でも KV-Fork 既定 ON）
 ./build/shelf-server \
-    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0 \
-    --kv-bank /path/to/memory.sfkvbank --kv-bank-auto-capture \
-    --sidecar-v7-train-gpus 1
+    --model-dir /path/to/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw --device 0,1 --tensor-parallel 2 \
+    --kv-bank /path/to/memory.sfkvbank \
+    --sidecar-v7-train-gpus 2,3
 ```
 
 ## API キー認証
@@ -265,8 +266,13 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--muse-stop-to-answer` | MuseGlimmer の思考自動停止・回答橋渡し（StopToAnswer）を有効化 |
 | Advanced | `--no-muse-stop-to-answer` | MuseGlimmer の StopToAnswer を無効化 |
 | Advanced | `--muse-rollback` | MuseGlimmer の Anchor 巻き戻し分岐（ROLLBACK、既定 OFF）を有効化 |
-| Advanced | `--kv-bank KV_BANK` | MuseGlimmer NoPE Global 13 層 長期 KV バンクファイル（.sfkvbank） |
-| Advanced | `--kv-bank-auto-capture` | ユーザー発話の情報提供ターンを自動的に .sfkvbank へ記録する |
+| Advanced | `--muse-kv-fork` | MuseGlimmer TP=1/TP=2 難問並列探索（B=2 非対称 KV-Fork + S0-2_mass）を有効化（既定 ON） |
+| Advanced | `--no-muse-kv-fork` | MuseGlimmer 難問並列探索（KV-Fork）の既定自動有効化を無効化 |
+| Advanced | `--muse-kv-fork-step MUSE_KV_FORK_STEP` | MuseGlimmer 難問並列探索の分岐・NoPE 結晶化発火ステップ数（既定 2400） |
+| Advanced | `--kv-bank KV_BANK` | MuseGlimmer NoPE Global 13 層 長期 KV バンクファイル（.sfkvbank、既定 ON: <data_dir>/work/memory.sfkvbank） |
+| Advanced | `--no-kv-bank` | MuseGlimmer 長期 KV バンク（.sfkvbank）の既定自動有効化を無効化 |
+| Advanced | `--kv-bank-auto-capture` | ユーザー発話の情報提供ターンを自動的に .sfkvbank へ記録する（既定 ON） |
+| Advanced | `--no-kv-bank-auto-capture` | KV バンクの自動記録を無効化（既存バンクの検索マウントのみ継続） |
 | Advanced | `--kv-bank-top-k KV_BANK_TOP_K` | KV バンク検索でマウントする最大チャンク数（既定 4） |
 | Advanced | `--kv-bank-min-score KV_BANK_MIN_SCORE` | KV バンクのゼロ発火ゲート閾値（既定 1.25、未満時はアンマウントでベースライン一致） |
 | Advanced | `--kv-bank-max-mount-pages KV_BANK_MAX_MOUNT_PAGES` | 1 リクエストで VRAM へマウントする最大 KV ページ数（既定 64 = 1024 tok） |

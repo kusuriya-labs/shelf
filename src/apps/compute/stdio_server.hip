@@ -1458,6 +1458,12 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 fk.config.repeat_hits = request.value("repeat_hits", 64u);
                 fk.config.repeat_max_unique_4gram_ratio =
                     request.value("repeat_max_unique_4gram_ratio", 0.40f);
+                fk.config.temperature = request.value("temperature", 0.0f);
+                fk.config.top_p = request.value("top_p", 1.0f);
+                fk.config.top_k = request.value("top_k", 0u);
+                fk.config.post_thinking_temperature =
+                    request.value("post_thinking_temperature", -1.0f);
+                fk.config.crystal_same_seed = request.value("crystal_same_seed", false);
                 fk.config.seed = request.value("seed", static_cast<uint64_t>(42u));
                 fk.dflash2 = serve->borrow_dflash2_for_kv_fork();
                 auto fk_res = runtime.run_muse_kv_fork(fk);

@@ -504,6 +504,7 @@ struct ServeController::Impl {
     shelf::runtime::DFlash2SpecBatchContext dflash_batch{};
     shelf::runtime::DFlash2SessionPool dflash_sessions{};
     shelf::runtime::DFlash2SpecWorkspace dflash_step_workspace{};
+    std::vector<runtime::DFlash2GdnRankBinding> dflash_kv_fork_rank_bindings;
     bool dflash_step_workspace_ready = false;
     shelf::runtime::DFlash2BatcherStats dflash_stats{};
 
@@ -3671,6 +3672,19 @@ MuseKvForkDFlash2Binding ServeController::borrow_dflash2_for_kv_fork() noexcept 
         return binding;
     }
     if (!impl_->dflash_step_workspace_ready) {
+        impl_->dflash_kv_fork_rank_bindings.clear();
+        if (auto* tp = impl_->state.tp_coordinator_; tp != nullptr) {
+            impl_->dflash_kv_fork_rank_bindings.reserve(static_cast<std::size_t>(tp->tp_size()));
+            for (int r = 0; r < tp->tp_size(); ++r) {
+                auto& rank = tp->rank(static_cast<std::size_t>(r));
+                impl_->dflash_kv_fork_rank_bindings.push_back(runtime::DFlash2GdnRankBinding{
+                    &rank.gdn_pool(), &rank.arena(), rank.stream(), rank.device_id(),
+                    &rank.executor().host_model_state, &rank.executor()});
+            }
+        }
+        const auto* rb_ptr = impl_->dflash_kv_fork_rank_bindings.empty()
+            ? nullptr
+            : &impl_->dflash_kv_fork_rank_bindings;
         runtime::DFlash2SpecDecoderConfig wcfg{};
         wcfg.num_drafts = impl_->config.dflash_drafts;
         wcfg.copy_drafts = impl_->state.config_.hybrid_copy_drafts();
@@ -3679,7 +3693,7 @@ MuseKvForkDFlash2Binding ServeController::borrow_dflash2_for_kv_fork() noexcept 
         wcfg.eos_tokens = impl_->state.model().runtime_info().stop_tokens;
         auto ws_res = runtime::create_dflash2_spec_workspace(
             impl_->state.executor(), impl_->dflash_executor, impl_->state.gdn_pool(),
-            impl_->state.arena(), wcfg, impl_->state.stream());
+            impl_->state.arena(), wcfg, impl_->state.stream(), rb_ptr);
         if (!ws_res.ok()) {
             return binding;
         }
@@ -3689,6 +3703,9 @@ MuseKvForkDFlash2Binding ServeController::borrow_dflash2_for_kv_fork() noexcept 
     binding.executor = &impl_->dflash_executor;
     binding.sessions = &impl_->dflash_sessions;
     binding.step_workspace = &impl_->dflash_step_workspace;
+    binding.rank_bindings = impl_->dflash_kv_fork_rank_bindings.empty()
+        ? nullptr
+        : &impl_->dflash_kv_fork_rank_bindings;
     binding.num_drafts = impl_->config.dflash_drafts;
     binding.adaptive = impl_->config.dflash_adaptive;
     binding.spec_verify_budget = impl_->config.spec_verify_budget != 0u

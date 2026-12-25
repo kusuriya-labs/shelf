@@ -740,8 +740,56 @@ class AsyncComputeClient:
                 return
             if isinstance(event, Exception):
                 return
-            if event.get("event") in ("done", "clef_done", "error"):
+            if event.get("event") in ("done", "clef_done", "kv_fork_done", "error"):
                 return
+
+    async def kv_fork_generate(self, payload: dict, timeout: float = 1800.0) -> Optional[dict]:
+        async with self._state_changed:
+            if (self._inflight != 0 or self._queued != 0
+                    or self._closing or self._reader_error is not None):
+                return None
+            request_id = self._next_request_id
+            self._next_request_id += 1
+            mailbox: asyncio.Queue = asyncio.Queue()
+            self._mailboxes[request_id] = mailbox
+            self._inflight = self._max_inflight
+        sent = False
+        completed = False
+        try:
+            wire = dict(payload)
+            wire["op"] = "kv_fork_generate"
+            wire["request_id"] = request_id
+            await self._send(wire)
+            sent = True
+            try:
+                event = await asyncio.wait_for(mailbox.get(), timeout=timeout)
+            except asyncio.TimeoutError as exc:
+                raise ComputeProtocolError("kv_fork_generate timed out") from exc
+            if isinstance(event, Exception):
+                raise event
+            kind = event.get("event")
+            completed = kind in ("error", "kv_fork_done")
+            if kind == "error":
+                if event.get("code") == "busy":
+                    return None
+                if event.get("code") == "unsupported":
+                    return None
+                error = self._error_from_event(event)
+                if isinstance(error, ComputeFatalError):
+                    await self._broadcast_error(error, terminate=False)
+                raise error
+            if kind != "kv_fork_done":
+                raise ComputeProtocolError(f"unexpected event for kv_fork_generate: {kind}")
+            return event
+        finally:
+            try:
+                if sent and not completed:
+                    await self._drain_terminal(mailbox, timeout=5.0)
+            finally:
+                async with self._state_changed:
+                    self._mailboxes.pop(request_id, None)
+                    self._inflight = 0
+                    self._state_changed.notify_all()
 
     async def generate(
         self,

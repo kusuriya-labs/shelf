@@ -40,8 +40,11 @@ struct MuseNopeCrystalExternalControl {
     bool session_active = false;
     std::uint32_t record_q_slot = UINT32_MAX;
     std::uint32_t w_obs = 64u;
+    std::uint32_t expected_ranks = 1u;
 
     bool pending_arm = false;
+    std::uint64_t arm_epoch = 0u;
+    std::uint32_t arm_completed_ranks = 0u;
     std::uint32_t arm_dst_slot = UINT32_MAX;
     std::uint32_t arm_src_q_slot = UINT32_MAX;
     std::uint32_t arm_prompt_len = 0u;
@@ -56,7 +59,10 @@ struct MuseNopeCrystalExternalControl {
     std::uint32_t last_swa_floor = 0u;
 };
 
-void muse_nope_crystal_begin_session(std::uint32_t record_q_slot, std::uint32_t w_obs = 64u) noexcept;
+void muse_nope_crystal_begin_session(
+    std::uint32_t record_q_slot,
+    std::uint32_t w_obs = 64u,
+    std::uint32_t expected_ranks = 1u) noexcept;
 void muse_nope_crystal_arm_slot(
     std::uint32_t dst_slot,
     std::uint32_t src_q_slot,
@@ -212,6 +218,7 @@ private:
     std::uint32_t max_rows_cap_ = 0u;
     int device_id_ = -1;
     std::uint64_t session_epoch_seen_ = 0u;
+    std::uint64_t arm_epoch_seen_ = 0u;
 
     bf16_t* d_recent_q_ = nullptr;
     bf16_t* d_prompt_q_ = nullptr;

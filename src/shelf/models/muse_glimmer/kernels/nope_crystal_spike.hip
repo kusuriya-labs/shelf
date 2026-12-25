@@ -1103,12 +1103,16 @@ void muse_crystal_swa_attn_bf16_kernel(
 
 }
 
-void muse_nope_crystal_begin_session(std::uint32_t record_q_slot, std::uint32_t w_obs) noexcept {
+void muse_nope_crystal_begin_session(
+    std::uint32_t record_q_slot,
+    std::uint32_t w_obs,
+    std::uint32_t expected_ranks) noexcept {
     std::lock_guard<std::mutex> lk(g_ext_mu);
     g_ext_ctrl = MuseNopeCrystalExternalControl{};
     g_ext_ctrl.session_active = true;
     g_ext_ctrl.record_q_slot = record_q_slot;
     g_ext_ctrl.w_obs = std::clamp<std::uint32_t>(w_obs, 8u, 128u);
+    g_ext_ctrl.expected_ranks = std::max<std::uint32_t>(1u, expected_ranks);
     g_ext_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_ext_needs_direct.store(true, std::memory_order_release);
     g_ext_active.store(true, std::memory_order_release);
@@ -1123,6 +1127,8 @@ void muse_nope_crystal_arm_slot(
     float mass_bias_scale) noexcept {
     std::lock_guard<std::mutex> lk(g_ext_mu);
     g_ext_ctrl.pending_arm = true;
+    g_ext_ctrl.arm_epoch += 1u;
+    g_ext_ctrl.arm_completed_ranks = 0u;
     g_ext_ctrl.arm_dst_slot = dst_slot;
     g_ext_ctrl.arm_src_q_slot = src_q_slot;
     g_ext_ctrl.arm_prompt_len = prompt_len;
@@ -1303,6 +1309,7 @@ Status MuseNopeCrystalSpikeState::prepare_step(
         if (ep != session_epoch_seen_) {
             slots_.clear();
             session_epoch_seen_ = ep;
+            arm_epoch_seen_ = 0u;
         }
     }
 
@@ -1330,7 +1337,9 @@ Status MuseNopeCrystalSpikeState::prepare_step(
         ext_snap = g_ext_ctrl;
     }
 
-    if (ext_on && ext_snap.pending_arm && ext_snap.arm_dst_slot < slots_.size()) {
+    if (ext_on && ext_snap.pending_arm &&
+        ext_snap.arm_epoch != arm_epoch_seen_ &&
+        ext_snap.arm_dst_slot < slots_.size()) {
         for (std::uint32_t ri = 0u; ri < ctx.staged_request_count; ++ri) {
             const auto& req = ctx.staged_requests[ri];
             if (req.row_begin >= rows) continue;
@@ -1369,10 +1378,7 @@ Status MuseNopeCrystalSpikeState::prepare_step(
                     .keep_len = keep_len,
                     .mass_bias_scale = ext_snap.arm_mass_bias_scale,
                 });
-                {
-                    std::lock_guard<std::mutex> lk(g_ext_mu);
-                    g_ext_ctrl.pending_arm = false;
-                }
+                arm_epoch_seen_ = ext_snap.arm_epoch;
             }
             break;
         }
@@ -1834,7 +1840,9 @@ void MuseNopeCrystalSpikeState::finish_step(
             g_ext_ctrl.last_kept_mass_ratio = avg_mass;
             g_ext_ctrl.last_dropped_count = tr.dropped_count;
             g_ext_ctrl.last_swa_floor = tr.swa_floor_pos;
-            if (!g_ext_ctrl.pending_arm) {
+            g_ext_ctrl.arm_completed_ranks += 1u;
+            if (g_ext_ctrl.arm_completed_ranks >= g_ext_ctrl.expected_ranks) {
+                g_ext_ctrl.pending_arm = false;
                 g_ext_needs_direct.store(false, std::memory_order_release);
             }
         }

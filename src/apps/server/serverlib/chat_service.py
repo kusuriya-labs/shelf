@@ -199,7 +199,9 @@ class ChatService:
                  kv_bank_top_k: int = 4,
                  kv_bank_min_score: float = 1.25,
                  kv_bank_max_mount_pages: int = 64,
-                 kv_bank_max_pages: int = 4096):
+                 kv_bank_max_pages: int = 4096,
+                 kv_fork_enabled: bool = False,
+                 kv_fork_step: int = 2400):
         self._processor = processor
         self._muse_glimmer = (muse_codec.is_muse_glimmer_processor(processor)
                               if muse_glimmer is None else bool(muse_glimmer))
@@ -213,6 +215,9 @@ class ChatService:
         self._kv_bank_min_score = float(kv_bank_min_score)
         self._kv_bank_max_mount_pages = max(1, int(kv_bank_max_mount_pages))
         self._kv_bank_max_pages = max(0, int(kv_bank_max_pages))
+        self._kv_fork_enabled = bool(kv_fork_enabled and self._muse_glimmer)
+        self._kv_fork_step = max(256, int(kv_fork_step))
+        self._kv_fork_judge_cache: tuple[list[int], list[int], list[int]] | None = None
         tokenizer = getattr(processor, "tokenizer", processor)
         self._tekken = tokenizer if getattr(tokenizer, "_shelf_mistral5", False) else None
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
@@ -1041,9 +1046,9 @@ class ChatService:
             return False
         return len(user_ids) >= 24 or any(ch in stripped for ch in (":", "：", "=", "=>", "→"))
 
-    async def _prepare_muse_kv_bank(self, request: ChatRequest, prepared: PreparedChat) -> bool:
+    async def _prepare_muse_kv_bank(self, request: ChatRequest, prepared: PreparedChat) -> tuple[bool, bool]:
         if not getattr(self, "_kv_bank_enabled", False) or not hasattr(self._compute, "kv_bank"):
-            return False
+            return False, False
         cap_role, cap_text = self._extract_last_capture_source(request)
         cap_ids = self._encode_muse_query(cap_text)
         if self._kv_bank_auto_capture and cap_ids and self._should_auto_capture(cap_text, cap_ids):
@@ -1074,24 +1079,25 @@ class ChatService:
                     auto_tombstone_qsa_th=0.88 if entity_keys else 0.0,
                     auto_tombstone_require_key_match=bool(entity_keys),
                 )
-                return True
+                return True, False
             except ComputeError:
-                return False
+                return False, False
         user_text = self._extract_last_user_text(request)
         user_ids = self._encode_muse_query(user_text)
         if not user_ids:
-            return False
+            return False, False
         try:
-            await self._compute.kv_bank(
+            res = await self._compute.kv_bank(
                 "select_mount",
                 query_token_ids=user_ids,
                 top_k=self._kv_bank_top_k,
                 min_score=self._kv_bank_min_score,
                 max_pages=self._kv_bank_max_mount_pages,
             )
+            mounted = isinstance(res, dict) and not bool(res.get("zero_fired", True))
+            return False, mounted
         except ComputeError:
-            pass
-        return False
+            return False, False
 
     async def _finalize_muse_kv_bank(self, captured: bool) -> None:
         if not captured or not getattr(self, "_kv_bank_enabled", False):
@@ -1105,9 +1111,122 @@ class ChatService:
                 if int(st.get("live_pages", 0)) > self._kv_bank_max_pages:
                     await self._compute.kv_bank("compact", max_pages=self._kv_bank_max_pages)
             if self._kv_bank_path:
+                Path(self._kv_bank_path).parent.mkdir(parents=True, exist_ok=True)
                 await self._compute.kv_bank("save", path=self._kv_bank_path)
-        except ComputeError:
+        except (ComputeError, OSError):
             pass
+
+    def _get_muse_kv_fork_judge_ids(self) -> tuple[list[int], list[int], list[int]]:
+        cached = getattr(self, "_kv_fork_judge_cache", None)
+        if cached is not None:
+            return cached
+        prompt_text = (
+            "<|eot|><|start|>user<|message|>"
+            "Does the final solution above have any bug, missing edge case, wrong logic, or incomplete code? "
+            "Answer strictly Yes or No."
+            "<|eot|><|start|>assistant to=user<|message|>"
+        )
+        prompt_ids = self._encode_muse_query(prompt_text)
+        yes_ids: list[int] = []
+        no_ids: list[int] = []
+        for s in ("Yes", " Yes", "yes", " yes"):
+            ids = self._encode_muse_query(s)
+            if len(ids) == 1 and ids[0] not in yes_ids:
+                yes_ids.append(ids[0])
+        for s in ("No", " No", "no", " no"):
+            ids = self._encode_muse_query(s)
+            if len(ids) == 1 and ids[0] not in no_ids:
+                no_ids.append(ids[0])
+        self._kv_fork_judge_cache = (prompt_ids, yes_ids, no_ids)
+        return self._kv_fork_judge_cache
+
+    def _should_use_muse_kv_fork(
+        self,
+        request: ChatRequest,
+        prepared: PreparedChat,
+        kv_captured: bool,
+        kv_mounted: bool,
+    ) -> bool:
+        if not getattr(self, "_kv_fork_enabled", False):
+            return False
+        if not hasattr(self._compute, "kv_fork_generate"):
+            return False
+        if not prepared.enable_thinking or kv_captured or kv_mounted:
+            return False
+        if (prepared.mm_payload_path or prepared.grammar is not None
+                or prepared.tools or request.tools or request.stop
+                or request.ignore_eos or request.presence_penalty != 0.0
+                or request.min_p != 0.0):
+            return False
+        fork_step = int(getattr(self, "_kv_fork_step", 2400))
+        if prepared.max_new_tokens < fork_step + 512:
+            return False
+        if len(prepared.prompt_ids) + prepared.max_new_tokens >= self._max_seq_len:
+            return False
+        return True
+
+    def _build_muse_kv_fork_payload(self, request: ChatRequest, prepared: PreparedChat) -> dict[str, Any]:
+        judge_prompt_ids, judge_yes_ids, judge_no_ids = self._get_muse_kv_fork_judge_ids()
+        fork_step = int(getattr(self, "_kv_fork_step", 2400))
+        seed = int(request.seed) if request.seed is not None else 42
+        payload: dict[str, Any] = {
+            "input_ids": list(prepared.prompt_ids),
+            "max_new_tokens": int(prepared.max_new_tokens),
+            "max_branches": 2,
+            "asymmetric_crystal": True,
+            "use_dflash2": True,
+            "crystal_fork_step": fork_step,
+            "crystal_keep_ratio": 0.10,
+            "crystal_w_keep": 192,
+            "crystal_w_obs": 64,
+            "crystal_mass_bias_scale": 1.0,
+            "stop_answer_reserve": 1024,
+            "temperature": float(request.temperature),
+            "top_p": float(request.top_p),
+            "top_k": int(request.top_k),
+            "post_thinking_temperature": 0.0 if float(request.temperature) > 0.0 else -1.0,
+            "crystal_same_seed": False,
+            "seed": seed,
+            "repeat_ngram": 32,
+            "repeat_hits": 64,
+            "repeat_max_unique_4gram_ratio": 0.40,
+        }
+        if judge_prompt_ids and judge_yes_ids and judge_no_ids:
+            payload["judge_prompt_ids"] = judge_prompt_ids
+            payload["judge_yes_ids"] = judge_yes_ids
+            payload["judge_no_ids"] = judge_no_ids
+        return payload
+
+    @staticmethod
+    def _extract_kv_fork_winner(event: dict) -> tuple[list[int], str]:
+        branches = event.get("branches") or []
+        if not branches:
+            return [], "length"
+        winner_idx = int(event.get("winner_index", 0))
+        if winner_idx < 0 or winner_idx >= len(branches):
+            winner_idx = 0
+        winner = branches[winner_idx]
+        gen_ids = [int(x) for x in winner.get("generated_ids", [])]
+        raw_finish = str(winner.get("finish_reason", "length"))
+        finish = "stop" if raw_finish == "stop" else "length"
+        return gen_ids, finish
+
+    async def _try_muse_kv_fork(self, request: ChatRequest, prepared: PreparedChat) -> Optional[dict]:
+        payload = self._build_muse_kv_fork_payload(request, prepared)
+        try:
+            event = await self._compute.kv_fork_generate(payload)
+        except ComputeInvalidArgument as exc:
+            raise OpenAIProtocolError(str(exc), param=None) from exc
+        except ComputeUnavailableError as exc:
+            raise ChatServiceError(str(exc), code="service_unavailable", status=503) from exc
+        except ComputeCancelled as exc:
+            raise ChatServiceError(str(exc), code="cancelled") from exc
+        except ComputeError as exc:
+            raise ChatServiceError(str(exc), code="compute_error") from exc
+        if event is None:
+            return None
+        gen_ids, finish = self._extract_kv_fork_winner(event)
+        return {"generated_ids": gen_ids, "finish_reason": finish}
 
     async def _complete_muse_glimmer(self, request: ChatRequest) -> AssistantResult:
         prepared = await self.prepare_async(request)
@@ -1140,8 +1259,12 @@ class ChatService:
                     completion_tokens=done.completion_tokens or 0, cached_tokens=done.cached_tokens,
                     reasoning_content="".join(reasoning), reasoning_tokens=done.reasoning_tokens,
                     stop_sequence=done.stop_sequence)
-            kv_captured = await self._prepare_muse_kv_bank(request, prepared)
-            done = await self._generate(prepared, request)
+            kv_captured, kv_mounted = await self._prepare_muse_kv_bank(request, prepared)
+            done = None
+            if self._should_use_muse_kv_fork(request, prepared, kv_captured, kv_mounted):
+                done = await self._try_muse_kv_fork(request, prepared)
+            if done is None:
+                done = await self._generate(prepared, request)
             await self._finalize_muse_kv_bank(kv_captured)
             generated_ids = [int(value) for value in done.get("generated_ids", [])]
             log_tokens(generated_ids)
@@ -1386,7 +1509,48 @@ class ChatService:
             return items
 
         generated = []
-        kv_captured = await self._prepare_muse_kv_bank(request, prepared)
+        kv_captured, kv_mounted = await self._prepare_muse_kv_bank(request, prepared)
+        if self._should_use_muse_kv_fork(request, prepared, kv_captured, kv_mounted):
+            fk_done = await self._try_muse_kv_fork(request, prepared)
+            if fk_done is not None:
+                final_ids = [int(value) for value in fk_done.get("generated_ids", [])]
+                log_tokens(final_ids)
+                tracker["tokens"] = len(final_ids)
+                try:
+                    events = parser.feed_ids(final_ids)
+                    for item in collect(events):
+                        if not forced:
+                            yield item
+                    message, final_events = parser.finalize(finish_reason=str(fk_done.get("finish_reason", "")))
+                    for item in collect(final_events):
+                        if not forced:
+                            yield item
+                    for item in self._finalize_muse_message(message, state):
+                        if forced:
+                            pending.extend([item])
+                        else:
+                            yield item
+                except muse_codec.ToolParseError as exc:
+                    raise ChatServiceError(f"tool call parse failure: {exc}", code="tool_parse_failure") from exc
+                calls = message["tool_calls"]
+                self._validate_forced_calls(request, calls, str(fk_done.get("finish_reason", "")))
+                if not forced or calls:
+                    for item in pending:
+                        yield item
+                tracker["reasoning_tokens"] = parser.reasoning_tokens
+                stream_result = AssistantResult(
+                    content=message["content"], tool_calls=calls,
+                    finish_reason=map_finish_reason(str(fk_done.get("finish_reason", "")), has_tool_calls=bool(calls)),
+                    prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(final_ids),
+                    cached_tokens=None, reasoning_content=message["reasoning_content"],
+                    reasoning_tokens=parser.reasoning_tokens)
+                await self._emit_sidecar_v7_telemetry(request, stream_result)
+                yield StreamDone(
+                    stream_result.finish_reason,
+                    prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(final_ids),
+                    cached_tokens=None, speculative_stats=None,
+                    reasoning_tokens=parser.reasoning_tokens)
+                return
         stream = self._stream_open(prepared, request)
         try:
             async for event in stream:
