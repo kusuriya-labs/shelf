@@ -148,6 +148,9 @@ struct DFlash2SpecWorkspace {
     uint32_t gdn_key_heads = 0u;
     int32_t* verify_token_ids_device = nullptr;
     int32_t* decision_staging_device = nullptr;
+    int32_t* verify_upload_host_pinned = nullptr;
+    int32_t* decision_host_pinned = nullptr;
+    int host_pinned_device = -1;
     hipEvent_t draft_start_event = nullptr;
     hipEvent_t draft_stop_event = nullptr;
     hipEvent_t verify_start_event = nullptr;
@@ -174,6 +177,9 @@ struct DFlash2SpecDecoder {
     uint32_t hidden_size = 0u;
     int32_t* verify_token_ids_device = nullptr;
     int32_t* decision_staging_device = nullptr;
+    int32_t* verify_upload_host_pinned = nullptr;
+    int32_t* decision_host_pinned = nullptr;
+    int host_pinned_device = -1;
     bool device_token_bridge = false;
     bool host_proposal_visibility = false;
     std::vector<int32_t> token_history;

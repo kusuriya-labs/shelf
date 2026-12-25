@@ -24,6 +24,24 @@
 
 namespace shelf::engine {
 
+struct MuseKvForkScratch {
+    int device = -1;
+    void* d_topk = nullptr;
+    int32_t* d_yes_ids = nullptr;
+    int32_t* d_no_ids = nullptr;
+    void* d_judge_out = nullptr;
+    void* h_topk_pinned = nullptr;
+    int32_t* h_yes_ids_pinned = nullptr;
+    int32_t* h_no_ids_pinned = nullptr;
+    void* h_judge_out_pinned = nullptr;
+    int32_t* h_sampled_pinned = nullptr;
+    uint32_t max_branches = 0u;
+    bool initialized = false;
+};
+
+Status ensure_muse_kv_fork_scratch(MuseKvForkScratch& scratch, int device) noexcept;
+Status shutdown_muse_kv_fork_scratch(MuseKvForkScratch& scratch) noexcept;
+
 struct ComputeSession::Impl {
     ComputeConfig config_;
     uint32_t exec_max_tokens_ = 0;
@@ -33,6 +51,7 @@ struct ComputeSession::Impl {
     runtime::JaLangMixHandle langmix_;
     runtime::LogitBiasHandle logit_bias_;
     std::size_t startup_available_bytes_ = 0;
+    MuseKvForkScratch kv_fork_scratch_;
 
     std::optional<runtime::ParallelTopology> topology_;
     std::optional<gpu::GpuMemoryManager> memory_;

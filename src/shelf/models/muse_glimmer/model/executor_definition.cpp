@@ -278,6 +278,17 @@ Result<shelf::runtime::ModelDefinition> build_model_definition(
                 const Status kbst = global_muse_kv_bank().preallocate_device(
                     dev_id, max_seq, bt.block_table_stride, max_rows, kKvBankPreallocMaxPages);
                 if (!kbst.ok()) return kbst;
+                if (state_ref->num_global_layers > 0u && state_ref->head_dim == 128u) {
+                    const std::uint32_t crystal_seq_cap =
+                        std::max<std::uint32_t>(12288u, bt.block_table_stride * page_toks);
+                    const Status ncst = state_ref->nope_crystal_state.preallocate(
+                        state_ref->num_global_layers,
+                        state_ref->num_attention_heads,
+                        state_ref->num_key_value_heads,
+                        state_ref->head_dim,
+                        256u, 64u, crystal_seq_cap, max_rows);
+                    if (!ncst.ok()) return ncst;
+                }
             }
         }
         if (!state_ref || !muse_glimmer_sparse_env_enabled() ||

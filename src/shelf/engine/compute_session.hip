@@ -753,6 +753,12 @@ Status ComputeSession::initialize_single_gpu_runtime() {
         state.batcher_->set_prefix_cache(&state.prefix_cache_.value());
     }
 
+    if (batcher_config.enable_muse_reasoning_guard) {
+        const int kv_fork_dev = state.config_.devices.empty() ? 0 : state.config_.devices.front();
+        const Status kfst = ensure_muse_kv_fork_scratch(state.kv_fork_scratch_, kv_fork_dev);
+        if (!kfst.ok()) return kfst;
+    }
+
     if (clef_plan.enabled) {
         const std::uint32_t eff_max_prompt =
             std::min<std::uint32_t>(max_seq, runtime::kClefMaxPromptTokens);
@@ -1246,6 +1252,12 @@ Status ComputeSession::initialize_parallel_requests() {
         state.batcher_->set_prefix_cache(&state.prefix_cache_.value());
     }
 
+    if (batcher_config.enable_muse_reasoning_guard && state.tp_coordinator_ != nullptr) {
+        const Status kfst = ensure_muse_kv_fork_scratch(
+            state.kv_fork_scratch_, state.tp_coordinator_->tp_rank_device(0u));
+        if (!kfst.ok()) return kfst;
+    }
+
     return Status::make_ok();
 }
 
@@ -1599,6 +1611,10 @@ Status ComputeSession::shutdown() {
         if (!st.ok()) return st;
     }
     first_error = release_requests();
+    {
+        const Status kfst = shutdown_muse_kv_fork_scratch(state.kv_fork_scratch_);
+        if (!kfst.ok() && first_error.ok()) first_error = kfst;
+    }
     {
         const Status kbst = shelf::muse_glimmer::global_muse_kv_bank().shutdown();
         if (!kbst.ok() && first_error.ok()) first_error = kbst;

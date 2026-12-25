@@ -1,5 +1,6 @@
 #include <shelf/models/muse_glimmer/kernels/nope_crystal_spike.h>
 
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/inference/state/swa_ring_kv_pool.h>
@@ -1187,6 +1188,20 @@ MuseNopeCrystalConfig read_nope_crystal_config_from_env() noexcept {
     return cfg;
 }
 
+Status MuseNopeCrystalSpikeState::preallocate(
+    std::uint32_t num_global_layers,
+    std::uint32_t q_heads,
+    std::uint32_t kv_heads,
+    std::uint32_t head_dim,
+    std::uint32_t max_obs_q,
+    std::uint32_t max_prompt_q,
+    std::uint32_t max_seq_cap,
+    std::uint32_t max_rows) {
+    return ensure_buffers(
+        num_global_layers, q_heads, kv_heads, head_dim,
+        max_obs_q, max_prompt_q, max_seq_cap, max_rows);
+}
+
 Status MuseNopeCrystalSpikeState::ensure_buffers(
     std::uint32_t num_global_layers,
     std::uint32_t q_heads,
@@ -1198,28 +1213,31 @@ Status MuseNopeCrystalSpikeState::ensure_buffers(
     std::uint32_t max_rows) {
     int dev = 0;
     (void)hipGetDevice(&dev);
-    if (d_recent_q_ != nullptr &&
-        device_id_ == dev &&
-        num_global_layers_ == num_global_layers &&
-        q_heads_ == q_heads &&
-        kv_heads_ == kv_heads &&
-        head_dim_ == head_dim &&
-        max_obs_q_ >= max_obs_q &&
-        max_prompt_q_ >= max_prompt_q &&
-        max_seq_cap_ >= max_seq_cap &&
-        max_rows_cap_ >= max_rows) {
-        return Status::make_ok();
+    if (d_recent_q_ != nullptr) {
+        if (device_id_ == dev &&
+            num_global_layers_ == num_global_layers &&
+            q_heads_ == q_heads &&
+            kv_heads_ == kv_heads &&
+            head_dim_ == head_dim &&
+            max_obs_q_ >= max_obs_q &&
+            max_prompt_q_ >= max_prompt_q &&
+            max_seq_cap_ >= max_seq_cap &&
+            max_rows_cap_ >= max_rows) {
+            return Status::make_ok();
+        }
+        return Status::out_of_range(
+            "nope_crystal buffers exceeded preallocated capacity", __FILE__, __LINE__);
     }
-    (void)shutdown();
     device_id_ = dev;
     num_global_layers_ = num_global_layers;
     q_heads_ = q_heads;
     kv_heads_ = kv_heads;
     head_dim_ = head_dim;
-    max_obs_q_ = std::max<std::uint32_t>(64u, max_obs_q);
-    max_prompt_q_ = std::max<std::uint32_t>(32u, max_prompt_q);
+    max_obs_q_ = std::max<std::uint32_t>(256u, max_obs_q);
+    max_prompt_q_ = std::max<std::uint32_t>(64u, max_prompt_q);
     max_seq_cap_ = std::max<std::uint32_t>(12288u, max_seq_cap);
-    max_rows_cap_ = std::max<std::uint32_t>(256u, max_rows);
+    max_tmp_cap_ = std::min<std::uint32_t>(max_seq_cap_, 16384u);
+    max_rows_cap_ = std::max<std::uint32_t>(8192u, max_rows);
 
     const std::size_t q_row_elems = static_cast<std::size_t>(q_heads_) * head_dim_;
     const std::size_t kv_row_elems = static_cast<std::size_t>(kv_heads_) * head_dim_;
@@ -1228,6 +1246,14 @@ Status MuseNopeCrystalSpikeState::ensure_buffers(
         if (hipMalloc(ptr, count * sizeof(**ptr)) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("nope_crystal hipMalloc", "allocation failed", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    };
+    auto alloc_host_pinned = [&](auto** ptr, std::size_t count) -> Status {
+        if (hipHostMalloc(reinterpret_cast<void**>(ptr), count * sizeof(**ptr),
+                          hipHostMallocDefault) != hipSuccess) {
+            (void)shutdown();
+            return Status::hip_error("nope_crystal hipHostMalloc", "allocation failed", __FILE__, __LINE__);
         }
         return Status::make_ok();
     };
@@ -1244,9 +1270,9 @@ Status MuseNopeCrystalSpikeState::ensure_buffers(
     if (!s.ok()) return s;
     s = alloc_buf(&d_drop_pos_, max_seq_cap_);
     if (!s.ok()) return s;
-    s = alloc_buf(&d_tmp_k_, static_cast<std::size_t>(max_seq_cap_) * kv_row_elems);
+    s = alloc_buf(&d_tmp_k_, static_cast<std::size_t>(max_tmp_cap_) * kv_row_elems);
     if (!s.ok()) return s;
-    s = alloc_buf(&d_tmp_v_, static_cast<std::size_t>(max_seq_cap_) * kv_row_elems);
+    s = alloc_buf(&d_tmp_v_, static_cast<std::size_t>(max_tmp_cap_) * kv_row_elems);
     if (!s.ok()) return s;
     s = alloc_buf(&d_mass_k_all_, static_cast<std::size_t>(num_global_layers_) * kv_row_elems);
     if (!s.ok()) return s;
@@ -1261,6 +1287,26 @@ Status MuseNopeCrystalSpikeState::ensure_buffers(
     s = alloc_buf(&d_row_mass_bias_, max_rows_cap_);
     if (!s.ok()) return s;
     s = alloc_buf(&d_row_mass_slot_flag_, max_rows_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_row_slots_, max_rows_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_row_pos_, max_rows_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_shifted_pre_, max_rows_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_shifted_post_, max_rows_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_row_swa_floor_, max_rows_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_row_mass_bias_, max_rows_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_row_mass_flag_, max_rows_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_scores_, max_seq_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_sel_pos_, max_seq_cap_);
+    if (!s.ok()) return s;
+    s = alloc_host_pinned(&h_drop_pos_, max_seq_cap_);
     if (!s.ok()) return s;
     return Status::make_ok();
 }
@@ -1313,11 +1359,9 @@ Status MuseNopeCrystalSpikeState::prepare_step(
         }
     }
 
-    h_row_slots_.resize(rows);
-    h_row_pos_.resize(rows);
-    if (hipMemcpyAsync(h_row_slots_.data(), ctx.row_sequence_slots,
+    if (hipMemcpyAsync(h_row_slots_, ctx.row_sequence_slots,
                        rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipMemcpyAsync(h_row_pos_.data(), ctx.row_positions,
+        hipMemcpyAsync(h_row_pos_, ctx.row_positions,
                        rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess) {
         return Status::hip_error("nope_crystal D2H row meta", "failed", __FILE__, __LINE__);
@@ -1462,12 +1506,6 @@ Status MuseNopeCrystalSpikeState::prepare_step(
         return false;
     };
 
-    h_shifted_pre_.resize(rows);
-    h_shifted_post_.resize(rows);
-    h_row_swa_floor_.resize(rows);
-    h_row_mass_bias_.resize(rows);
-    h_row_mass_flag_.resize(rows);
-
     bool any_compacted = false;
     bool any_swa_floor = false;
     bool any_mass = false;
@@ -1501,11 +1539,11 @@ Status MuseNopeCrystalSpikeState::prepare_step(
     out_plan.max_vis_reduction = (min_drop_among_all == UINT32_MAX) ? 0u : min_drop_among_all;
 
     if (any_compacted) {
-        if (hipMemcpyAsync(d_shifted_pos_pre_, h_shifted_pre_.data(), rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
-            hipMemcpyAsync(d_shifted_pos_post_, h_shifted_post_.data(), rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
-            hipMemcpyAsync(d_row_swa_floor_, h_row_swa_floor_.data(), rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
-            hipMemcpyAsync(d_row_mass_bias_, h_row_mass_bias_.data(), rows * sizeof(float), hipMemcpyHostToDevice, stream) != hipSuccess ||
-            hipMemcpyAsync(d_row_mass_slot_flag_, h_row_mass_flag_.data(), rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess) {
+        if (hipMemcpyAsync(d_shifted_pos_pre_, h_shifted_pre_, rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_shifted_pos_post_, h_shifted_post_, rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_row_swa_floor_, h_row_swa_floor_, rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_row_mass_bias_, h_row_mass_bias_, rows * sizeof(float), hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_row_mass_slot_flag_, h_row_mass_flag_, rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, stream) != hipSuccess) {
             return Status::hip_error("nope_crystal H2D plan arrays", "failed", __FILE__, __LINE__);
         }
         out_plan.shifted_positions_pre_append = d_shifted_pos_pre_;
@@ -1636,8 +1674,12 @@ Status MuseNopeCrystalSpikeState::on_global_layer_post_append(
                 total_vis, mid_begin, mid_end, d_scores_);
         }
 
-        h_scores_.resize(mid_len);
-        if (hipMemcpyAsync(h_scores_.data(), d_scores_, static_cast<std::size_t>(mid_len) * sizeof(float),
+        const std::uint32_t gather_rows = keep_len + f.w_keep;
+        if (mid_len > max_seq_cap_ || gather_rows > max_tmp_cap_) {
+            return Status::out_of_range(
+                "nope_crystal gather_rows exceeds preallocated scratch", __FILE__, __LINE__);
+        }
+        if (hipMemcpyAsync(h_scores_, d_scores_, static_cast<std::size_t>(mid_len) * sizeof(float),
                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
             return Status::hip_error("nope_crystal D2H scores", "failed", __FILE__, __LINE__);
@@ -1655,24 +1697,22 @@ Status MuseNopeCrystalSpikeState::on_global_layer_post_append(
         double total_mass = 0.0;
         double kept_mass = 0.0;
         for (std::uint32_t i = 0u; i < mid_len; ++i) total_mass += static_cast<double>(h_scores_[i]);
-        h_sel_pos_.resize(keep_len);
         for (std::uint32_t i = 0u; i < keep_len; ++i) {
             const std::uint32_t idx = order[i];
             kept_mass += static_cast<double>(h_scores_[idx]);
             h_sel_pos_[i] = mid_begin + idx;
         }
-        std::sort(h_sel_pos_.begin(), h_sel_pos_.end());
+        std::sort(h_sel_pos_, h_sel_pos_ + keep_len);
         if (total_mass > 1e-12) {
             tr.mass_ratio_sum += kept_mass / total_mass;
             tr.mass_ratio_layers += 1u;
         }
 
-        if (hipMemcpyAsync(d_sel_pos_, h_sel_pos_.data(), static_cast<std::size_t>(keep_len) * sizeof(std::uint32_t),
+        if (hipMemcpyAsync(d_sel_pos_, h_sel_pos_, static_cast<std::size_t>(keep_len) * sizeof(std::uint32_t),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
             return Status::hip_error("nope_crystal H2D sel_pos", "failed", __FILE__, __LINE__);
         }
 
-        const std::uint32_t gather_rows = keep_len + f.w_keep;
         if (plan.is_rotg4) {
             hipLaunchKernelGGL(
                 muse_crystal_gather_rotg4_kernel,
@@ -1691,11 +1731,10 @@ Status MuseNopeCrystalSpikeState::on_global_layer_post_append(
         }
 
         if (f.mass_bias_scale > 0.0f && drop_len > 0u) {
-            h_drop_pos_.resize(drop_len);
             for (std::uint32_t i = 0u; i < drop_len; ++i) {
                 h_drop_pos_[i] = mid_begin + order[keep_len + i];
             }
-            if (hipMemcpyAsync(d_drop_pos_, h_drop_pos_.data(),
+            if (hipMemcpyAsync(d_drop_pos_, h_drop_pos_,
                                static_cast<std::size_t>(drop_len) * sizeof(std::uint32_t),
                                hipMemcpyHostToDevice, stream) != hipSuccess) {
                 return Status::hip_error("nope_crystal H2D drop_pos", "failed", __FILE__, __LINE__);
@@ -1878,9 +1917,33 @@ MuseNopeCrystalMcuView MuseNopeCrystalSpikeState::mcu_view() const noexcept {
 }
 
 Status MuseNopeCrystalSpikeState::shutdown() noexcept {
-    auto free_ptr = [](auto*& p) {
+    Status first_error = Status::make_ok();
+    std::optional<gpu::ScopedDevice> dev_scope;
+    if (device_id_ >= 0) {
+        auto sc = gpu::ScopedDevice::create(device_id_);
+        if (sc.ok()) {
+            dev_scope.emplace(sc.release());
+        } else if (first_error.ok()) {
+            first_error = sc.status();
+        }
+    }
+    auto free_ptr = [&](auto*& p) {
         if (p != nullptr) {
-            (void)hipFree(p);
+            const hipError_t err = hipFree(p);
+            if (err != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("nope_crystal hipFree", hipGetErrorString(err),
+                                                __FILE__, __LINE__);
+            }
+            p = nullptr;
+        }
+    };
+    auto free_host_pinned = [&](auto*& p) {
+        if (p != nullptr) {
+            const hipError_t err = hipHostFree(p);
+            if (err != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("nope_crystal hipHostFree", hipGetErrorString(err),
+                                                __FILE__, __LINE__);
+            }
             p = nullptr;
         }
     };
@@ -1899,6 +1962,16 @@ Status MuseNopeCrystalSpikeState::shutdown() noexcept {
     free_ptr(d_row_swa_floor_);
     free_ptr(d_row_mass_bias_);
     free_ptr(d_row_mass_slot_flag_);
+    free_host_pinned(h_row_slots_);
+    free_host_pinned(h_row_pos_);
+    free_host_pinned(h_shifted_pre_);
+    free_host_pinned(h_shifted_post_);
+    free_host_pinned(h_row_swa_floor_);
+    free_host_pinned(h_row_mass_bias_);
+    free_host_pinned(h_row_mass_flag_);
+    free_host_pinned(h_scores_);
+    free_host_pinned(h_sel_pos_);
+    free_host_pinned(h_drop_pos_);
     num_global_layers_ = 0u;
     q_heads_ = 0u;
     kv_heads_ = 0u;
@@ -1906,10 +1979,11 @@ Status MuseNopeCrystalSpikeState::shutdown() noexcept {
     max_obs_q_ = 0u;
     max_prompt_q_ = 0u;
     max_seq_cap_ = 0u;
+    max_tmp_cap_ = 0u;
     max_rows_cap_ = 0u;
     device_id_ = -1;
     slots_.clear();
-    return Status::make_ok();
+    return first_error;
 }
 
 }

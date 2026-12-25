@@ -156,6 +156,16 @@ public:
 
     MuseNopeCrystalMcuView mcu_view() const noexcept;
 
+    Status preallocate(
+        std::uint32_t num_global_layers,
+        std::uint32_t q_heads,
+        std::uint32_t kv_heads,
+        std::uint32_t head_dim,
+        std::uint32_t max_obs_q,
+        std::uint32_t max_prompt_q,
+        std::uint32_t max_seq_cap,
+        std::uint32_t max_rows);
+
     Status shutdown() noexcept;
 
 private:
@@ -215,6 +225,7 @@ private:
     std::uint32_t max_obs_q_ = 0u;
     std::uint32_t max_prompt_q_ = 0u;
     std::uint32_t max_seq_cap_ = 0u;
+    std::uint32_t max_tmp_cap_ = 0u;
     std::uint32_t max_rows_cap_ = 0u;
     int device_id_ = -1;
     std::uint64_t session_epoch_seen_ = 0u;
@@ -236,19 +247,20 @@ private:
     float* d_row_mass_bias_ = nullptr;
     std::uint32_t* d_row_mass_slot_flag_ = nullptr;
 
+    std::uint32_t* h_row_slots_ = nullptr;
+    std::uint32_t* h_row_pos_ = nullptr;
+    std::uint32_t* h_shifted_pre_ = nullptr;
+    std::uint32_t* h_shifted_post_ = nullptr;
+    std::uint32_t* h_row_swa_floor_ = nullptr;
+    float* h_row_mass_bias_ = nullptr;
+    std::uint32_t* h_row_mass_flag_ = nullptr;
+    float* h_scores_ = nullptr;
+    std::uint32_t* h_sel_pos_ = nullptr;
+    std::uint32_t* h_drop_pos_ = nullptr;
+
     std::vector<SlotTrack> slots_;
     std::vector<FireReq> step_fires_;
     std::vector<RecordQReq> step_rec_qs_;
-    std::vector<std::uint32_t> h_row_slots_;
-    std::vector<std::uint32_t> h_row_pos_;
-    std::vector<std::uint32_t> h_shifted_pre_;
-    std::vector<std::uint32_t> h_shifted_post_;
-    std::vector<std::uint32_t> h_row_swa_floor_;
-    std::vector<float> h_row_mass_bias_;
-    std::vector<std::uint32_t> h_row_mass_flag_;
-    std::vector<float> h_scores_;
-    std::vector<std::uint32_t> h_sel_pos_;
-    std::vector<std::uint32_t> h_drop_pos_;
 };
 
 }

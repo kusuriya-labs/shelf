@@ -31,6 +31,7 @@ namespace {
 
 constexpr uint32_t kKvForkTopK = 8u;
 constexpr uint32_t kKvForkMaxJudgeIds = 16u;
+constexpr uint32_t kKvForkScratchMaxBranches = 8u;
 
 struct TopKOut {
     float vals[kKvForkTopK];
@@ -330,6 +331,116 @@ Result<state::PagedSequenceState> fork_sequence_cow_swa(
 
 }
 
+Status ensure_muse_kv_fork_scratch(MuseKvForkScratch& scratch, int device) noexcept {
+    if (scratch.initialized && scratch.device == device &&
+        scratch.max_branches >= kKvForkScratchMaxBranches) {
+        return Status::make_ok();
+    }
+    if (scratch.initialized) {
+        const Status st = shutdown_muse_kv_fork_scratch(scratch);
+        if (!st.ok()) return st;
+    }
+    auto dev_scope = gpu::ScopedDevice::create(device);
+    if (!dev_scope.ok()) return dev_scope.status();
+
+    const hipError_t e1 = hipMalloc(&scratch.d_topk, sizeof(TopKOut));
+    const hipError_t e2 = (e1 == hipSuccess)
+        ? hipMalloc(&scratch.d_yes_ids, kKvForkMaxJudgeIds * sizeof(int32_t))
+        : e1;
+    const hipError_t e3 = (e2 == hipSuccess)
+        ? hipMalloc(&scratch.d_no_ids, kKvForkMaxJudgeIds * sizeof(int32_t))
+        : e2;
+    const hipError_t e4 = (e3 == hipSuccess)
+        ? hipMalloc(&scratch.d_judge_out, kKvForkScratchMaxBranches * sizeof(JudgeRowOut))
+        : e3;
+    const hipError_t e5 = (e4 == hipSuccess)
+        ? hipHostMalloc(&scratch.h_topk_pinned, sizeof(TopKOut), hipHostMallocDefault)
+        : e4;
+    const hipError_t e6 = (e5 == hipSuccess)
+        ? hipHostMalloc(reinterpret_cast<void**>(&scratch.h_yes_ids_pinned),
+                        kKvForkMaxJudgeIds * sizeof(int32_t), hipHostMallocDefault)
+        : e5;
+    const hipError_t e7 = (e6 == hipSuccess)
+        ? hipHostMalloc(reinterpret_cast<void**>(&scratch.h_no_ids_pinned),
+                        kKvForkMaxJudgeIds * sizeof(int32_t), hipHostMallocDefault)
+        : e6;
+    const hipError_t e8 = (e7 == hipSuccess)
+        ? hipHostMalloc(&scratch.h_judge_out_pinned,
+                        kKvForkScratchMaxBranches * sizeof(JudgeRowOut), hipHostMallocDefault)
+        : e7;
+    const hipError_t e9 = (e8 == hipSuccess)
+        ? hipHostMalloc(reinterpret_cast<void**>(&scratch.h_sampled_pinned),
+                        kKvForkScratchMaxBranches * sizeof(int32_t), hipHostMallocDefault)
+        : e8;
+    if (e9 != hipSuccess) {
+        scratch.device = device;
+        (void)shutdown_muse_kv_fork_scratch(scratch);
+        return Status::hip_error("kv_fork scratch alloc", hipGetErrorString(e9), __FILE__, __LINE__);
+    }
+    scratch.device = device;
+    scratch.max_branches = kKvForkScratchMaxBranches;
+    scratch.initialized = true;
+    return Status::make_ok();
+}
+
+Status shutdown_muse_kv_fork_scratch(MuseKvForkScratch& scratch) noexcept {
+    Status first_error = Status::make_ok();
+    auto note = [&](hipError_t err, const char* tag) noexcept {
+        if (err != hipSuccess && first_error.ok()) {
+            first_error = Status::hip_error(tag, hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    };
+    std::optional<gpu::ScopedDevice> dev_scope;
+    if (scratch.device >= 0) {
+        auto sc = gpu::ScopedDevice::create(scratch.device);
+        if (sc.ok()) {
+            dev_scope.emplace(sc.release());
+        } else if (first_error.ok()) {
+            first_error = sc.status();
+        }
+    }
+    if (scratch.d_topk != nullptr) {
+        note(hipFree(scratch.d_topk), "kv_fork hipFree d_topk");
+        scratch.d_topk = nullptr;
+    }
+    if (scratch.d_yes_ids != nullptr) {
+        note(hipFree(scratch.d_yes_ids), "kv_fork hipFree d_yes_ids");
+        scratch.d_yes_ids = nullptr;
+    }
+    if (scratch.d_no_ids != nullptr) {
+        note(hipFree(scratch.d_no_ids), "kv_fork hipFree d_no_ids");
+        scratch.d_no_ids = nullptr;
+    }
+    if (scratch.d_judge_out != nullptr) {
+        note(hipFree(scratch.d_judge_out), "kv_fork hipFree d_judge_out");
+        scratch.d_judge_out = nullptr;
+    }
+    if (scratch.h_topk_pinned != nullptr) {
+        note(hipHostFree(scratch.h_topk_pinned), "kv_fork hipHostFree h_topk_pinned");
+        scratch.h_topk_pinned = nullptr;
+    }
+    if (scratch.h_yes_ids_pinned != nullptr) {
+        note(hipHostFree(scratch.h_yes_ids_pinned), "kv_fork hipHostFree h_yes_ids_pinned");
+        scratch.h_yes_ids_pinned = nullptr;
+    }
+    if (scratch.h_no_ids_pinned != nullptr) {
+        note(hipHostFree(scratch.h_no_ids_pinned), "kv_fork hipHostFree h_no_ids_pinned");
+        scratch.h_no_ids_pinned = nullptr;
+    }
+    if (scratch.h_judge_out_pinned != nullptr) {
+        note(hipHostFree(scratch.h_judge_out_pinned), "kv_fork hipHostFree h_judge_out_pinned");
+        scratch.h_judge_out_pinned = nullptr;
+    }
+    if (scratch.h_sampled_pinned != nullptr) {
+        note(hipHostFree(scratch.h_sampled_pinned), "kv_fork hipHostFree h_sampled_pinned");
+        scratch.h_sampled_pinned = nullptr;
+    }
+    scratch.device = -1;
+    scratch.max_branches = 0u;
+    scratch.initialized = false;
+    return first_error;
+}
+
 Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkRequest& req) {
     if (!impl_ || impl_->shutdown_) {
         return Status::invalid_state("compute session is shut down", __FILE__, __LINE__);
@@ -401,10 +512,24 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     std::unordered_set<int32_t> boundary_set(
         req.structural_boundary_ids.begin(), req.structural_boundary_ids.end());
 
-    TopKOut* d_topk = nullptr;
-    int32_t* d_yes_ids = nullptr;
-    int32_t* d_no_ids = nullptr;
-    JudgeRowOut* d_judge_out = nullptr;
+    const int scratch_dev = (tp != nullptr)
+        ? tp->tp_rank_device(0u)
+        : (impl_->config_.devices.empty() ? 0 : impl_->config_.devices.front());
+    if (!impl_->kv_fork_scratch_.initialized || impl_->kv_fork_scratch_.device != scratch_dev) {
+        pause_resident();
+        const Status sc_st = ensure_muse_kv_fork_scratch(impl_->kv_fork_scratch_, scratch_dev);
+        if (!sc_st.ok()) return sc_st;
+    }
+    auto& scratch = impl_->kv_fork_scratch_;
+    TopKOut* d_topk = static_cast<TopKOut*>(scratch.d_topk);
+    int32_t* d_yes_ids = scratch.d_yes_ids;
+    int32_t* d_no_ids = scratch.d_no_ids;
+    JudgeRowOut* d_judge_out = static_cast<JudgeRowOut*>(scratch.d_judge_out);
+    TopKOut* h_topk_pinned = static_cast<TopKOut*>(scratch.h_topk_pinned);
+    int32_t* h_yes_ids_pinned = scratch.h_yes_ids_pinned;
+    int32_t* h_no_ids_pinned = scratch.h_no_ids_pinned;
+    JudgeRowOut* h_judge_out_pinned = static_cast<JudgeRowOut*>(scratch.h_judge_out_pinned);
+    int32_t* h_sampled_pinned = scratch.h_sampled_pinned;
     std::vector<ForkBranch> branches;
     bool crystal_session_started = false;
 
@@ -450,19 +575,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             release_branch_seq(b);
         }
         (void)hipStreamSynchronize(stream);
-        if (d_topk != nullptr) (void)hipFree(d_topk);
-        if (d_yes_ids != nullptr) (void)hipFree(d_yes_ids);
-        if (d_no_ids != nullptr) (void)hipFree(d_no_ids);
-        if (d_judge_out != nullptr) (void)hipFree(d_judge_out);
     };
-
-    if (hipMalloc(&d_topk, sizeof(TopKOut)) != hipSuccess ||
-        hipMalloc(&d_yes_ids, kKvForkMaxJudgeIds * sizeof(int32_t)) != hipSuccess ||
-        hipMalloc(&d_no_ids, kKvForkMaxJudgeIds * sizeof(int32_t)) != hipSuccess ||
-        hipMalloc(&d_judge_out, target_branches * sizeof(JudgeRowOut)) != hipSuccess) {
-        cleanup();
-        return Status::hip_error("kv_fork hipMalloc", "allocation failed", __FILE__, __LINE__);
-    }
 
     auto extract_topk = [&](const gpu::Tensor& logits_tensor, TopKOut& out_host) -> Status {
         if (logits_tensor.ndim() < 2u || logits_tensor.dim(0) < 1u) {
@@ -483,10 +596,11 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         } else {
             return Status::unsupported("kv_fork: unsupported logits element size", __FILE__, __LINE__);
         }
-        if (hipMemcpyAsync(&out_host, d_topk, sizeof(TopKOut), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        if (hipMemcpyAsync(h_topk_pinned, d_topk, sizeof(TopKOut), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
             return Status::hip_error("kv_fork D2H topk", "failed", __FILE__, __LINE__);
         }
+        out_host = *h_topk_pinned;
         return Status::make_ok();
     };
 
@@ -693,6 +807,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 std::vector<uint32_t> saved_tokens(
                     prefix_u32.begin(),
                     prefix_u32.begin() + static_cast<std::ptrdiff_t>(offset));
+                pause_resident();
                 const Status sst = prefix_cache->save_input_boundary(
                     *branches[0].seq, saved_tokens, offset, stream, ring_ptr);
                 if (sst.ok()) {
@@ -826,6 +941,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             }
         }
 
+        pause_resident();
         const hipError_t sync_err = hipStreamSynchronize(stream);
         release_dflash();
         if (sync_err != hipSuccess) {
@@ -919,13 +1035,14 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             }
             if (is_last) {
                 if (pref_stoch) {
-                    if (hipMemcpyAsync(&sampled_first_tok,
+                    if (hipMemcpyAsync(h_sampled_pinned,
                                        out_res.value().sampled_tokens.data<int32_t>(),
                                        sizeof(int32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                         hipStreamSynchronize(stream) != hipSuccess) {
                         cleanup();
                         return Status::hip_error("kv_fork D2H prefill sample", "failed", __FILE__, __LINE__);
                     }
+                    sampled_first_tok = h_sampled_pinned[0];
                 } else {
                     Status tst = extract_topk(out_res.value().logits, topk);
                     if (!tst.ok()) {
@@ -944,6 +1061,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                     std::vector<uint32_t> saved_tokens(
                         prefix_u32.begin(),
                         prefix_u32.begin() + static_cast<std::ptrdiff_t>(pref_off));
+                    pause_resident();
                     const Status sst = prefix_cache->save_input_boundary(
                         *branches[0].seq, saved_tokens, pref_off, stream, nullptr);
                     if (sst.ok()) {
@@ -1130,6 +1248,8 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                             }
                         }
                         if (chosen_toks.size() >= 2u) {
+                            pause_resident();
+                            (void)hipStreamSynchronize(stream);
                             branches.resize(chosen_toks.size());
                             ForkBranch& p_ref = branches[0];
                             p_ref.fork_token = chosen_toks[0];
@@ -1189,12 +1309,13 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 }
                 next_tok = topk.ids[0];
             } else {
-                if (hipMemcpyAsync(&next_tok, out_res.value().sampled_tokens.data<int32_t>(),
+                if (hipMemcpyAsync(h_sampled_pinned, out_res.value().sampled_tokens.data<int32_t>(),
                                    sizeof(int32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess) {
                     cleanup();
                     return Status::hip_error("kv_fork D2H sample", "failed", __FILE__, __LINE__);
                 }
+                next_tok = h_sampled_pinned[0];
             }
 
             parent.generated.push_back(next_tok);
@@ -1541,12 +1662,18 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
 
         std::vector<int32_t> sampled_host(sample_outputs, 0);
         if (sample_outputs > 0u) {
-            if (hipMemcpyAsync(sampled_host.data(), out_res.value().sampled_tokens.data<int32_t>(),
+            int32_t* sample_dst = (sample_outputs <= kKvForkScratchMaxBranches)
+                ? h_sampled_pinned
+                : sampled_host.data();
+            if (hipMemcpyAsync(sample_dst, out_res.value().sampled_tokens.data<int32_t>(),
                                static_cast<std::size_t>(sample_outputs) * sizeof(int32_t),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 hipStreamSynchronize(stream) != hipSuccess) {
                 cleanup();
                 return Status::hip_error("kv_fork batch D2H sample", "failed", __FILE__, __LINE__);
+            }
+            if (sample_dst == h_sampled_pinned) {
+                std::copy_n(h_sampled_pinned, sample_outputs, sampled_host.begin());
             }
         }
 
@@ -1603,6 +1730,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     }
 
     if (!pf_dflash.empty()) {
+        pause_resident();
         (void)hipStreamSynchronize(stream);
         release_all_post_fork_dflash();
     }
@@ -1672,9 +1800,11 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 if (jout.ok() && jout.value().logits.ndim() >= 2u && jout.value().logits.dim(0) >= J) {
                     const uint32_t vocab = static_cast<uint32_t>(jout.value().logits.dim(1));
                     const uint32_t stride = static_cast<uint32_t>(jout.value().logits.strides_data()[0]);
-                    if (hipMemcpyAsync(d_yes_ids, req.judge_yes_ids.data(), yes_count * sizeof(int32_t),
+                    std::copy_n(req.judge_yes_ids.data(), yes_count, h_yes_ids_pinned);
+                    std::copy_n(req.judge_no_ids.data(), no_count, h_no_ids_pinned);
+                    if (hipMemcpyAsync(d_yes_ids, h_yes_ids_pinned, yes_count * sizeof(int32_t),
                                        hipMemcpyHostToDevice, stream) == hipSuccess &&
-                        hipMemcpyAsync(d_no_ids, req.judge_no_ids.data(), no_count * sizeof(int32_t),
+                        hipMemcpyAsync(d_no_ids, h_no_ids_pinned, no_count * sizeof(int32_t),
                                        hipMemcpyHostToDevice, stream) == hipSuccess) {
                         if (jout.value().logits.element_size() == sizeof(float)) {
                             hipLaunchKernelGGL(
@@ -1689,14 +1819,14 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                                 jout.value().logits.data<bf16_t>(), stride, vocab, J,
                                 d_yes_ids, yes_count, d_no_ids, no_count, d_judge_out);
                         }
-                        std::vector<JudgeRowOut> h_judge(J);
-                        if (hipMemcpyAsync(h_judge.data(), d_judge_out, J * sizeof(JudgeRowOut),
+                        if (J <= kKvForkScratchMaxBranches &&
+                            hipMemcpyAsync(h_judge_out_pinned, d_judge_out, J * sizeof(JudgeRowOut),
                                            hipMemcpyDeviceToHost, stream) == hipSuccess &&
                             hipStreamSynchronize(stream) == hipSuccess) {
                             for (uint32_t i = 0u; i < J; ++i) {
                                 ForkBranch& br = branches[judge_indices[i]];
-                                br.judge_logit_yes = logsumexp_span(h_judge[i].yes_logits, yes_count);
-                                br.judge_logit_no = logsumexp_span(h_judge[i].no_logits, no_count);
+                                br.judge_logit_yes = logsumexp_span(h_judge_out_pinned[i].yes_logits, yes_count);
+                                br.judge_logit_no = logsumexp_span(h_judge_out_pinned[i].no_logits, no_count);
                                 br.judge_score = br.judge_logit_no - br.judge_logit_yes;
                                 br.judged = true;
                             }

@@ -429,6 +429,21 @@ Result<DFlash2SpecWorkspace> create_spec_workspace_impl(
         if (!decision_alloc.ok()) return decision_alloc.status();
         workspace.decision_staging_device =
             static_cast<int32_t*>(decision_alloc.release().data());
+        int32_t* up_pinned = nullptr;
+        int32_t* dec_pinned = nullptr;
+        if (hipHostMalloc(reinterpret_cast<void**>(&up_pinned),
+                          kDFlash2SpecMaxVerifyRows * sizeof(int32_t),
+                          hipHostMallocDefault) == hipSuccess) {
+            if (hipHostMalloc(reinterpret_cast<void**>(&dec_pinned),
+                              2u * kDFlash2SpecMaxVerifyRows * sizeof(int32_t),
+                              hipHostMallocDefault) == hipSuccess) {
+                workspace.verify_upload_host_pinned = up_pinned;
+                workspace.decision_host_pinned = dec_pinned;
+                workspace.host_pinned_device = bindings.front().device;
+            } else {
+                (void)hipHostFree(up_pinned);
+            }
+        }
     }
 
     {
@@ -665,6 +680,9 @@ Status bind_dflash2_spec_workspace(
     decoder.gdn_key_heads = workspace.gdn_key_heads;
     decoder.verify_token_ids_device = workspace.verify_token_ids_device;
     decoder.decision_staging_device = workspace.decision_staging_device;
+    decoder.verify_upload_host_pinned = workspace.verify_upload_host_pinned;
+    decoder.decision_host_pinned = workspace.decision_host_pinned;
+    decoder.host_pinned_device = workspace.host_pinned_device;
     decoder.draft_start_event = workspace.draft_start_event;
     decoder.draft_stop_event = workspace.draft_stop_event;
     decoder.verify_start_event = workspace.verify_start_event;
@@ -723,6 +741,29 @@ Status shutdown_dflash2_spec_workspace(DFlash2SpecWorkspace& workspace) noexcept
     workspace.gdn_ranks.clear();
     workspace.verify_token_ids_device = nullptr;
     workspace.decision_staging_device = nullptr;
+    if (workspace.verify_upload_host_pinned != nullptr || workspace.decision_host_pinned != nullptr) {
+        int prev_dev = -1;
+        const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+        if (workspace.host_pinned_device >= 0) (void)hipSetDevice(workspace.host_pinned_device);
+        if (workspace.verify_upload_host_pinned != nullptr) {
+            const hipError_t e = hipHostFree(workspace.verify_upload_host_pinned);
+            if (e != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("hipHostFree dflash2 verify_upload_host_pinned",
+                                                hipGetErrorString(e), __FILE__, __LINE__);
+            }
+            workspace.verify_upload_host_pinned = nullptr;
+        }
+        if (workspace.decision_host_pinned != nullptr) {
+            const hipError_t e = hipHostFree(workspace.decision_host_pinned);
+            if (e != hipSuccess && first_error.ok()) {
+                first_error = Status::hip_error("hipHostFree dflash2 decision_host_pinned",
+                                                hipGetErrorString(e), __FILE__, __LINE__);
+            }
+            workspace.decision_host_pinned = nullptr;
+        }
+        workspace.host_pinned_device = -1;
+        if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+    }
     workspace.gdn_snapshot_bytes = 0u;
     workspace.gdn_compact_bytes = 0u;
     workspace.gdn_key_heads = 0u;
@@ -816,10 +857,36 @@ Status dflash2_spec_decoder_shutdown(DFlash2SpecDecoder& decoder) noexcept {
                 if (!history_st.ok() && first_error.ok()) first_error = history_st;
             }
         }
+        if (decoder.verify_upload_host_pinned != nullptr || decoder.decision_host_pinned != nullptr) {
+            int prev_dev = -1;
+            const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess);
+            if (decoder.host_pinned_device >= 0) (void)hipSetDevice(decoder.host_pinned_device);
+            if (decoder.verify_upload_host_pinned != nullptr) {
+                const hipError_t e = hipHostFree(decoder.verify_upload_host_pinned);
+                if (e != hipSuccess && first_error.ok()) {
+                    first_error = Status::hip_error("hipHostFree dflash2 decoder verify_upload_host_pinned",
+                                                    hipGetErrorString(e), __FILE__, __LINE__);
+                }
+                decoder.verify_upload_host_pinned = nullptr;
+            }
+            if (decoder.decision_host_pinned != nullptr) {
+                const hipError_t e = hipHostFree(decoder.decision_host_pinned);
+                if (e != hipSuccess && first_error.ok()) {
+                    first_error = Status::hip_error("hipHostFree dflash2 decoder decision_host_pinned",
+                                                    hipGetErrorString(e), __FILE__, __LINE__);
+                }
+                decoder.decision_host_pinned = nullptr;
+            }
+            decoder.host_pinned_device = -1;
+            if (have_prev && prev_dev >= 0) (void)hipSetDevice(prev_dev);
+        }
         decoder.owns_workspace = false;
     }
     decoder.verify_token_ids_device = nullptr;
     decoder.decision_staging_device = nullptr;
+    decoder.verify_upload_host_pinned = nullptr;
+    decoder.decision_host_pinned = nullptr;
+    decoder.host_pinned_device = -1;
     decoder.device_token_bridge = false;
     decoder.host_proposal_visibility = false;
     decoder.token_history.clear();
@@ -1750,10 +1817,15 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
         if (precomputed_drafts != nullptr) {
             std::copy_n(precomputed_drafts, total_k, drafts.begin());
             if (bridge) {
-                verify_host[0] = pending_token;
-                std::copy_n(precomputed_drafts, total_k, verify_host.data() + 1u);
+                int32_t* upload_src =
+                    (decoder.verify_upload_host_pinned != nullptr &&
+                     total_k + 1u <= kDFlash2SpecMaxVerifyRows)
+                        ? decoder.verify_upload_host_pinned
+                        : verify_host.data();
+                upload_src[0] = pending_token;
+                std::copy_n(precomputed_drafts, total_k, upload_src + 1u);
                 const hipError_t upload_err = hipMemcpyAsync(
-                    decoder.verify_token_ids_device, verify_host.data(),
+                    decoder.verify_token_ids_device, upload_src,
                     static_cast<std::size_t>(total_k + 1u) * sizeof(int32_t),
                     hipMemcpyHostToDevice, decoder.stream);
                 if (upload_err != hipSuccess) {
@@ -1763,8 +1835,13 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             }
         } else {
             if (bridge) {
+                const int32_t* anchor_src = &pending_token;
+                if (decoder.verify_upload_host_pinned != nullptr) {
+                    decoder.verify_upload_host_pinned[0] = pending_token;
+                    anchor_src = decoder.verify_upload_host_pinned;
+                }
                 const hipError_t anchor_err = hipMemcpyAsync(
-                    decoder.verify_token_ids_device, &pending_token, sizeof(int32_t),
+                    decoder.verify_token_ids_device, anchor_src, sizeof(int32_t),
                     hipMemcpyHostToDevice, decoder.stream);
                 if (anchor_err != hipSuccess) {
                     return Status::hip_error("dflash2 anchor upload",
@@ -2234,12 +2311,22 @@ static Result<DFlash2SpecIterationOutput> dflash2_spec_step_impl(
             }
             {
                 ScopedTimer tc(want_timing ? &tm->decision_copy_ms : nullptr);
-                const hipError_t err = hipMemcpy(
-                    decision_host.data(), decoder.decision_staging_device,
-                    decision_host.size() * sizeof(int32_t), hipMemcpyDeviceToHost);
-                if (err != hipSuccess) {
+                int32_t* decision_dst =
+                    (decoder.decision_host_pinned != nullptr &&
+                     decision_host.size() <= 2u * kDFlash2SpecMaxVerifyRows)
+                        ? decoder.decision_host_pinned
+                        : decision_host.data();
+                const hipError_t err = hipMemcpyAsync(
+                    decision_dst, decoder.decision_staging_device,
+                    decision_host.size() * sizeof(int32_t), hipMemcpyDeviceToHost,
+                    decoder.stream);
+                if (err != hipSuccess || hipStreamSynchronize(decoder.stream) != hipSuccess) {
                     return Status::hip_error("dflash2 decision copy",
-                                             hipGetErrorString(err), __FILE__, __LINE__);
+                                             hipGetErrorString(err != hipSuccess ? err : hipGetLastError()),
+                                             __FILE__, __LINE__);
+                }
+                if (decision_dst == decoder.decision_host_pinned) {
+                    std::copy_n(decision_dst, decision_host.size(), decision_host.begin());
                 }
             }
             for (uint32_t i = 0; i < total_k; ++i) drafts[i] = decision_host[i];
