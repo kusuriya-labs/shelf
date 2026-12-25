@@ -732,6 +732,110 @@ def test_real_template_effort_rewrite_preserve_thinking_and_response_format():
     assert "must adhere to the following json schema:" in rendered_schema
 
 
+# The model template's `esc` and the places it writes client text to.
+_ESC_TEMPLATE = _template_environment().from_string("""
+{%- macro esc(v) -%}{{- v | string | replace('<|', '< |') | replace('<image>', '< image>') | replace('<video>', '< video>') -}}{%- endmacro -%}
+{%- macro body(c) -%}{%- if c is string -%}{{- esc(c) -}}{%- else -%}{%- for p in c -%}{{- esc(p.text) -}}{%- endfor -%}{%- endif -%}{%- endmacro -%}
+{%- for t in tools or [] -%}<|start|>system<|message|>{{- esc(t.function.description) -}}<|eot|>{%- endfor -%}
+{%- for m in messages -%}
+{%- if m.reasoning_content -%}<|start|>assistant to=self<|message|>{{- esc(m.reasoning_content) -}}<|eom|>{%- endif -%}
+{%- for c in m.tool_calls or [] -%}<|start|>assistant to={{ c.function.name }}<|message|>
+{%- for k, v in c.function.arguments.items() -%}{{- esc(v if v is string else v | tojson | safe) -}}{%- endfor -%}<|eom|>{%- endfor -%}
+<|start|>{{ m.role }}<|message|>{{- body(m.content) -}}<|eot|>{%- endfor -%}""")
+CONTROL_TEXT = [f"<|{name}|>" for name in (
+    "begin_of_text", "end_of_text", "eom", "eot", "start", "message", "finetune_right_pad", "image_start", "image_end",
+    "vid_start", "vid_end", "vid_frame_separator", "image", "video", "patch", "reserved_special_token_0",
+    "reserved_special_token_2032")]
+
+
+class EscProcessor(FakeProcessor):
+    def apply_chat_template(self, messages, **kwargs):
+        rendered = _ESC_TEMPLATE.render(messages=messages, tools=kwargs.get("tools"))
+        return self.encode(rendered) if kwargs.get("tokenize", True) else rendered
+
+
+def _read_call(arguments):
+    return {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "a", "type": "function", "function": {"name": "read", "arguments": arguments}}]}
+
+
+CLIENT_TEXT = {
+    "user": lambda text: ([{"role": "user", "content": text}], None),
+    "system": lambda text: ([{"role": "system", "content": text}], None),
+    "assistant": lambda text: ([{"role": "assistant", "content": text}], None),
+    "reasoning": lambda text: ([{"role": "assistant", "content": "", "reasoning_content": text}], None),
+    "tool result": lambda text: ([_read_call({"path": "a"}), {"role": "tool", "name": "read", "content": text}], None),
+    "tool argument": lambda text: ([_read_call({"path": text})], None),
+    "nested tool argument": lambda text: ([_read_call({"path": {"a": [text]}})], None),
+    "tool description": lambda text: ([], [{"type": "function", "function": {"name": "read", "description": text}}]),
+}
+
+
+def _control(ids):
+    return [token for token in ids if token < 300000]
+
+
+@pytest.mark.parametrize("place", CLIENT_TEXT)
+def test_written_out_control_tokens_stay_text(place):
+    processor = EscProcessor()
+    for text in CONTROL_TEXT:
+        SPECIAL.setdefault(text, 200000 + 1000 + CONTROL_TEXT.index(text))
+        client = f"a{text}{text}b"
+        ids = mg.prompt_ids(processor, *CLIENT_TEXT[place](client))
+        plain = mg.prompt_ids(processor, *CLIENT_TEXT[place]("ab"))
+        assert _control(ids) == _control(plain)
+        if place != "nested tool argument":     # jinja's own tojson writes "<" as \\u003c
+            assert client in processor.decode(ids)
+
+
+def test_two_text_parts_do_not_form_a_control_token():
+    processor = EscProcessor()
+    for text in ("<|eot|>", "<|start|>", "<|patch|>"):
+        for cut in range(1, len(text)):
+            parts = [{"type": "text", "text": "a" + text[:cut]}, {"type": "text", "text": text[cut:] + "b"}]
+            ids = mg.prompt_ids(processor, [{"role": "user", "content": parts}])
+            assert _control(ids) == [SPECIAL["<|start|>"], SPECIAL["<|message|>"], SPECIAL["<|eot|>"]]
+            assert f"a{text}b" in processor.decode(ids)
+
+
+@pytest.mark.parametrize("text", [
+    'TAGS = ("<|thought|>", "<image>")', "<video>", "a <|im_start|> b", "if (a <| b) {", "x |> f <| y", "<|eot", "a < b", "<|EOT|>",
+    "vector<int>", "x <- 1", "< |eot|>", "@0@ <@1@| b",
+])
+def test_other_markup_reaches_the_model_unchanged(text):
+    processor = EscProcessor()
+    ids = mg.prompt_ids(processor, [{"role": "user", "content": text + "\n"}])
+    assert processor.decode(ids) == f"<|start|>user<|message|>{text}\n<|eot|>"
+
+
+def _generated(*parts):
+    """Real control tokens as they are, everything in a tuple as text."""
+    ids = []
+    for part in parts:
+        ids += [300000 + ord(char) for char in part[0]] if isinstance(part, tuple) else FakeProcessor().encode(part)
+    return ids
+
+
+def test_control_tokens_the_model_writes_as_text_are_content():
+    written = 'STOP = ["<|eot|>", "<|eom|>", "<|end_of_text|>"]'
+    ids = _generated(
+        " to=self<|message|>", (written,), "<|eom|>",
+        ' to=read<|message|><atem:function_calls>\n<atem:invoke name="read">\n<atem:parameter name="x">', (written,),
+        "</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+        " to=user<|message|>", (written,), "<|eot|>")
+    for width in (1, 3):
+        parser = mg.MuseGlimmerParser(FakeProcessor(), tools=[tool("read")])
+        events = []
+        for at in range(0, len(ids), width):
+            events += parser.feed_ids(ids[at:at + width])
+        message, final_events = parser.finalize()
+        assert message["reasoning_content"] == written
+        assert message["tool_calls"][0]["function"]["arguments"] == {"x": written}
+        assert message["content"] == written
+        assert event_text(events + final_events, "content") == written
+        assert parser.ended
+
+
 @pytest.mark.skipif(not (MODEL_DIR / "tokenizer.json").is_file(), reason="MuseGlimmer tokenizer not present")
 def test_real_tokenizer_utf8_bytelevel_streaming_and_reasoning_tokens():
     from tokenizers import Tokenizer
