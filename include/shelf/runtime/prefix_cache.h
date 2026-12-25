@@ -246,12 +246,14 @@ class PrefixCache {
                               hipStream_t stream,
                               const SpecRingRef* ring = nullptr);
 
+    // prompt_end: this is the last page boundary of the prompt.
     Status save_input_boundary(
         const PagedSequenceState& seq,
         const std::vector<uint32_t>& tokens,
         uint32_t input_len,
         hipStream_t stream,
-        const SpecRingRef* ring = nullptr);
+        const SpecRingRef* ring = nullptr,
+        bool prompt_end = false);
 
     Result<CaptureId> begin_capture(const PagedSequenceState& seq, hipStream_t stream = nullptr);
 
@@ -348,7 +350,8 @@ class PrefixCache {
     Result<uint32_t> acquire_state_slot(hipStream_t stream);
     Result<uint32_t> acquire_state_slot_for_save(std::span<const uint32_t> tokens,
                                                  uint32_t position,
-                                                 hipStream_t stream);
+                                                 hipStream_t stream,
+                                                 bool prompt_end);
 
     Status offload_to_tier(
         const PagedSequenceState& seq,

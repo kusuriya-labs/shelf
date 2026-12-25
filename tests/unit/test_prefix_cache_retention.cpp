@@ -128,16 +128,19 @@ struct SimCache {
         });
     }
 
-    bool save(DetachedSequenceSet& seqs, const std::vector<uint32_t>& tokens, uint32_t pos) {
+    bool save(DetachedSequenceSet& seqs, const std::vector<uint32_t>& tokens, uint32_t pos,
+              bool prompt_end = false) {
         seqs.set_length(pos);
         if (used_slots >= capacity) {
-            auto ev = store.evict_for_save(std::span<const uint32_t>(tokens.data(), pos), pos);
+            auto ev = store.evict_for_save(std::span<const uint32_t>(tokens.data(), pos), pos,
+                                           prompt_end);
             if (!ev.ok()) return false;
         }
         const uint64_t payload = next_payload++;
         live_payloads.emplace(payload, pos);
         ++used_slots;
-        auto saved = store.save(seqs, std::span<const uint32_t>(tokens.data(), pos), pos, payload, nullptr);
+        auto saved = store.save(seqs, std::span<const uint32_t>(tokens.data(), pos), pos, payload, nullptr,
+                                prompt_end);
         if (!saved.ok()) {
             live_payloads.erase(payload);
             --used_slots;
@@ -298,6 +301,47 @@ void test_branch_and_tip_protection() {
           "tight global eviction protects s2 tip");
     check(tight.lookup(s0, 1024u).position == 1024u,
           "tight global eviction protects s0 tip");
+}
+
+// A client that sends an answer back without its reasoning leaves the saved chain at the end of the
+// prompt, not at the end of the answer.
+void test_prompt_end_survives_the_answer() {
+    constexpr uint32_t kPage = 16u;
+    constexpr uint32_t kInterval = 4096u;
+    constexpr uint32_t kChunk = 8192u;
+    constexpr uint32_t kAnswer = 304u;
+    for (const uint32_t others : {0u, 20u}) {
+        SimCache sim = SimCache::create(kPage, 16u, PrefixCachePolicy::Geometric, kInterval, 64u);
+        sim.bind_callback();
+        DetachedSequenceSet seqs(kPage);
+        const auto turn = [&](const std::vector<uint32_t>& prompt, uint32_t from, uint32_t seed) {
+            const uint32_t n = static_cast<uint32_t>(prompt.size());
+            const uint32_t end = (n - 1u) / kPage * kPage;
+            for (uint32_t p = from + kChunk; p < end; p += kChunk) (void)sim.save(seqs, prompt, p);
+            (void)sim.save(seqs, prompt, end, true);
+            std::vector<uint32_t> all = prompt;
+            for (uint32_t i = 0; i < kAnswer; ++i) all.push_back(seed + i);
+            (void)sim.save(seqs, all, (n + kAnswer - 1u) / kPage * kPage);
+            return end;
+        };
+        for (uint32_t c = 0; c < others; ++c) {
+            (void)turn(std::vector<uint32_t>(20000u + kPage * c, 7000000u + c), 0u, 1u);
+        }
+        std::vector<uint32_t> prompt(107908u);
+        for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 100u + i;
+        uint32_t from = 0u;
+        bool found = true;
+        for (uint32_t t = 0; t < 4u; ++t) {
+            const uint32_t end = turn(prompt, from, 5000000u + 1000u * t);
+            for (uint32_t i = 0; i < 160u; ++i) prompt.push_back(6000000u + 1000u * t + i);
+            const uint32_t n = static_cast<uint32_t>(prompt.size());
+            from = sim.lookup(prompt, n, n - 1u).position;
+            found = found && from == end;
+        }
+        check(found, others == 0u ? "next turn without the reasoning resumes at the prompt end"
+                                  : "prompt end survives with every checkpoint in use");
+        check(sim.store.stats().entries <= 16u, "prompt ends stay within the capacity");
+    }
 }
 
 struct SimSummary {
@@ -590,6 +634,7 @@ int main() {
     test_policy_parsing();
     test_geometric_backoff_math();
     test_branch_and_tip_protection();
+    test_prompt_end_survives_the_answer();
     test_4x1mi_simulation();
     test_auto_sizing();
     CheckpointAutoRequest boundary;

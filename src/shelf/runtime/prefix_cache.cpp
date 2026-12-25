@@ -1080,10 +1080,11 @@ Result<uint32_t> PrefixCache::acquire_state_slot(hipStream_t) {
 Result<uint32_t> PrefixCache::acquire_state_slot_for_save(
     std::span<const uint32_t> tokens,
     uint32_t position,
-    hipStream_t) {
+    hipStream_t,
+    bool prompt_end) {
     auto checkpoint = state_->acquire_checkpoint_slot();
     if (checkpoint.ok()) return checkpoint;
-    auto evicted = kv_->evict_for_save(tokens, position);
+    auto evicted = kv_->evict_for_save(tokens, position, prompt_end);
     if (!evicted.ok()) return checkpoint;
     return state_->acquire_checkpoint_slot();
 }
@@ -1286,7 +1287,8 @@ Status PrefixCache::save_input_boundary(
     const std::vector<uint32_t>& tokens,
     uint32_t input_len,
     hipStream_t stream,
-    const SpecRingRef* ring) {
+    const SpecRingRef* ring,
+    bool prompt_end) {
     if (!kv_ || !state_ || !aux_) {
         return Status::invalid_state("prefix cache is not ready", __FILE__, __LINE__);
     }
@@ -1305,7 +1307,7 @@ Status PrefixCache::save_input_boundary(
                                      __LINE__);
     }
     if (seqs.has_unprotected_sink_page(seq.position)) return Status::make_ok();
-    auto checkpoint = acquire_state_slot_for_save(tokens, input_len, stream);
+    auto checkpoint = acquire_state_slot_for_save(tokens, input_len, stream, prompt_end);
     if (!checkpoint.ok()) return checkpoint.status();
     const uint32_t check_slot = checkpoint.value();
     Status st = state_->save_active(check_slot, seqs, seq.position, stream);
@@ -1317,7 +1319,7 @@ Status PrefixCache::save_input_boundary(
         return st;
     }
     const uint64_t payload = aux_->next++;
-    auto saved = kv_->save(seqs, tokens, input_len, payload, stream);
+    auto saved = kv_->save(seqs, tokens, input_len, payload, stream, prompt_end);
     if (!saved.ok()) {
         state_->release_checkpoint_slot(check_slot);
         if (saved.status().code() == Status::Code::out_of_range) {
@@ -1483,7 +1485,8 @@ Result<bool> PrefixCache::commit_captured_checkpoint(
         }
         return false;
     }
-    auto checkpoint = acquire_state_slot_for_save(saved_tokens, boundary, stream);
+    const bool prompt_end = ignore_short_prefix;  // save_captured_boundary: the end of the prompt
+    auto checkpoint = acquire_state_slot_for_save(saved_tokens, boundary, stream, prompt_end);
     if (!checkpoint.ok()) {
         return checkpoint.status();
     }
@@ -1497,7 +1500,7 @@ Result<bool> PrefixCache::commit_captured_checkpoint(
         return st;
     }
     const uint64_t payload = aux_->next++;
-    auto saved = kv_->save(seqs, saved_tokens, boundary, payload, stream);
+    auto saved = kv_->save(seqs, saved_tokens, boundary, payload, stream, prompt_end);
     if (!saved.ok()) {
         state_->release_checkpoint_slot(check_slot);
         if (ignore_short_prefix && saved.status().code() == Status::Code::out_of_range) {

@@ -765,8 +765,9 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
     const Status save_st = slot_mode
         ? prefix_cache_->save_slot_boundary(request.id, request.sequence, tokens,
                                             position, stream_, ring_ptr)
-        : prefix_cache_->save_input_boundary(request.sequence, tokens, position,
-                                             stream_, ring_ptr);
+        : prefix_cache_->save_input_boundary(
+              request.sequence, tokens, position, stream_, ring_ptr,
+              position + config_.page_tokens >= request.input_tokens.size());
     if (save_st.ok()) request.prefix_last_save_position = position;
     if (false) {
         if (!save_st.ok()) {
