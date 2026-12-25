@@ -35,7 +35,7 @@ inline constexpr int kMuseSidecarActionAbstain = 3;
 struct MuseReasoningGuardConfig {
     bool stop_to_answer_enabled = true;
     float stop_hard_budget_ratio = 0.94f;
-    uint32_t stop_min_answer_reserve = 384u;
+    uint32_t stop_min_answer_reserve = 1024u;
     float stop_min_t_ratio = 0.25f;
     uint32_t stop_min_think_steps = 128u;
     uint32_t stop_repeat_trigger = 0u;

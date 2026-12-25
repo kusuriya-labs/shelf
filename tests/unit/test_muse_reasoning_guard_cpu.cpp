@@ -44,7 +44,7 @@ int main() {
         const auto def = muse_reasoning_guard_config();
         check(def.stop_to_answer_enabled, "StopToAnswer must default to ON");
         check(std::fabs(def.stop_hard_budget_ratio - 0.94f) < 1e-6f, "default stop_hard_budget_ratio is 0.94");
-        check(def.stop_min_answer_reserve == 384u, "default stop_min_answer_reserve is 384");
+        check(def.stop_min_answer_reserve == 1024u, "default stop_min_answer_reserve is 1024");
         check(def.stop_repeat_trigger == 0u, "default stop_repeat_trigger is 0 (Budget Guard only)");
         check(def.stop_preserve_tool_choice, "default stop_preserve_tool_choice is true");
         check(!def.rollback_enabled, "rollback must default to OFF");
