@@ -3,6 +3,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/models/inkling2/decode_ops.h>
 #include <shelf/models/inkling2/gpu_ops.h>
+#include <shelf/models/inkling2/mcu_decode.h>
 #include <shelf/weights/matrix_weight.h>
 
 #include <memory>
@@ -60,15 +61,64 @@ struct DecodeGraph {
 class Executor {
 public:
     enum class Output { All, Last };
+    enum class KvCacheDtype { Bf16, RotG4 };
 
     Executor(Executor&&) noexcept = default;
     Executor& operator=(Executor&&) noexcept = default;
 
     static Result<Executor> create(std::shared_ptr<const ModelWeights> weights, gpu::GpuArena& arena,
-                                   std::size_t max_tokens, hipStream_t stream);
+                                   std::size_t max_tokens, hipStream_t stream,
+                                   KvCacheDtype kv_dtype = KvCacheDtype::Bf16);
     Result<std::vector<float>> forward(std::span<const std::uint32_t> tokens,
                                        Output output = Output::All);
-    void reset() noexcept { position_ = 0; features_.clear(); }
+    Result<std::vector<std::uint32_t>> decode_burst(
+        std::uint32_t first_token,
+        const Inkling2McuBurstOptions& options);
+    Result<std::vector<std::uint32_t>> decode_greedy_burst(
+        std::uint32_t first_token,
+        std::size_t max_steps,
+        bool stop_on_eos = true);
+    bool mcu_decode() const noexcept { return mcu_ != nullptr && mcu_->valid(); }
+    bool mcu_shared_wgp() const noexcept { return mcu_ != nullptr && mcu_->shared_wgp(); }
+    std::uint32_t mcu_active_grid() const noexcept { return mcu_ != nullptr ? mcu_->active_grid() : 0u; }
+    Status configure_meta_guard(const Inkling2McuMetaPolicy& policy,
+                                std::span<const std::uint32_t> epistemic_token_ids);
+    Status configure_mid_probe(std::span<const float> probe_weights,
+                               float probe_bias,
+                               float probe_threshold,
+                               std::uint32_t min_steps);
+    Status configure_recov_probe(std::span<const float> probe_weights,
+                                 float probe_bias,
+                                 float probe_threshold);
+    Status configure_latent_loop(const Inkling2McuLatentPolicy& policy,
+                                 std::span<const float> probe_weights);
+    Status configure_sidecar(const Inkling2McuSidecarPolicy& policy,
+                             const Inkling2McuSidecarWeights* weights);
+    Status configure_sidecar_v5(const Inkling2McuSidecarPolicy& policy,
+                                const Inkling2McuSidecarV5Weights* weights);
+    Status capture_rewind_snapshot(std::uint32_t slot);
+    Status restore_rewind_snapshot(std::uint32_t slot);
+    Status reset_meta_guard();
+    Inkling2McuMetaState meta_snapshot() const noexcept;
+    Inkling2McuLatentState latent_loop_snapshot() const noexcept;
+    Inkling2McuSidecarState sidecar_snapshot() const noexcept;
+    Status sidecar_trace_snapshot(std::vector<float>& out_meta, std::vector<float>& out_du) const;
+    Result<std::vector<Inkling2McuMetaFrame>> meta_ring_snapshot() const;
+    Result<std::vector<float>> mid_v40_mean_snapshot() const;
+    bool meta_guard_enabled() const noexcept;
+    bool mid_probe_enabled() const noexcept;
+    bool recov_probe_enabled() const noexcept;
+    bool latent_loop_enabled() const noexcept;
+    bool sidecar_enabled() const noexcept;
+    std::uint32_t swa_rewind_margin() const noexcept;
+    void reset() noexcept {
+        position_ = 0;
+        features_.clear();
+        snap_valid_.fill(false);
+        if (mcu_ && (mcu_->meta_guard_enabled() || mcu_->latent_loop_enabled() || mcu_->sidecar_enabled())) {
+            (void)mcu_->reset_meta_guard(stream_);
+        }
+    }
     // SHELF_INKLING2_FEATURES=1: per position the DSpark taps (partials after visits 4, 22, 40 and the final norm output).
     bool tracing() const noexcept { return host_trace_; }
     // SHELF_INKLING2_FEATURES=device keeps the taps of the latest chunk on the device: [rows][4][hidden] BF16.
@@ -83,6 +133,7 @@ public:
         if (host_trace_) features_.resize(position * 4 * config().hidden);
     }
     std::size_t kv_bytes() const noexcept { return kv_bytes_; }
+    KvCacheDtype kv_dtype() const noexcept { return kv_dtype_; }
     bool fast_experts() const noexcept { return fast_experts_; }
     const Config& config() const noexcept { return weights_->config(); }
     bool decode_graph() const noexcept { return graph_ != nullptr; }
@@ -101,6 +152,7 @@ private:
 
     struct State {
         bf16_t *key, *value, *k_conv, *v_conv, *attn_conv, *mlp_conv;
+        std::uint16_t *k_rot_codes, *k_rot_scales, *v_rot_codes, *v_rot_scales;
         int capacity, window;
     };
 
@@ -138,6 +190,7 @@ private:
     std::array<Visit, 48> plan_{};
     std::size_t limit_ = 0, position_ = 0;
     std::size_t kv_bytes_ = 0;
+    KvCacheDtype kv_dtype_ = KvCacheDtype::Bf16;
     int batch_ = 1, exl_experts_mode_ = 2, grouped_min_ = 16;
     std::array<int, 4> exl_splits_{3, 4, 2, 3};
     std::size_t exl_accum_ = 0, exl_xrot_bytes_ = 0, exl_acc_bytes_ = 0;
@@ -146,6 +199,9 @@ private:
     bool failed_ = false, trace_ = false, host_trace_ = false;
     std::vector<std::uint16_t> features_;
     std::unique_ptr<DecodeGraph> graph_;
+    std::unique_ptr<Inkling2McuDecodeRuntime> mcu_;
+    std::array<std::size_t, kInkling2McuMaxSnapshots> snap_positions_{};
+    std::array<bool, kInkling2McuMaxSnapshots> snap_valid_{};
 };
 
 }

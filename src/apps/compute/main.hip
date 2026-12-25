@@ -33,6 +33,9 @@ int compute(int argc, char** argv);
 namespace shelf::mistral5 {
 int compute(int argc, char** argv);
 }
+namespace shelf::inkling2 {
+int compute(int argc, char** argv);
+}
 
 namespace {
 
@@ -147,7 +150,14 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "hy4") return shelf::hy4::compute(argc - 1, argv + 1);
     if (argc > 1 && std::string_view(argv[1]) == "mistral5") return shelf::mistral5::compute(argc - 1, argv + 1);
-    if (argc > 1 && std::string_view(argv[1]) == "inkling2") return run_registered_single_runner(argc - 1, argv + 1);
+    if (argc > 1 && std::string_view(argv[1]) == "inkling2") {
+        if (argc > 2 &&
+            (std::string_view(argv[2]) == "--meta-batch" ||
+             std::string_view(argv[2]) == "serve")) {
+            return shelf::inkling2::compute(argc - 1, argv + 1);
+        }
+        return run_registered_single_runner(argc - 1, argv + 1);
+    }
     shelf::app::ComputeOptions opt;
     const int parse_rc = shelf::app::parse_compute_options(argc, argv, opt);
     if (parse_rc == shelf::app::kComputeParseHelp) {

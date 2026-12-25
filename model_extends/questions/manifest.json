@@ -1,0 +1,139 @@
+{
+  "seed": 20261219,
+  "total": 3131,
+  "train_count": 2663,
+  "val_count": 468,
+  "train_val_hash_overlap": 0,
+  "train_by_domain": {
+    "math": 829,
+    "reasoning": 638,
+    "factual": 534,
+    "code": 662
+  },
+  "val_by_domain": {
+    "reasoning": 118,
+    "math": 138,
+    "code": 111,
+    "factual": 101
+  },
+  "train_by_eval_type": {
+    "math_exact": 823,
+    "mcq_exact": 788,
+    "exact_match": 362,
+    "unit_test": 312,
+    "lcb_stdin": 157,
+    "lcb_functional": 193,
+    "llm_judge": 7,
+    "refusal_or_correction": 21
+  },
+  "val_by_eval_type": {
+    "mcq_exact": 138,
+    "math_exact": 132,
+    "unit_test": 61,
+    "lcb_stdin": 25,
+    "lcb_functional": 25,
+    "exact_match": 59,
+    "refusal_or_correction": 19,
+    "llm_judge": 9
+  },
+  "sources": {
+    "arc_challenge": {
+      "total": 180,
+      "train": 150,
+      "val": 30,
+      "dedup_skipped": 0,
+      "file": "by_source/arc_challenge.jsonl"
+    },
+    "arc_easy": {
+      "total": 100,
+      "train": 82,
+      "val": 18,
+      "dedup_skipped": 0,
+      "file": "by_source/arc_easy.jsonl"
+    },
+    "gsm8k": {
+      "total": 150,
+      "train": 100,
+      "val": 50,
+      "dedup_skipped": 0,
+      "file": "by_source/gsm8k.jsonl"
+    },
+    "gsm8k_easy": {
+      "total": 102,
+      "train": 84,
+      "val": 18,
+      "dedup_skipped": 0,
+      "file": "by_source/gsm8k_easy.jsonl"
+    },
+    "humanevalplus": {
+      "total": 164,
+      "train": 130,
+      "val": 34,
+      "dedup_skipped": 0,
+      "file": "by_source/humanevalplus.jsonl"
+    },
+    "livecodebench": {
+      "total": 400,
+      "train": 350,
+      "val": 50,
+      "dedup_skipped": 50,
+      "file": "by_source/livecodebench.jsonl"
+    },
+    "math500": {
+      "total": 150,
+      "train": 100,
+      "val": 50,
+      "dedup_skipped": 20,
+      "file": "by_source/math500.jsonl"
+    },
+    "math_lighteval": {
+      "total": 455,
+      "train": 455,
+      "val": 0,
+      "dedup_skipped": 0,
+      "file": "by_source/math_lighteval.jsonl"
+    },
+    "math_lighteval_easy": {
+      "total": 98,
+      "train": 84,
+      "val": 14,
+      "dedup_skipped": 0,
+      "file": "by_source/math_lighteval_easy.jsonl"
+    },
+    "mbppplus": {
+      "total": 186,
+      "train": 170,
+      "val": 16,
+      "dedup_skipped": 1,
+      "file": "by_source/mbppplus.jsonl"
+    },
+    "mmlu_pro": {
+      "total": 476,
+      "train": 406,
+      "val": 70,
+      "dedup_skipped": 1,
+      "file": "by_source/mmlu_pro.jsonl"
+    },
+    "pilot_candidates": {
+      "total": 100,
+      "train": 52,
+      "val": 48,
+      "dedup_skipped": 0,
+      "file": "by_source/pilot_candidates.jsonl"
+    },
+    "simpleqa": {
+      "total": 400,
+      "train": 350,
+      "val": 50,
+      "dedup_skipped": 0,
+      "file": "by_source/simpleqa.jsonl"
+    },
+    "truthfulqa_mc1": {
+      "total": 170,
+      "train": 150,
+      "val": 20,
+      "dedup_skipped": 0,
+      "file": "by_source/truthfulqa_mc1.jsonl"
+    }
+  }
+}

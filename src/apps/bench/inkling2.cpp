@@ -111,6 +111,37 @@ Status time(Executor& exec, const InklingOptions& opts, std::span<const std::uin
         if (!out.ok()) return out.status();
         report("TG_PREFILL", prompt.size(), prefill_begin);
         std::vector<std::uint32_t> sequence(prompt.begin(), prompt.end());
+        if (opts.greedy && exec.mcu_decode() && !exec.tracing()) {
+            if (!finite(out.value())) return invalid("inkling2: non-finite prefill logits");
+            std::uint32_t cur = static_cast<std::uint32_t>(
+                quality::argmax(out.value().data(), out.value().size()));
+            const std::size_t burst_cap = inkling2::inkling2_mcu_burst_cap();
+            std::size_t done = 0;
+            while (done < opts.warmup) {
+                const std::size_t step = std::min(burst_cap, opts.warmup - done);
+                auto burst = exec.decode_greedy_burst(cur, step, false);
+                if (!burst.ok()) return burst.status();
+                for (auto id : burst.value()) {
+                    sequence.push_back(cur);
+                    cur = id;
+                }
+                done += burst.value().size();
+            }
+            const auto begin = Clock::now();
+            done = 0;
+            while (done < opts.tokens) {
+                const std::size_t step = std::min(burst_cap, opts.tokens - done);
+                auto burst = exec.decode_greedy_burst(cur, step, false);
+                if (!burst.ok()) return burst.status();
+                for (auto id : burst.value()) {
+                    sequence.push_back(cur);
+                    cur = id;
+                }
+                done += burst.value().size();
+            }
+            report("TG", opts.tokens, begin);
+            return Status::make_ok();
+        }
         Clock::time_point begin;
         for (std::size_t i = 0; i < opts.warmup + opts.tokens; ++i) {
             if (!finite(out.value())) return invalid("inkling2: non-finite decode logits");
@@ -137,16 +168,23 @@ Status run(const InklingOptions& opts, const inkling2::Config& cfg,
     const double load_sec = std::chrono::duration<double>(Clock::now() - load_begin).count();
     const auto weights = arena.used();
     const auto limit = tokens.size() - (opts.kind == InklingBench::Quality);
-    auto exec = inkling2::Executor::create(model, arena, limit, nullptr);
+    auto exec = inkling2::Executor::create(
+        model, arena, limit, nullptr,
+        opts.rotg4_kv ? inkling2::Executor::KvCacheDtype::RotG4 : inkling2::Executor::KvCacheDtype::Bf16);
     if (!exec.ok()) return exec.status();
     std::size_t free_after, total;
     auto status = hip_status(hipMemGetInfo(&free_after, &total), "inkling2: measure VRAM");
     if (!status.ok()) return status;
     const auto kv = exec.value().kv_bytes();
-    std::printf("INKLING_EXPERTS=%s\nINKLING_LOAD_SECONDS=%.9f\nINKLING_CONTEXT=%zu\n"
+    std::printf("INKLING_EXPERTS=%s\nINKLING_KV_DTYPE=%s\nINKLING_MCU=%d\nINKLING_MCU_GRID=%u\nINKLING_MCU_SHARED_WGP=%d\n"
+                "INKLING_LOAD_SECONDS=%.9f\nINKLING_CONTEXT=%zu\n"
                 "INKLING_WEIGHTS_BYTES=%zu\nINKLING_KV_BYTES=%zu\nINKLING_OTHER_STATE_BYTES=%zu\n"
                 "INKLING_ARENA_COMMITTED_BYTES=%zu\nINKLING_VRAM_DELTA_BYTES=%zu\n",
                 cfg.exl3 ? "exl3_mul24" : exec.value().fast_experts() ? "fast" : "reference",
+                exec.value().kv_dtype() == inkling2::Executor::KvCacheDtype::RotG4 ? "rotg4:k4v4" : "bf16",
+                exec.value().mcu_decode() ? 1 : 0,
+                exec.value().mcu_active_grid(),
+                exec.value().mcu_shared_wgp() ? 1 : 0,
                 load_sec, opts.context, weights, kv,
                 arena.used() - weights - kv, arena.committed(), free_before > free_after ? free_before - free_after : 0);
     const auto result = opts.kind == InklingBench::Quality ? score(exec.value(), opts, tokens, cfg.unpadded_vocab, start)

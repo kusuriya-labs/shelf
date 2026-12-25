@@ -140,6 +140,14 @@ def map_finish_reason(raw: str, *, has_tool_calls: bool) -> str:
 
 
 def _complete_tool_text(text: str) -> tuple[str, bool]:
+    ink_open = "<|content_invoke_tool_json|>"
+    ink_close = "<|end_message|>"
+    ink_start = text.rfind(ink_open)
+    if ink_start != -1 and ink_start > text.rfind(ink_close):
+        return text[:ink_start], False
+    for size in range(len(ink_open) - 1, 4, -1):
+        if text.endswith(ink_open[:size]):
+            return text[:-size], False
     start = text.rfind("<tool_call>")
     if start > text.rfind("</tool_call>"):
         return text[:start], False
@@ -489,6 +497,12 @@ class ChatService:
                 code="unsupported_parameter")
 
         template_kwargs = request.template_kwargs
+        if getattr(tokenizer, "_shelf_inkling2", False):
+            if (request.response_schema is not None or grammar_tools or request.post_thinking is not None
+                    or request.presence_penalty or request.reasoning_budget_tokens):
+                raise OpenAIProtocolError(
+                    "Inkling-2 は構造化出力、post_thinking、presence_penalty、思考予算に対応していません",
+                    code="unsupported_parameter")
         if getattr(tokenizer, "_shelf_hy4", False):
             if tools or request.response_schema is not None:
                 raise OpenAIProtocolError("Hy4 はテキスト生成に対応します")
@@ -536,13 +550,19 @@ class ChatService:
 
         tool_prefix = ""
         if request.tool_choice in ("required", "named") and not strict_tools:
-            tool_prefix = "[TOOL_CALLS]" if mistral5 else "<tool_call>\n<function="
-            if not choose_tool_name:
+            if getattr(tokenizer, "_shelf_inkling2", False):
                 name = request.forced_tool_name or tools[0]["function"]["name"]
-                tool_prefix += name + ("[ARGS]" if mistral5 else ">\n")
-            close = "[/THINK]" if mistral5 else "</think>\n\n"
-            prefix = (close if request.enable_thinking else "") + tool_prefix
-            prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
+                tool_prefix = "<|content_invoke_tool_json|>"
+                prefix = name + tool_prefix
+                prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
+            else:
+                tool_prefix = "[TOOL_CALLS]" if mistral5 else "<tool_call>\n<function="
+                if not choose_tool_name:
+                    name = request.forced_tool_name or tools[0]["function"]["name"]
+                    tool_prefix += name + ("[ARGS]" if mistral5 else ">\n")
+                close = "[/THINK]" if mistral5 else "</think>\n\n"
+                prefix = (close if request.enable_thinking else "") + tool_prefix
+                prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
 
         expanded_prompt_len = len(prompt_ids)
         if raw_images:
@@ -1528,16 +1548,24 @@ class ChatService:
             self._processor, final_ids, thinking=False)
         tracker["reasoning_tokens"] = split.reasoning_tokens
         answer = prepared.tool_prefix + split.answer
-        close = answer.rfind("</tool_call>")
         calls = []
-        if close >= 0:
-            complete = answer[:close + len("</tool_call>")]
-            if "</function>" not in complete:
-                raise ChatServiceError("incomplete tool call", code="tool_parse_failure")
+        if getattr(getattr(self._processor, "tokenizer", self._processor), "_shelf_inkling2", False):
+            close = answer.rfind("<|end_message|>")
+            complete = answer[:close + len("<|end_message|>")] if close >= 0 else answer
             try:
                 calls = codec.parse_answer(self._processor, complete, tools=prepared.tools)["tool_calls"]
             except codec.ToolParseError as exc:
                 raise ChatServiceError(f"tool call parse failure: {exc}", code="tool_parse_failure") from exc
+        else:
+            close = answer.rfind("</tool_call>")
+            if close >= 0:
+                complete = answer[:close + len("</tool_call>")]
+                if "</function>" not in complete:
+                    raise ChatServiceError("incomplete tool call", code="tool_parse_failure")
+                try:
+                    calls = codec.parse_answer(self._processor, complete, tools=prepared.tools)["tool_calls"]
+                except codec.ToolParseError as exc:
+                    raise ChatServiceError(f"tool call parse failure: {exc}", code="tool_parse_failure") from exc
         finish = str(done.get("finish_reason", ""))
         self._validate_forced_calls(request, calls, finish)
         for index, call in enumerate(calls):

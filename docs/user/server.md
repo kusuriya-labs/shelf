@@ -271,6 +271,8 @@ SHELF_MCU=1 ./build/shelf-server \
 | Advanced | `--kv-bank-min-score KV_BANK_MIN_SCORE` | KV バンクのゼロ発火ゲート閾値（既定 1.25、未満時はアンマウントでベースライン一致） |
 | Advanced | `--kv-bank-max-mount-pages KV_BANK_MAX_MOUNT_PAGES` | 1 リクエストで VRAM へマウントする最大 KV ページ数（既定 64 = 1024 tok） |
 | Advanced | `--kv-bank-max-pages KV_BANK_MAX_PAGES` | KV バンク自動コンパクションの上限ページ数（既定 4096 = 65536 tok） |
+| Advanced | `--sidecar-v5 SIDECAR_V5` | Inkling-2 GPU-MCU サイドカー v5 重みファイル（.bin、既定 OFF） |
+| Advanced | `--sidecar-config SIDECAR_CONFIG` | Inkling-2 GPU-MCU サイドカー v5 設定 JSON（--sidecar-v5 と併用） |
 | Debug / experimental | `--ja-langmix-guard` | `post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off） |
 <!-- /cli:server -->
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Optional
 
+from . import inkling2
 from . import reasoning
 from . import tekken
 
@@ -132,6 +133,8 @@ def load_processor(model_dir: str, trust_remote_code: bool = True,
     """
     if tekken.has_tekken_tokenizer(model_dir) and tekken.is_mistral5_model_dir(model_dir):
         return tekken.TekkenV15Tokenizer.from_dir(model_dir, max_seq_len=max_seq_len)
+    if inkling2.is_inkling2_model_dir(model_dir):
+        return inkling2.Inkling2Tokenizer.from_dir(model_dir, max_seq_len=max_seq_len)
 
     from transformers import AutoTokenizer
 
@@ -245,7 +248,7 @@ def _tokenizer_family(tok):
 
 
 def supports_parallel_prepare(tok):
-    if getattr(tok, "_shelf_mistral5", False):
+    if getattr(tok, "_shelf_mistral5", False) or getattr(tok, "_shelf_inkling2", False):
         return True
     family = _tokenizer_family(tok)
     if family == "qwen4":
@@ -308,7 +311,7 @@ def _stripped_tool_tag_ids(processor) -> dict[int, str]:
 
 
 def _stream_token_bytes(tok):
-    if getattr(tok, "_shelf_mistral5", False):
+    if getattr(tok, "_shelf_mistral5", False) or getattr(tok, "_shelf_inkling2", False):
         return tok.token_bytes
     family = _tokenizer_family(tok)
     if family is None or tok.clean_up_tokenization_spaces:
@@ -455,6 +458,13 @@ def reasoning_close_ids(processor) -> tuple[int, ...]:
         except Exception:
             pass
         return close
+    if getattr(tok, "_shelf_inkling2", False):
+        close = (int(tok.end_message_id),)
+        try:
+            processor._shelf_reasoning_close_ids = close
+        except Exception:
+            pass
+        return close
 
     ids = tok.encode(_THINK_CLOSE, add_special_tokens=False)
     if isinstance(ids, list) and ids and isinstance(ids[0], list):
@@ -537,6 +547,9 @@ def reasoning_soft_close_ids(
 
 def new_region_parser(processor, *, thinking: bool):
     """Create the per-request reasoning/answer splitter."""
+    tok = _tokenizer(processor)
+    if getattr(tok, "_shelf_inkling2", False):
+        return inkling2.Inkling2RegionParser(tok, thinking=thinking)
     return reasoning.GenerationRegionParser(
         lambda ids: decode_generated(processor, ids),
         reasoning_close_ids(processor) if thinking else (),
@@ -549,6 +562,9 @@ def split_generation(processor, generated_ids: Iterable[int], *,
                      thinking: bool) -> reasoning.RegionText:
     """Split one complete generation into reasoning and answer text."""
     ids = [int(token) for token in generated_ids]
+    tok = _tokenizer(processor)
+    if getattr(tok, "_shelf_inkling2", False):
+        return inkling2.split_inkling2_generation(tok, ids, thinking=thinking)
     return reasoning.split_regions(
         lambda ids: decode_generated(processor, ids),
         ids,
@@ -559,6 +575,8 @@ def split_generation(processor, generated_ids: Iterable[int], *,
 
 def strip_tool_markup(text: str) -> str:
     """Remove Qwen tool-call markup that leaked into plain content."""
+    if text and inkling2.TOOL_JSON_OPEN in text:
+        text = inkling2.strip_inkling2_tool_markup(text)
     if not text or _TOOL_OPEN not in text:
         return text
     out = []
@@ -642,9 +660,15 @@ def probe_tool_calling(processor) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - capability probe reports, never raises
         note(f"chat template tools: {exc}")
 
-    probe_text = (
-        "<tool_call>\n<function=probe>\n<parameter=x>\n1\n</parameter>\n"
-        "</function>\n</tool_call>")
+    if getattr(_tokenizer(processor), "_shelf_inkling2", False):
+        probe_text = (
+            f'{inkling2.TOOL_JSON_OPEN}{{"name":"probe","args":{{"x":"1"}}}}'
+            f'{inkling2.TOOL_END_MARKER}'
+        )
+    else:
+        probe_text = (
+            "<tool_call>\n<function=probe>\n<parameter=x>\n1\n</parameter>\n"
+            "</function>\n</tool_call>")
 
     tokenizer = _tokenizer(processor)
     if getattr(tokenizer, "_shelf_mistral5", False):
@@ -764,6 +788,12 @@ def parse_answer(
     if getattr(_tokenizer(processor), "_shelf_mistral5", False):
         tool_calls, content = tekken.parse_mistral5_tool_calls(answer_text)
         return {"content": content, "tool_calls": tool_calls}
+    if getattr(_tokenizer(processor), "_shelf_inkling2", False):
+        try:
+            tool_calls, content = inkling2.parse_inkling2_tool_calls(answer_text)
+        except ValueError as exc:
+            raise ToolParseError(str(exc)) from exc
+        return {"content": content, "tool_calls": tool_calls}
     tool_calls, content = _parse_tool_calls(processor, answer_text)
     return {"content": content, "tool_calls": tool_calls}
 
@@ -798,6 +828,16 @@ def probe_reasoning(processor) -> dict[str, Any]:
             "effort": True,
             "open_token": int(tok.think_open_id),
             "close_token": int(tok.think_close_id),
+            "efforts": tuple(tok.reasoning_efforts),
+            "default_effort": str(tok.default_reasoning_effort),
+            "detail": "",
+        }
+    if getattr(tok, "_shelf_inkling2", False):
+        return {
+            "thinking": True,
+            "effort": True,
+            "open_token": int(tok.think_open_id),
+            "close_token": -1,
             "efforts": tuple(tok.reasoning_efforts),
             "default_effort": str(tok.default_reasoning_effort),
             "detail": "",
@@ -898,7 +938,7 @@ def accepted_reasoning_efforts(processor) -> tuple[str, ...]:
     efforts = supported_reasoning_efforts(processor)
     if not efforts:
         return REASONING_EFFORTS
-    if getattr(_tokenizer(processor), "_shelf_mistral5", False):
+    if getattr(_tokenizer(processor), "_shelf_mistral5", False) or getattr(_tokenizer(processor), "_shelf_inkling2", False):
         return efforts
     if "high" in efforts and "medium" not in efforts:
         return tuple(

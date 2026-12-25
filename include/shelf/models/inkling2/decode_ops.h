@@ -53,6 +53,8 @@ struct Prepare {
     const int* position;
     int capacity, kernel;
     float qk_clip, rel_clip, eps, alpha, floor;
+    std::uint16_t *k_rot_codes = nullptr, *k_rot_scales = nullptr;
+    std::uint16_t *v_rot_codes = nullptr, *v_rot_scales = nullptr;
 };
 
 struct Attention {
@@ -62,6 +64,8 @@ struct Attention {
     bf16_t* out;
     const int* position;
     int capacity, window, extent, dim;
+    const std::uint16_t *k_rot_codes = nullptr, *k_rot_scales = nullptr;
+    const std::uint16_t *v_rot_codes = nullptr, *v_rot_scales = nullptr;
 };
 
 struct Conv {

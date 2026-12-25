@@ -1,0 +1,142 @@
+{
+  "dev": [
+    {
+      "name": "en_01_pride_and_prejudice",
+      "title": "Jane Austen - Pride and Prejudice",
+      "kind": "gutenberg",
+      "license": "Public Domain",
+      "sources": [
+        "https://www.gutenberg.org/cache/epub/1342/pg1342.txt"
+      ],
+      "chars": 728714,
+      "tokens": 185339,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/en_01_pride_and_prejudice.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/en_01_pride_and_prejudice.tokens.txt"
+    },
+    {
+      "name": "en_02_sherlock_holmes",
+      "title": "Arthur Conan Doyle - The Adventures of Sherlock Holmes",
+      "kind": "gutenberg",
+      "license": "Public Domain",
+      "sources": [
+        "https://www.gutenberg.org/cache/epub/1661/pg1661.txt"
+      ],
+      "chars": 562203,
+      "tokens": 151372,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/en_02_sherlock_holmes.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/en_02_sherlock_holmes.tokens.txt"
+    },
+    {
+      "name": "en_03_frankenstein",
+      "title": "Mary Shelley - Frankenstein",
+      "kind": "gutenberg",
+      "license": "Public Domain",
+      "sources": [
+        "https://www.gutenberg.org/cache/epub/84/pg84.txt"
+      ],
+      "chars": 419337,
+      "tokens": 105847,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/en_03_frankenstein.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/en_03_frankenstein.tokens.txt"
+    },
+    {
+      "name": "ja_01_aozora_kokoro",
+      "title": "夏目漱石『こころ』",
+      "kind": "aozora",
+      "license": "Public Domain (Aozora Bunko)",
+      "sources": [
+        "https://www.aozora.gr.jp/cards/000148/files/773_ruby_5968.zip"
+      ],
+      "chars": 162472,
+      "tokens": 126789,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/ja_01_aozora_kokoro.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/ja_01_aozora_kokoro.tokens.txt"
+    },
+    {
+      "name": "ja_02_wiki_science",
+      "title": "日本語Wikipedia: 物理学・工学長文群",
+      "kind": "ja_wiki",
+      "license": "CC BY-SA 4.0",
+      "sources": [
+        "https://ja.wikipedia.org/wiki/%E9%87%8F%E5%AD%90%E5%8A%9B%E5%AD%A6",
+        "https://ja.wikipedia.org/wiki/%E4%B8%80%E8%88%AC%E7%9B%B8%E5%AF%BE%E6%80%A7%E7%90%86%E8%AB%96",
+        "https://ja.wikipedia.org/wiki/%E7%86%B1%E5%8A%9B%E5%AD%A6",
+        "https://ja.wikipedia.org/wiki/%E5%8D%8A%E5%B0%8E%E4%BD%93"
+      ],
+      "chars": 45811,
+      "tokens": 34379,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/ja_02_wiki_science.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/dev/ja_02_wiki_science.tokens.txt"
+    }
+  ],
+  "eval": [
+    {
+      "name": "en_01_moby_dick",
+      "title": "Herman Melville - Moby-Dick",
+      "kind": "gutenberg",
+      "license": "Public Domain",
+      "sources": [
+        "https://www.gutenberg.org/cache/epub/2701/pg2701.txt"
+      ],
+      "chars": 1218974,
+      "tokens": 334732,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/en_01_moby_dick.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/en_01_moby_dick.tokens.txt"
+    },
+    {
+      "name": "en_02_dracula",
+      "title": "Bram Stoker - Dracula",
+      "kind": "gutenberg",
+      "license": "Public Domain",
+      "sources": [
+        "https://www.gutenberg.org/cache/epub/345/pg345.txt"
+      ],
+      "chars": 845890,
+      "tokens": 227696,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/en_02_dracula.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/en_02_dracula.tokens.txt"
+    },
+    {
+      "name": "en_03_great_expectations",
+      "title": "Charles Dickens - Great Expectations",
+      "kind": "gutenberg",
+      "license": "Public Domain",
+      "sources": [
+        "https://www.gutenberg.org/cache/epub/1400/pg1400.txt"
+      ],
+      "chars": 994617,
+      "tokens": 274184,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/en_03_great_expectations.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/en_03_great_expectations.tokens.txt"
+    },
+    {
+      "name": "ja_01_aozora_long",
+      "title": "有島武郎『或る女』",
+      "kind": "aozora",
+      "license": "Public Domain (Aozora Bunko)",
+      "sources": [
+        "https://www.aozora.gr.jp/cards/000025/files/201_ruby_2682.zip"
+      ],
+      "chars": 151126,
+      "tokens": 122790,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/ja_01_aozora_long.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/ja_01_aozora_long.tokens.txt"
+    },
+    {
+      "name": "ja_02_wiki_history_cs",
+      "title": "日本語Wikipedia: 歴史・情報技術長文群",
+      "kind": "ja_wiki",
+      "license": "CC BY-SA 4.0",
+      "sources": [
+        "https://ja.wikipedia.org/wiki/%E6%97%A5%E6%9C%AC%E3%81%AE%E6%AD%B4%E5%8F%B2",
+        "https://ja.wikipedia.org/wiki/%E3%82%B3%E3%83%B3%E3%83%94%E3%83%A5%E3%83%BC%E3%82%BF",
+        "https://ja.wikipedia.org/wiki/%E6%B1%9F%E6%88%B8%E6%99%82%E4%BB%A3",
+        "https://ja.wikipedia.org/wiki/%E3%82%A4%E3%83%B3%E3%82%BF%E3%83%BC%E3%83%8D%E3%83%83%E3%83%88"
+      ],
+      "chars": 85307,
+      "tokens": 67409,
+      "text_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/ja_02_wiki_history_cs.txt",
+      "tokens_path": "/home/zen/work/shelf/model_extends/inkling2_long_corpus/eval/ja_02_wiki_history_cs.tokens.txt"
+    }
+  ]
+}

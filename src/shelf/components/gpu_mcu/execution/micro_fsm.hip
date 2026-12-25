@@ -1,4 +1,5 @@
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/meta_guard_abi.h>
 
 #include <shelf/kernels/arch/qsa/detail/qsa_common.h>
 #include <shelf/components/gpu_mcu/execution/shadow_ngram.h>
@@ -29,6 +30,7 @@ constexpr uint32_t kMcuStartSpinLimit = 10000000u;
 #include "detail/mcu_log.h"
 #include "detail/micro_fsm_kernarg.h"
 #include "detail/micro_fsm_in_wgp_router.h"
+#include "detail/micro_fsm_in_wgp_meta_guard.h"
 #include "detail/micro_fsm_run_once.h"
 #include "detail/micro_fsm_control.h"
 }
