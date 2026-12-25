@@ -19,7 +19,7 @@ from serverlib.chat_service import (
 )
 from serverlib.compute_client import ComputeCapabilities
 from serverlib.openai_protocol import (
-    ChatServiceError, OpenAIProtocolError, encode_chat_completion, parse_chat_request,
+    ChatServiceError, OpenAIProtocolError, encode_chat_completion, encode_stream_usage, parse_chat_request,
 )
 
 MODEL_DIR = Path("/home/homelab1/datapool/ai_models/safetensors/Muse-Glimmer-1.5-30B")
@@ -443,6 +443,85 @@ def test_strict_tool_schema_validation():
     with pytest.raises(ChatServiceError) as error:
         complete(service, base_body(tools=[strict_tool]))
     assert error.value.code == "tool_parse_failure"
+
+
+@pytest.mark.parametrize("schema, text, expected", [
+    ({"type": "string"}, '{"name": "app", "port": 80}', '{"name": "app", "port": 80}'),
+    ({"type": "string"}, "[1, 2, 3]", "[1, 2, 3]"),
+    ({"type": "string"}, "true", "true"),
+    ({"type": "string"}, "007", "007"),
+    ({"type": "string"}, "90210", "90210"),
+    ({"type": "string"}, "null", "null"),
+    ({"type": "string"}, '"quoted"', '"quoted"'),
+    ({"type": "string"}, " a\n", " a\n"),
+    ({"type": "string", "nullable": True}, "null", None),
+    ({"type": "string", "nullable": True}, "true", "true"),
+    ({"type": "number"}, "1.5", 1.5),
+    ({"type": "integer"}, "42", 42),
+    ({"type": "integer", "nullable": True}, "null", None),
+    ({"type": "boolean"}, "true", True),
+    ({"type": "object"}, '{"a": [1, null]}', {"a": [1, None]}),
+    ({"type": "array"}, '["a", 1]', ["a", 1]),
+    # no declared type, or types that mix: decided by the text, as before
+    ({}, "true", True),
+    (None, "42", 42),
+    ({"type": ["string", "integer"]}, "42", 42),
+    ({"type": ["string", "integer"]}, "x", "x"),
+    ({"anyOf": [{"type": "string"}, {"type": "object"}]}, '{"a": 1}', {"a": 1}),
+    ({"oneOf": [{"type": "string"}, {"type": "number"}, {"type": "null"}]}, "42", 42),
+    ({"anyOf": [{"type": "string"}, {"$ref": "#/$defs/x"}]}, "42", 42),
+    ({"anyOf": []}, "42", 42),
+])
+def test_the_declared_type_decides_what_an_argument_is(schema, text, expected):
+    declared = tool("write")
+    if schema is not None:
+        declared["function"]["parameters"]["properties"]["x"] = schema
+    message, _, events = parse_text(atem_call("write", {"x": text}), tools=[declared])
+    value = message["tool_calls"][0]["function"]["arguments"]["x"]
+    assert value == expected and type(value) is type(expected)
+    assert [e["value"]["function"]["arguments"] for e in events if e.get("field") == "tool_calls"] == [{"x": expected}]
+
+
+OPTIONAL_STRING = {
+    "type list": {"type": ["string", "null"]},
+    "anyOf": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+    "oneOf": {"oneOf": [{"type": "null"}, {"type": "string"}]},
+}
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("schema", [{"type": "string"}, *OPTIONAL_STRING.values()], ids=["string", *OPTIONAL_STRING])
+def test_a_string_that_may_be_null_is_a_string(schema, strict):
+    declared = tool("write")
+    declared["function"].update({
+        "strict": strict,
+        "parameters": {
+            "type": "object", "properties": {"content": schema},
+            "required": ["content"], "additionalProperties": False,
+        },
+    })
+    for text in ("true", '{"a": 1}', "007", "null"):
+        expected = None if text == "null" and schema != {"type": "string"} else text
+        generated = atem_call("write", {"content": text})
+        message, _, _ = parse_text(generated, tools=[declared])
+        assert message["tool_calls"][0]["function"]["arguments"] == {"content": expected}
+        if strict and schema != {"type": "string"}:
+            continue    # the server refuses these spellings for a strict tool when the request comes in
+        service, _, _ = make_service(FakeProcessor().encode(generated))
+        result = complete(service, base_body(tools=[declared]))
+        assert result.tool_calls[0]["function"]["arguments"] == {"content": expected}
+
+
+def test_usage_reports_the_reasoning_tokens():
+    text = " to=self<|message|>think<|eom|> to=user<|message|>done<|eot|>"
+    expected = len(FakeProcessor().encode("think"))
+    service, _, _ = make_service(FakeProcessor().encode(text))
+    body = base_body(stream=True, stream_options={"include_usage": True})
+    wire = encode_chat_completion(request(base_body()), complete(service, base_body()))
+    assert wire["usage"]["completion_tokens_details"] == {"reasoning_tokens": expected}
+    done = stream(service, body)[-1]
+    chunk = encode_stream_usage(request(body), done, completion_id="id", created=1)
+    assert chunk["usage"]["completion_tokens_details"] == {"reasoning_tokens": expected}
 
 
 class FakeGrammar:
