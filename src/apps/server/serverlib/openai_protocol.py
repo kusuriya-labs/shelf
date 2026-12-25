@@ -1088,6 +1088,7 @@ def encode_chat_completion(request: ChatRequest, result,
     }
     if result.cached_tokens is not None:
         usage["prompt_tokens_details"] = {"cached_tokens": result.cached_tokens}
+    usage["completion_tokens_details"] = {"reasoning_tokens": result.reasoning_tokens}
 
     return {
         "id": completion_id or new_completion_id(),
@@ -1123,6 +1124,7 @@ def encode_stream_usage(request: ChatRequest, event,
     }
     if event.cached_tokens is not None:
         usage["prompt_tokens_details"] = {"cached_tokens": event.cached_tokens}
+    usage["completion_tokens_details"] = {"reasoning_tokens": event.reasoning_tokens}
 
     return {
         "id": completion_id,
