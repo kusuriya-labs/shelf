@@ -4,6 +4,7 @@
 #include <shelf/inference/state/state_spec.h>
 #include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/kernels/device/wave32_reduce.h>
+#include <shelf/kernels/fused/detail/rotg4_common.h>
 #include <shelf/kernels/kv_types.h>
 
 #include <algorithm>
@@ -51,6 +52,604 @@ float parse_env_f32(const char* name, float def_val) noexcept {
 
 __device__ __forceinline__ float bf16_to_f32(bf16_t v) noexcept {
     return __bfloat162float(__ushort_as_bfloat16(v.data));
+}
+
+__device__ __forceinline__ const std::uint8_t* rotg4_k_slot_ptr(
+    const state::PagedKVPoolRotG4View& rkv,
+    std::uint32_t kv_layer,
+    std::uint32_t phys,
+    std::uint32_t page_off,
+    std::uint32_t kvh) noexcept {
+    const std::uint32_t vram_pages = (rkv.vram_num_pages != 0u) ? rkv.vram_num_pages : rkv.num_pages;
+    const bool is_host = (rkv.k_host_pool != nullptr && phys >= vram_pages);
+    const std::uint32_t local_page = is_host ? (phys - vram_pages) : phys;
+    const std::uint32_t stride_pages = is_host ? rkv.host_num_pages : vram_pages;
+    const std::uint64_t vecs_per_layer =
+        static_cast<std::uint64_t>(stride_pages) * rkv.page_tokens * rkv.kv_heads;
+    const std::uint64_t vec =
+        static_cast<std::uint64_t>(kv_layer) * vecs_per_layer +
+        (static_cast<std::uint64_t>(local_page) * rkv.page_tokens + page_off) * rkv.kv_heads + kvh;
+    const std::uint32_t kslot = (rkv.format.k_bits == 5u) ? 88u : 72u;
+    return (is_host ? rkv.k_host_pool : rkv.k_pool) + vec * kslot;
+}
+
+__device__ __forceinline__ std::uint8_t* rotg4_k_slot_ptr_mut(
+    const state::PagedKVPoolRotG4View& rkv,
+    std::uint32_t kv_layer,
+    std::uint32_t phys,
+    std::uint32_t page_off,
+    std::uint32_t kvh) noexcept {
+    return const_cast<std::uint8_t*>(rotg4_k_slot_ptr(rkv, kv_layer, phys, page_off, kvh));
+}
+
+__device__ __forceinline__ const std::uint8_t* rotg4_v_slot_ptr(
+    const state::PagedKVPoolRotG4View& rkv,
+    std::uint32_t kv_layer,
+    std::uint32_t phys,
+    std::uint32_t page_off,
+    std::uint32_t kvh) noexcept {
+    const std::uint32_t vram_pages = (rkv.vram_num_pages != 0u) ? rkv.vram_num_pages : rkv.num_pages;
+    const bool is_host = (rkv.v_host_pool != nullptr && phys >= vram_pages);
+    const std::uint32_t local_page = is_host ? (phys - vram_pages) : phys;
+    const std::uint32_t stride_pages = is_host ? rkv.host_num_pages : vram_pages;
+    const std::uint64_t vecs_per_layer =
+        static_cast<std::uint64_t>(stride_pages) * rkv.page_tokens * rkv.kv_heads;
+    const std::uint64_t vec =
+        static_cast<std::uint64_t>(kv_layer) * vecs_per_layer +
+        (static_cast<std::uint64_t>(local_page) * rkv.page_tokens + page_off) * rkv.kv_heads + kvh;
+    return (is_host ? rkv.v_host_pool : rkv.v_pool) + vec * 72u;
+}
+
+__device__ __forceinline__ std::uint8_t* rotg4_v_slot_ptr_mut(
+    const state::PagedKVPoolRotG4View& rkv,
+    std::uint32_t kv_layer,
+    std::uint32_t phys,
+    std::uint32_t page_off,
+    std::uint32_t kvh) noexcept {
+    return const_cast<std::uint8_t*>(rotg4_v_slot_ptr(rkv, kv_layer, phys, page_off, kvh));
+}
+
+__device__ __forceinline__ void load_rotg4_k_rot4(
+    const state::PagedKVPoolRotG4View& rkv,
+    std::uint32_t kv_layer,
+    std::uint32_t phys,
+    std::uint32_t pos,
+    std::uint32_t kvh,
+    std::uint32_t lane,
+    float (&out_k)[4]) noexcept {
+    using namespace shelf::kernel::detail::rotg4;
+    const std::uint32_t page_off = pos % rkv.page_tokens;
+    const std::uint32_t d0 = lane * 4u;
+    const std::uint32_t sid =
+        (rkv.format.sink_tokens > 0u && pos < rkv.format.sink_tokens &&
+         rkv.page_sink_ids != nullptr && rkv.sink_slots > 0u &&
+         page_off < rkv.sink_slot_tokens)
+            ? rkv.page_sink_ids[phys]
+            : 0xFFFFFFFFu;
+    if (sid < rkv.sink_slots && rkv.k_sink_pool != nullptr) {
+        const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(rkv.kv_heads) * 128u;
+        const std::uint64_t sink_elems_slot =
+            static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
+        const std::uint64_t sink_elems_layer =
+            static_cast<std::uint64_t>(rkv.sink_slots) * sink_elems_slot;
+        const std::uint64_t soff =
+            static_cast<std::uint64_t>(kv_layer) * sink_elems_layer +
+            static_cast<std::uint64_t>(sid) * sink_elems_slot +
+            static_cast<std::uint64_t>(page_off) * sink_elems_tok +
+            static_cast<std::uint64_t>(kvh) * 128u + d0;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            out_k[e] = __half2float(__ushort_as_half(rkv.k_sink_pool[soff + e]));
+        }
+        return;
+    }
+    decode_rotg4_128_rot4(
+        rotg4_k_slot_ptr(rkv, kv_layer, phys, page_off, kvh),
+        rkv.format.k_bits, lane, out_k);
+}
+
+__device__ __forceinline__ void load_rotg4_kv_rot4(
+    const state::PagedKVPoolRotG4View& rkv,
+    std::uint32_t kv_layer,
+    std::uint32_t phys,
+    std::uint32_t pos,
+    std::uint32_t kvh,
+    std::uint32_t lane,
+    float (&out_k)[4],
+    float (&out_v)[4]) noexcept {
+    using namespace shelf::kernel::detail::rotg4;
+    const std::uint32_t page_off = pos % rkv.page_tokens;
+    const std::uint32_t d0 = lane * 4u;
+    const std::uint32_t sid =
+        (rkv.format.sink_tokens > 0u && pos < rkv.format.sink_tokens &&
+         rkv.page_sink_ids != nullptr && rkv.sink_slots > 0u &&
+         page_off < rkv.sink_slot_tokens)
+            ? rkv.page_sink_ids[phys]
+            : 0xFFFFFFFFu;
+    if (sid < rkv.sink_slots && rkv.k_sink_pool != nullptr && rkv.v_sink_pool != nullptr) {
+        const std::uint64_t sink_elems_tok = static_cast<std::uint64_t>(rkv.kv_heads) * 128u;
+        const std::uint64_t sink_elems_slot =
+            static_cast<std::uint64_t>(rkv.sink_slot_tokens) * sink_elems_tok;
+        const std::uint64_t sink_elems_layer =
+            static_cast<std::uint64_t>(rkv.sink_slots) * sink_elems_slot;
+        const std::uint64_t soff =
+            static_cast<std::uint64_t>(kv_layer) * sink_elems_layer +
+            static_cast<std::uint64_t>(sid) * sink_elems_slot +
+            static_cast<std::uint64_t>(page_off) * sink_elems_tok +
+            static_cast<std::uint64_t>(kvh) * 128u + d0;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            out_k[e] = __half2float(__ushort_as_half(rkv.k_sink_pool[soff + e]));
+            out_v[e] = __half2float(__ushort_as_half(rkv.v_sink_pool[soff + e]));
+        }
+        return;
+    }
+    decode_rotg4_128_rot4(
+        rotg4_k_slot_ptr(rkv, kv_layer, phys, page_off, kvh),
+        rkv.format.k_bits, lane, out_k);
+    decode_rotg4_128_rot4(
+        rotg4_v_slot_ptr(rkv, kv_layer, phys, page_off, kvh),
+        4u, lane, out_v);
+}
+
+__global__ __launch_bounds__(256u)
+void muse_crystal_score_rotg4_kernel(
+    const bf16_t* obs_q,
+    std::uint32_t q_heads,
+    std::uint32_t kv_heads,
+    std::uint32_t head_dim,
+    float sm_scale,
+    state::PagedKVPoolRotG4View rkv,
+    const std::uint32_t* block_table,
+    std::uint32_t kv_layer,
+    std::uint32_t total_vis,
+    std::uint32_t mid_begin,
+    std::uint32_t mid_end,
+    float* out_scores) {
+    using namespace shelf::kernel::detail::rotg4;
+    const std::uint32_t q_idx = blockIdx.x;
+    const std::uint32_t qh = blockIdx.y;
+    const std::uint32_t t = threadIdx.x;
+    const std::uint32_t wave = t >> 5u;
+    const std::uint32_t lane = t & 31u;
+    const std::uint32_t kvh = qh / (q_heads / kv_heads);
+    const std::uint32_t d0 = lane * 4u;
+
+    const bf16_t* q_ptr = obs_q + (static_cast<std::size_t>(q_idx) * q_heads + qh) * head_dim + d0;
+    float qv[4];
+    #pragma unroll
+    for (std::uint32_t e = 0u; e < 4u; ++e) {
+        qv[e] = bf16_to_f32(q_ptr[e]) * sign_of(d0 + e, kSaltKQ);
+    }
+    wht128_warp(qv, lane);
+
+    float w_max = -FLT_MAX;
+    for (std::uint32_t pos = wave; pos < total_vis; pos += 8u) {
+        const std::uint32_t phys = block_table[pos / rkv.page_tokens];
+        float kr[4];
+        load_rotg4_k_rot4(rkv, kv_layer, phys, pos, kvh, lane, kr);
+        float dot = 0.0f;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            dot += qv[e] * kr[e];
+        }
+        const float sc = kernel::device::wave32_sum(dot) * sm_scale;
+        if (sc > w_max) w_max = sc;
+    }
+
+    __shared__ float s_wmax[8];
+    __shared__ float s_wsum[8];
+    if (lane == 0u) s_wmax[wave] = w_max;
+    __syncthreads();
+    float g_max = -FLT_MAX;
+    #pragma unroll
+    for (std::uint32_t w = 0u; w < 8u; ++w) {
+        if (s_wmax[w] > g_max) g_max = s_wmax[w];
+    }
+
+    float w_sum = 0.0f;
+    for (std::uint32_t pos = wave; pos < total_vis; pos += 8u) {
+        const std::uint32_t phys = block_table[pos / rkv.page_tokens];
+        float kr[4];
+        load_rotg4_k_rot4(rkv, kv_layer, phys, pos, kvh, lane, kr);
+        float dot = 0.0f;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            dot += qv[e] * kr[e];
+        }
+        const float sc = kernel::device::wave32_sum(dot) * sm_scale;
+        w_sum += __expf(sc - g_max);
+    }
+    if (lane == 0u) s_wsum[wave] = w_sum;
+    __syncthreads();
+    float g_sum = 0.0f;
+    #pragma unroll
+    for (std::uint32_t w = 0u; w < 8u; ++w) {
+        g_sum += s_wsum[w];
+    }
+    const float inv_sum = (g_sum > 1e-12f) ? (1.0f / g_sum) : 0.0f;
+
+    for (std::uint32_t pos = mid_begin + wave; pos < mid_end; pos += 8u) {
+        const std::uint32_t phys = block_table[pos / rkv.page_tokens];
+        float kr[4];
+        load_rotg4_k_rot4(rkv, kv_layer, phys, pos, kvh, lane, kr);
+        float dot = 0.0f;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            dot += qv[e] * kr[e];
+        }
+        const float sc = kernel::device::wave32_sum(dot) * sm_scale;
+        if (lane == 0u) {
+            const float prob = __expf(sc - g_max) * inv_sum;
+            atomicAdd(&out_scores[pos - mid_begin], prob);
+        }
+    }
+}
+
+__global__ __launch_bounds__(32u)
+void muse_crystal_gather_rotg4_kernel(
+    state::PagedKVPoolRotG4View rkv,
+    const std::uint32_t* block_table,
+    std::uint32_t kv_layer,
+    const std::uint32_t* sel_pos,
+    std::uint32_t keep_len,
+    std::uint32_t recent_begin,
+    std::uint32_t recent_len,
+    std::uint8_t* tmp_k,
+    std::uint8_t* tmp_v) {
+    const std::uint32_t idx = blockIdx.x;
+    const std::uint32_t kvh = blockIdx.y;
+    const std::uint32_t t = threadIdx.x;
+    if (idx >= keep_len + recent_len || kvh >= rkv.kv_heads) return;
+    const std::uint32_t src_pos = (idx < keep_len) ? sel_pos[idx] : (recent_begin + (idx - keep_len));
+    const std::uint32_t phys = block_table[src_pos / rkv.page_tokens];
+    const std::uint32_t off = src_pos % rkv.page_tokens;
+    const std::uint32_t kslot = (rkv.format.k_bits == 5u) ? 88u : 72u;
+    const std::uint32_t kwords = kslot >> 3u;
+    constexpr std::uint32_t kVWords = 72u >> 3u;
+    const std::size_t slot_idx = static_cast<std::size_t>(idx) * rkv.kv_heads + kvh;
+    if (t < kwords) {
+        const auto* src_k = reinterpret_cast<const std::uint64_t*>(
+            rotg4_k_slot_ptr(rkv, kv_layer, phys, off, kvh));
+        auto* dst_k = reinterpret_cast<std::uint64_t*>(tmp_k + slot_idx * kslot);
+        dst_k[t] = src_k[t];
+    }
+    if (t < kVWords) {
+        const auto* src_v = reinterpret_cast<const std::uint64_t*>(
+            rotg4_v_slot_ptr(rkv, kv_layer, phys, off, kvh));
+        auto* dst_v = reinterpret_cast<std::uint64_t*>(tmp_v + slot_idx * 72u);
+        dst_v[t] = src_v[t];
+    }
+}
+
+__global__ __launch_bounds__(32u)
+void muse_crystal_scatter_rotg4_kernel(
+    state::PagedKVPoolRotG4View rkv,
+    const std::uint32_t* block_table,
+    std::uint32_t kv_layer,
+    std::uint32_t dst_begin,
+    std::uint32_t total_rows,
+    const std::uint8_t* tmp_k,
+    const std::uint8_t* tmp_v) {
+    const std::uint32_t idx = blockIdx.x;
+    const std::uint32_t kvh = blockIdx.y;
+    const std::uint32_t t = threadIdx.x;
+    if (idx >= total_rows || kvh >= rkv.kv_heads) return;
+    const std::uint32_t dst_pos = dst_begin + idx;
+    const std::uint32_t phys = block_table[dst_pos / rkv.page_tokens];
+    const std::uint32_t off = dst_pos % rkv.page_tokens;
+    const std::uint32_t kslot = (rkv.format.k_bits == 5u) ? 88u : 72u;
+    const std::uint32_t kwords = kslot >> 3u;
+    constexpr std::uint32_t kVWords = 72u >> 3u;
+    const std::size_t slot_idx = static_cast<std::size_t>(idx) * rkv.kv_heads + kvh;
+    if (t < kwords) {
+        const auto* src_k = reinterpret_cast<const std::uint64_t*>(tmp_k + slot_idx * kslot);
+        auto* dst_k = reinterpret_cast<std::uint64_t*>(
+            rotg4_k_slot_ptr_mut(rkv, kv_layer, phys, off, kvh));
+        dst_k[t] = src_k[t];
+    }
+    if (t < kVWords) {
+        const auto* src_v = reinterpret_cast<const std::uint64_t*>(tmp_v + slot_idx * 72u);
+        auto* dst_v = reinterpret_cast<std::uint64_t*>(
+            rotg4_v_slot_ptr_mut(rkv, kv_layer, phys, off, kvh));
+        dst_v[t] = src_v[t];
+    }
+}
+
+__global__ __launch_bounds__(32u)
+void muse_crystal_dropped_mean_rotg4_f32_kernel(
+    state::PagedKVPoolRotG4View rkv,
+    const std::uint32_t* block_table,
+    std::uint32_t kv_layer,
+    const std::uint32_t* drop_pos,
+    std::uint32_t drop_len,
+    float* out_k,
+    float* out_v) {
+    const std::uint32_t kvh = blockIdx.x;
+    const std::uint32_t lane = threadIdx.x;
+    if (kvh >= rkv.kv_heads || lane >= 32u || drop_len == 0u) return;
+    float sum_k[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (std::uint32_t i = 0u; i < drop_len; ++i) {
+        const std::uint32_t pos = drop_pos[i];
+        const std::uint32_t phys = block_table[pos / rkv.page_tokens];
+        float kr[4];
+        float vr[4];
+        load_rotg4_kv_rot4(rkv, kv_layer, phys, pos, kvh, lane, kr, vr);
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            sum_k[e] += kr[e];
+            sum_v[e] += vr[e];
+        }
+    }
+    const float inv = 1.0f / static_cast<float>(drop_len);
+    const std::size_t dst = static_cast<std::size_t>(kvh) * 128u + lane * 4u;
+    #pragma unroll
+    for (std::uint32_t e = 0u; e < 4u; ++e) {
+        out_k[dst + e] = sum_k[e] * inv;
+        out_v[dst + e] = sum_v[e] * inv;
+    }
+}
+
+__global__ __launch_bounds__(256u)
+void muse_crystal_global_attn_rotg4_kernel(
+    const bf16_t* q_ready,
+    std::uint32_t q_row_stride,
+    float* output,
+    std::uint32_t output_row_stride,
+    std::uint32_t q_heads,
+    std::uint32_t kv_heads,
+    std::uint32_t head_dim,
+    float sm_scale,
+    state::PagedKVPoolRotG4View rkv,
+    const std::uint32_t* block_tables,
+    std::uint32_t block_table_stride,
+    const std::uint32_t* row_slots,
+    const std::uint32_t* row_shifted_pos,
+    const std::uint32_t* row_mass_flag,
+    const float* row_mass_bias,
+    const float* layer_mass_k,
+    const float* layer_mass_v,
+    std::uint32_t kv_layer) {
+    using namespace shelf::kernel::detail::rotg4;
+    const std::uint32_t qh = blockIdx.x;
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t t = threadIdx.x;
+    const std::uint32_t wave = t >> 5u;
+    const std::uint32_t lane = t & 31u;
+    const std::uint32_t kvh = qh / (q_heads / kv_heads);
+    const std::uint32_t d0 = lane * 4u;
+
+    const std::uint32_t slot = row_slots[row];
+    const std::uint32_t* bt = block_tables + static_cast<std::size_t>(slot) * block_table_stride;
+    const std::uint32_t visible = row_shifted_pos[row] + 1u;
+
+    const bf16_t* q_ptr =
+        q_ready + static_cast<std::size_t>(row) * q_row_stride +
+        static_cast<std::size_t>(qh) * head_dim + d0;
+    float qv[4];
+    #pragma unroll
+    for (std::uint32_t e = 0u; e < 4u; ++e) {
+        qv[e] = bf16_to_f32(q_ptr[e]) * sign_of(d0 + e, kSaltKQ);
+    }
+    wht128_warp(qv, lane);
+
+    float run_max = -FLT_MAX;
+    float run_sum = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (std::uint32_t pos = wave; pos < visible; pos += 8u) {
+        const std::uint32_t phys = bt[pos / rkv.page_tokens];
+        float kr[4];
+        float vr[4];
+        load_rotg4_kv_rot4(rkv, kv_layer, phys, pos, kvh, lane, kr, vr);
+        float dot = 0.0f;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            dot += qv[e] * kr[e];
+        }
+        const float score = kernel::device::wave32_sum(dot) * sm_scale;
+        const float next_max = fmaxf(run_max, score);
+        const float alpha = (run_sum > 0.0f) ? __expf(run_max - next_max) : 0.0f;
+        const float weight = __expf(score - next_max);
+        run_sum = run_sum * alpha + weight;
+        run_max = next_max;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            acc[e] = acc[e] * alpha + weight * vr[e];
+        }
+    }
+
+    if (wave == 0u && row_mass_flag[row] != 0u && layer_mass_k != nullptr && layer_mass_v != nullptr) {
+        const std::size_t m_off = static_cast<std::size_t>(kvh) * head_dim + d0;
+        float dot = 0.0f;
+        float mv[4];
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            dot += qv[e] * layer_mass_k[m_off + e];
+            mv[e] = layer_mass_v[m_off + e];
+        }
+        const float score = kernel::device::wave32_sum(dot) * sm_scale + row_mass_bias[row];
+        const float next_max = fmaxf(run_max, score);
+        const float alpha = (run_sum > 0.0f) ? __expf(run_max - next_max) : 0.0f;
+        const float weight = __expf(score - next_max);
+        run_sum = run_sum * alpha + weight;
+        run_max = next_max;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            acc[e] = acc[e] * alpha + weight * mv[e];
+        }
+    }
+
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8][128];
+    if (lane == 0u) {
+        s_max[wave] = run_max;
+        s_sum[wave] = run_sum;
+    }
+    #pragma unroll
+    for (std::uint32_t e = 0u; e < 4u; ++e) {
+        s_acc[wave][d0 + e] = acc[e];
+    }
+    __syncthreads();
+
+    if (wave == 0u) {
+        float g_max = -FLT_MAX;
+        #pragma unroll
+        for (std::uint32_t w = 0u; w < 8u; ++w) {
+            if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
+        }
+        float g_sum = 0.0f;
+        float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (std::uint32_t w = 0u; w < 8u; ++w) {
+            if (s_sum[w] > 0.0f) {
+                const float scale_w = __expf(s_max[w] - g_max);
+                g_sum += s_sum[w] * scale_w;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    g_acc[e] += s_acc[w][d0 + e] * scale_w;
+                }
+            }
+        }
+        const float inv = (g_sum > 1e-12f) ? (1.0f / g_sum) : 0.0f;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            g_acc[e] *= inv;
+        }
+        wht128_warp(g_acc, lane);
+        float* out_ptr =
+            output + static_cast<std::size_t>(row) * output_row_stride +
+            static_cast<std::size_t>(qh) * head_dim + d0;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            out_ptr[e] = g_acc[e] * sign_of(d0 + e, kSaltVO);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256u)
+void muse_crystal_swa_attn_rotg4_kernel(
+    const bf16_t* q_ready,
+    std::uint32_t q_row_stride,
+    float* output,
+    std::uint32_t output_row_stride,
+    std::uint32_t q_heads,
+    std::uint32_t kv_heads,
+    std::uint32_t head_dim,
+    float sm_scale,
+    state::PagedKVPoolRotG4View swa_rkv,
+    const std::uint32_t* swa_block_tables,
+    std::uint32_t swa_bt_stride,
+    std::uint32_t default_swa_window,
+    const std::uint32_t* row_slots,
+    const std::uint32_t* row_positions,
+    const std::uint32_t* row_swa_floor,
+    std::uint32_t swa_layer) {
+    using namespace shelf::kernel::detail::rotg4;
+    const std::uint32_t qh = blockIdx.x;
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t t = threadIdx.x;
+    const std::uint32_t wave = t >> 5u;
+    const std::uint32_t lane = t & 31u;
+    const std::uint32_t kvh = qh / (q_heads / kv_heads);
+    const std::uint32_t d0 = lane * 4u;
+
+    const std::uint32_t slot = row_slots[row];
+    const std::uint32_t* bt = swa_block_tables + static_cast<std::size_t>(slot) * swa_bt_stride;
+    const std::uint32_t q_pos = row_positions[row];
+    const std::uint32_t visible = q_pos + 1u;
+    std::uint32_t min_pos = (default_swa_window != 0u && visible > default_swa_window)
+                                ? (visible - default_swa_window)
+                                : 0u;
+    const std::uint32_t floor_pos = row_swa_floor[row];
+    if (floor_pos > min_pos && floor_pos < visible) {
+        min_pos = floor_pos;
+    }
+
+    const bf16_t* q_ptr =
+        q_ready + static_cast<std::size_t>(row) * q_row_stride +
+        static_cast<std::size_t>(qh) * head_dim + d0;
+    float qv[4];
+    #pragma unroll
+    for (std::uint32_t e = 0u; e < 4u; ++e) {
+        qv[e] = bf16_to_f32(q_ptr[e]) * sign_of(d0 + e, kSaltKQ);
+    }
+    wht128_warp(qv, lane);
+
+    float run_max = -FLT_MAX;
+    float run_sum = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (std::uint32_t pos = min_pos + wave; pos < visible; pos += 8u) {
+        const std::uint32_t phys = bt[pos / swa_rkv.page_tokens];
+        float kr[4];
+        float vr[4];
+        load_rotg4_kv_rot4(swa_rkv, swa_layer, phys, pos, kvh, lane, kr, vr);
+        float dot = 0.0f;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            dot += qv[e] * kr[e];
+        }
+        const float score = kernel::device::wave32_sum(dot) * sm_scale;
+        const float next_max = fmaxf(run_max, score);
+        const float alpha = (run_sum > 0.0f) ? __expf(run_max - next_max) : 0.0f;
+        const float weight = __expf(score - next_max);
+        run_sum = run_sum * alpha + weight;
+        run_max = next_max;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            acc[e] = acc[e] * alpha + weight * vr[e];
+        }
+    }
+
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_acc[8][128];
+    if (lane == 0u) {
+        s_max[wave] = run_max;
+        s_sum[wave] = run_sum;
+    }
+    #pragma unroll
+    for (std::uint32_t e = 0u; e < 4u; ++e) {
+        s_acc[wave][d0 + e] = acc[e];
+    }
+    __syncthreads();
+
+    if (wave == 0u) {
+        float g_max = -FLT_MAX;
+        #pragma unroll
+        for (std::uint32_t w = 0u; w < 8u; ++w) {
+            if (s_sum[w] > 0.0f && s_max[w] > g_max) g_max = s_max[w];
+        }
+        float g_sum = 0.0f;
+        float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (std::uint32_t w = 0u; w < 8u; ++w) {
+            if (s_sum[w] > 0.0f) {
+                const float scale_w = __expf(s_max[w] - g_max);
+                g_sum += s_sum[w] * scale_w;
+                #pragma unroll
+                for (std::uint32_t e = 0u; e < 4u; ++e) {
+                    g_acc[e] += s_acc[w][d0 + e] * scale_w;
+                }
+            }
+        }
+        const float inv = (g_sum > 1e-12f) ? (1.0f / g_sum) : 0.0f;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            g_acc[e] *= inv;
+        }
+        wht128_warp(g_acc, lane);
+        float* out_ptr =
+            output + static_cast<std::size_t>(row) * output_row_stride +
+            static_cast<std::size_t>(qh) * head_dim + d0;
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 4u; ++e) {
+            out_ptr[e] = g_acc[e] * sign_of(d0 + e, kSaltVO);
+        }
+    }
 }
 
 __global__ __launch_bounds__(256u)
@@ -667,17 +1266,23 @@ Status MuseNopeCrystalSpikeState::prepare_step(
     step_rec_qs_.clear();
 
     const bool ext_on = g_ext_active.load(std::memory_order_acquire);
+    const bool is_bf16 =
+        ctx.model_state.kv_dtype == static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::BF16);
+    const bool is_rotg4 =
+        ctx.model_state.kv_dtype == static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::ROTG4) &&
+        (ctx.model_state.kv_rotg4.format.k_bits == 4u || ctx.model_state.kv_rotg4.format.k_bits == 5u) &&
+        ctx.model_state.kv_rotg4.format.v_bits == 4u;
     if ((!cfg.enabled && !ext_on) || ctx.staged_requests == nullptr ||
         ctx.staged_request_count == 0u || ctx.row_sequence_slots == nullptr ||
         ctx.row_positions == nullptr || ctx.actual_rows == 0u || head_dim != 128u ||
-        num_global_layers == 0u ||
-        ctx.model_state.kv_dtype != static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::BF16)) {
+        num_global_layers == 0u || (!is_bf16 && !is_rotg4)) {
         return Status::make_ok();
     }
 
     const std::uint32_t rows = ctx.actual_rows;
+    const std::uint32_t page_tokens = is_rotg4 ? ctx.model_state.kv_rotg4.page_tokens : ctx.model_state.kv_bf16.page_tokens;
     const std::uint32_t max_seq_cap = std::max<std::uint32_t>(
-        12288u, ctx.model_state.block_table.block_table_stride * ctx.model_state.kv_bf16.page_tokens);
+        12288u, ctx.model_state.block_table.block_table_stride * page_tokens);
     const std::uint32_t w_obs_req = ext_on ? g_ext_ctrl.w_obs : cfg.w_obs;
     Status s = ensure_buffers(
         num_global_layers, q_heads, kv_heads, head_dim,
@@ -872,6 +1477,7 @@ Status MuseNopeCrystalSpikeState::prepare_step(
     }
 
     out_plan.active = true;
+    out_plan.is_rotg4 = is_rotg4;
     out_plan.has_any_compacted = any_compacted;
     out_plan.has_any_fire_now = !step_fires_.empty();
     out_plan.need_custom_swa_attn = any_swa_floor;
@@ -999,12 +1605,21 @@ Status MuseNopeCrystalSpikeState::on_global_layer_post_append(
         const std::uint32_t* bt_row = ctx.model_state.block_table.block_tables +
             static_cast<std::size_t>(f.slot) * ctx.model_state.block_table.block_table_stride;
 
-        hipLaunchKernelGGL(
-            muse_crystal_score_bf16_kernel,
-            dim3(n_obs, q_heads_), dim3(256u), 0, stream,
-            d_obs_q_, q_heads_, kv_heads_, head_dim_, sm_scale,
-            ctx.model_state.kv_bf16, bt_row, kv_layer_idx,
-            total_vis, mid_begin, mid_end, d_scores_);
+        if (plan.is_rotg4) {
+            hipLaunchKernelGGL(
+                muse_crystal_score_rotg4_kernel,
+                dim3(n_obs, q_heads_), dim3(256u), 0, stream,
+                d_obs_q_, q_heads_, kv_heads_, head_dim_, sm_scale,
+                ctx.model_state.kv_rotg4, bt_row, kv_layer_idx,
+                total_vis, mid_begin, mid_end, d_scores_);
+        } else {
+            hipLaunchKernelGGL(
+                muse_crystal_score_bf16_kernel,
+                dim3(n_obs, q_heads_), dim3(256u), 0, stream,
+                d_obs_q_, q_heads_, kv_heads_, head_dim_, sm_scale,
+                ctx.model_state.kv_bf16, bt_row, kv_layer_idx,
+                total_vis, mid_begin, mid_end, d_scores_);
+        }
 
         h_scores_.resize(mid_len);
         if (hipMemcpyAsync(h_scores_.data(), d_scores_, static_cast<std::size_t>(mid_len) * sizeof(float),
@@ -1043,12 +1658,22 @@ Status MuseNopeCrystalSpikeState::on_global_layer_post_append(
         }
 
         const std::uint32_t gather_rows = keep_len + f.w_keep;
-        hipLaunchKernelGGL(
-            muse_crystal_gather_bf16_kernel,
-            dim3(gather_rows, kv_heads_), dim3(128u), 0, stream,
-            ctx.model_state.kv_bf16, bt_row, kv_layer_idx,
-            d_sel_pos_, keep_len, mid_end, f.w_keep,
-            d_tmp_k_, d_tmp_v_);
+        if (plan.is_rotg4) {
+            hipLaunchKernelGGL(
+                muse_crystal_gather_rotg4_kernel,
+                dim3(gather_rows, kv_heads_), dim3(32u), 0, stream,
+                ctx.model_state.kv_rotg4, bt_row, kv_layer_idx,
+                d_sel_pos_, keep_len, mid_end, f.w_keep,
+                reinterpret_cast<std::uint8_t*>(d_tmp_k_),
+                reinterpret_cast<std::uint8_t*>(d_tmp_v_));
+        } else {
+            hipLaunchKernelGGL(
+                muse_crystal_gather_bf16_kernel,
+                dim3(gather_rows, kv_heads_), dim3(128u), 0, stream,
+                ctx.model_state.kv_bf16, bt_row, kv_layer_idx,
+                d_sel_pos_, keep_len, mid_end, f.w_keep,
+                d_tmp_k_, d_tmp_v_);
+        }
 
         if (f.mass_bias_scale > 0.0f && drop_len > 0u) {
             h_drop_pos_.resize(drop_len);
@@ -1063,18 +1688,36 @@ Status MuseNopeCrystalSpikeState::on_global_layer_post_append(
             const std::size_t kv_row_elems = static_cast<std::size_t>(kv_heads_) * head_dim_;
             float* mk = d_mass_k_all_ + static_cast<std::size_t>(global_layer_idx) * kv_row_elems;
             float* mv = d_mass_v_all_ + static_cast<std::size_t>(global_layer_idx) * kv_row_elems;
-            hipLaunchKernelGGL(
-                muse_crystal_dropped_mean_f32_kernel,
-                dim3(kv_heads_), dim3(128u), 0, stream,
-                ctx.model_state.kv_bf16, bt_row, kv_layer_idx,
-                d_drop_pos_, drop_len, mk, mv);
+            if (plan.is_rotg4) {
+                hipLaunchKernelGGL(
+                    muse_crystal_dropped_mean_rotg4_f32_kernel,
+                    dim3(kv_heads_), dim3(32u), 0, stream,
+                    ctx.model_state.kv_rotg4, bt_row, kv_layer_idx,
+                    d_drop_pos_, drop_len, mk, mv);
+            } else {
+                hipLaunchKernelGGL(
+                    muse_crystal_dropped_mean_f32_kernel,
+                    dim3(kv_heads_), dim3(128u), 0, stream,
+                    ctx.model_state.kv_bf16, bt_row, kv_layer_idx,
+                    d_drop_pos_, drop_len, mk, mv);
+            }
         }
 
-        hipLaunchKernelGGL(
-            muse_crystal_scatter_bf16_kernel,
-            dim3(gather_rows, kv_heads_), dim3(128u), 0, stream,
-            ctx.model_state.kv_bf16, bt_row, kv_layer_idx,
-            mid_begin, gather_rows, d_tmp_k_, d_tmp_v_);
+        if (plan.is_rotg4) {
+            hipLaunchKernelGGL(
+                muse_crystal_scatter_rotg4_kernel,
+                dim3(gather_rows, kv_heads_), dim3(32u), 0, stream,
+                ctx.model_state.kv_rotg4, bt_row, kv_layer_idx,
+                mid_begin, gather_rows,
+                reinterpret_cast<const std::uint8_t*>(d_tmp_k_),
+                reinterpret_cast<const std::uint8_t*>(d_tmp_v_));
+        } else {
+            hipLaunchKernelGGL(
+                muse_crystal_scatter_bf16_kernel,
+                dim3(gather_rows, kv_heads_), dim3(128u), 0, stream,
+                ctx.model_state.kv_bf16, bt_row, kv_layer_idx,
+                mid_begin, gather_rows, d_tmp_k_, d_tmp_v_);
+        }
     }
 
     return Status::make_ok();
@@ -1097,15 +1740,27 @@ Status MuseNopeCrystalSpikeState::launch_swa_attention(
     if (swa_view == nullptr) {
         return Status::invalid_state("nope_crystal swa_attn: missing SWA view", __FILE__, __LINE__);
     }
-    hipLaunchKernelGGL(
-        muse_crystal_swa_attn_bf16_kernel,
-        dim3(q_heads_, plan.num_rows), dim3(256u), 0, stream,
-        q_ready, q_row_stride, output, output_row_stride,
-        q_heads_, kv_heads_, head_dim_, sm_scale,
-        swa_view->kv_bf16,
-        swa_view->block_table.block_tables, swa_view->block_table.block_table_stride,
-        default_swa_window,
-        ctx.row_sequence_slots, ctx.row_positions, d_row_swa_floor_, swa_layer_idx);
+    if (plan.is_rotg4) {
+        hipLaunchKernelGGL(
+            muse_crystal_swa_attn_rotg4_kernel,
+            dim3(q_heads_, plan.num_rows), dim3(256u), 0, stream,
+            q_ready, q_row_stride, output, output_row_stride,
+            q_heads_, kv_heads_, head_dim_, sm_scale,
+            swa_view->kv_rotg4,
+            swa_view->block_table.block_tables, swa_view->block_table.block_table_stride,
+            default_swa_window,
+            ctx.row_sequence_slots, ctx.row_positions, d_row_swa_floor_, swa_layer_idx);
+    } else {
+        hipLaunchKernelGGL(
+            muse_crystal_swa_attn_bf16_kernel,
+            dim3(q_heads_, plan.num_rows), dim3(256u), 0, stream,
+            q_ready, q_row_stride, output, output_row_stride,
+            q_heads_, kv_heads_, head_dim_, sm_scale,
+            swa_view->kv_bf16,
+            swa_view->block_table.block_tables, swa_view->block_table.block_table_stride,
+            default_swa_window,
+            ctx.row_sequence_slots, ctx.row_positions, d_row_swa_floor_, swa_layer_idx);
+    }
     return Status::make_ok();
 }
 
@@ -1123,15 +1778,27 @@ Status MuseNopeCrystalSpikeState::launch_global_attention(
     const std::size_t kv_row_elems = static_cast<std::size_t>(kv_heads_) * head_dim_;
     const float* mk = d_mass_k_all_ + static_cast<std::size_t>(global_layer_idx) * kv_row_elems;
     const float* mv = d_mass_v_all_ + static_cast<std::size_t>(global_layer_idx) * kv_row_elems;
-    hipLaunchKernelGGL(
-        muse_crystal_global_attn_bf16_kernel,
-        dim3(q_heads_, plan.num_rows), dim3(256u), 0, stream,
-        q_ready, q_row_stride, output, output_row_stride,
-        q_heads_, kv_heads_, head_dim_, sm_scale,
-        ctx.model_state.kv_bf16,
-        ctx.model_state.block_table.block_tables, ctx.model_state.block_table.block_table_stride,
-        ctx.row_sequence_slots, plan.shifted_positions_post_fire,
-        d_row_mass_slot_flag_, d_row_mass_bias_, mk, mv, kv_layer_idx);
+    if (plan.is_rotg4) {
+        hipLaunchKernelGGL(
+            muse_crystal_global_attn_rotg4_kernel,
+            dim3(q_heads_, plan.num_rows), dim3(256u), 0, stream,
+            q_ready, q_row_stride, output, output_row_stride,
+            q_heads_, kv_heads_, head_dim_, sm_scale,
+            ctx.model_state.kv_rotg4,
+            ctx.model_state.block_table.block_tables, ctx.model_state.block_table.block_table_stride,
+            ctx.row_sequence_slots, plan.shifted_positions_post_fire,
+            d_row_mass_slot_flag_, d_row_mass_bias_, mk, mv, kv_layer_idx);
+    } else {
+        hipLaunchKernelGGL(
+            muse_crystal_global_attn_bf16_kernel,
+            dim3(q_heads_, plan.num_rows), dim3(256u), 0, stream,
+            q_ready, q_row_stride, output, output_row_stride,
+            q_heads_, kv_heads_, head_dim_, sm_scale,
+            ctx.model_state.kv_bf16,
+            ctx.model_state.block_table.block_tables, ctx.model_state.block_table.block_table_stride,
+            ctx.row_sequence_slots, plan.shifted_positions_post_fire,
+            d_row_mass_slot_flag_, d_row_mass_bias_, mk, mv, kv_layer_idx);
+    }
     return Status::make_ok();
 }
 

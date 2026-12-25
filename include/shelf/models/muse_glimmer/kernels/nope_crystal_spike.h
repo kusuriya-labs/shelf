@@ -70,6 +70,7 @@ MuseNopeCrystalExternalControl muse_nope_crystal_snapshot_control() noexcept;
 
 struct MuseNopeCrystalStepPlan {
     bool active = false;
+    bool is_rotg4 = false;
     bool has_any_compacted = false;
     bool has_any_fire_now = false;
     bool need_custom_swa_attn = false;

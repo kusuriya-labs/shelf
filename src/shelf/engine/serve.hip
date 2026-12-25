@@ -503,6 +503,8 @@ struct ServeController::Impl {
     runtime::dflash2::DFlash2Executor dflash_executor{};
     shelf::runtime::DFlash2SpecBatchContext dflash_batch{};
     shelf::runtime::DFlash2SessionPool dflash_sessions{};
+    shelf::runtime::DFlash2SpecWorkspace dflash_step_workspace{};
+    bool dflash_step_workspace_ready = false;
     shelf::runtime::DFlash2BatcherStats dflash_stats{};
 
     std::map<int64_t, ServeGeneration> inflight;
@@ -3206,6 +3208,15 @@ ServeController::~ServeController() {
             fprintf(stderr, "mtp batch shutdown failed: %s\n", mtp_st.message().c_str());
         }
     }
+    if (self.dflash_step_workspace_ready) {
+        const shelf::Status ws_st =
+            runtime::shutdown_dflash2_spec_workspace(self.dflash_step_workspace);
+        self.dflash_step_workspace_ready = false;
+        if (!ws_st.ok()) {
+            fprintf(stderr, "dflash2 step workspace shutdown failed: %s\n",
+                    ws_st.message().c_str());
+        }
+    }
     if (self.dflash_sessions_ready) {
         if (self.state.batcher_ != nullptr) {
             self.state.batcher_->clear_dflash2();
@@ -3652,6 +3663,38 @@ bool ServeController::mtp_c1_dyn_k_active() const noexcept {
 bool ServeController::dflash_enabled() const noexcept { return impl_->config.dflash_enabled; }
 uint32_t ServeController::dflash_drafts() const noexcept {
     return impl_->config.dflash_enabled ? impl_->config.dflash_drafts : 0u;
+}
+MuseKvForkDFlash2Binding ServeController::borrow_dflash2_for_kv_fork() noexcept {
+    MuseKvForkDFlash2Binding binding{};
+    if (!impl_->config.dflash_enabled || !impl_->dflash_executor_ready ||
+        !impl_->dflash_sessions_ready || !impl_->inflight.empty()) {
+        return binding;
+    }
+    if (!impl_->dflash_step_workspace_ready) {
+        runtime::DFlash2SpecDecoderConfig wcfg{};
+        wcfg.num_drafts = impl_->config.dflash_drafts;
+        wcfg.copy_drafts = impl_->state.config_.hybrid_copy_drafts();
+        wcfg.tree = false;
+        wcfg.adaptive_tree = false;
+        wcfg.eos_tokens = impl_->state.model().runtime_info().stop_tokens;
+        auto ws_res = runtime::create_dflash2_spec_workspace(
+            impl_->state.executor(), impl_->dflash_executor, impl_->state.gdn_pool(),
+            impl_->state.arena(), wcfg, impl_->state.stream());
+        if (!ws_res.ok()) {
+            return binding;
+        }
+        impl_->dflash_step_workspace = ws_res.release();
+        impl_->dflash_step_workspace_ready = true;
+    }
+    binding.executor = &impl_->dflash_executor;
+    binding.sessions = &impl_->dflash_sessions;
+    binding.step_workspace = &impl_->dflash_step_workspace;
+    binding.num_drafts = impl_->config.dflash_drafts;
+    binding.adaptive = impl_->config.dflash_adaptive;
+    binding.spec_verify_budget = impl_->config.spec_verify_budget != 0u
+        ? impl_->config.spec_verify_budget
+        : impl_->state.config_.spec_verify_budget;
+    return binding;
 }
 bool ServeController::vision_supported() const noexcept { return impl_->vision_supported(); }
 bool ServeController::vision_gpu_active() const noexcept { return impl_->vision_gpu_active(); }

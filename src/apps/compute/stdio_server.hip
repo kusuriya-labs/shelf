@@ -1448,14 +1448,18 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 }
                 fk.config.stop_answer_reserve = request.value("stop_answer_reserve", 1024u);
                 fk.config.asymmetric_crystal = request.value("asymmetric_crystal", false);
+                fk.config.use_dflash2 = request.value("use_dflash2", true);
                 fk.config.crystal_fork_step = request.value("crystal_fork_step", 2400u);
                 fk.config.crystal_keep_ratio = request.value("crystal_keep_ratio", 0.10f);
                 fk.config.crystal_w_keep = request.value("crystal_w_keep", 192u);
                 fk.config.crystal_w_obs = request.value("crystal_w_obs", 64u);
                 fk.config.crystal_mass_bias_scale = request.value("crystal_mass_bias_scale", 1.0f);
-                fk.config.repeat_ngram = request.value("repeat_ngram", 16u);
-                fk.config.repeat_hits = request.value("repeat_hits", 12u);
+                fk.config.repeat_ngram = request.value("repeat_ngram", 32u);
+                fk.config.repeat_hits = request.value("repeat_hits", 64u);
+                fk.config.repeat_max_unique_4gram_ratio =
+                    request.value("repeat_max_unique_4gram_ratio", 0.40f);
                 fk.config.seed = request.value("seed", static_cast<uint64_t>(42u));
+                fk.dflash2 = serve->borrow_dflash2_for_kv_fork();
                 auto fk_res = runtime.run_muse_kv_fork(fk);
                 if (!fk_res.ok()) {
                     emit_error_with_code(request_id, "compute_error", fk_res.status().message());
@@ -1491,6 +1495,10 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"total_ms", r.total_ms},
                     {"crystal_kept_mass_ratio", r.crystal_kept_mass_ratio},
                     {"crystal_dropped_count", r.crystal_dropped_count},
+                    {"dflash_used", r.dflash_used},
+                    {"dflash_gear_shifted", r.dflash_gear_shifted},
+                    {"dflash_tokens", r.dflash_tokens},
+                    {"dflash_ms", r.dflash_ms},
                     {"winner_index", r.winner_index},
                     {"selection_reason", r.selection_reason},
                     {"branches", std::move(br_arr)},

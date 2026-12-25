@@ -14,6 +14,7 @@
 #include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/kernels/optimized/sampling_limits.h>
 #include <shelf/models/muse_glimmer/kernels/mcu_abi.h>
+#include <shelf/models/muse_glimmer/kernels/nope_crystal_spike.h>
 #include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
 #include <shelf/models/muse_glimmer/model/direct_forward.h>
 #include <shelf/models/muse_glimmer/franken_ple.h>
@@ -1024,6 +1025,7 @@ Status try_muse_glimmer_mcu(
     };
 
     if (!muse_glimmer_mcu_env_enabled()) return decline(false);
+    if (muse_nope_crystal_any_active()) return decline(true);
 
     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
     const bool capturing =

@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/engine/compute_session.h>
+#include <shelf/engine/muse_kv_fork.h>
 #include <shelf/engine/speculation.h>
 #include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/inference/scheduling/sampling_params.h>
@@ -146,6 +147,7 @@ class ServeController {
     bool mtp_c1_dyn_k_active() const noexcept;
     bool dflash_enabled() const noexcept;
     uint32_t dflash_drafts() const noexcept;
+    MuseKvForkDFlash2Binding borrow_dflash2_for_kv_fork() noexcept;
     bool vision_supported() const noexcept;
     bool vision_gpu_active() const noexcept;
     bool has_inflight() const noexcept;

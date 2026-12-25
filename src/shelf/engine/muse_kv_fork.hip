@@ -1,11 +1,16 @@
 #include "compute_session_impl.h"
 
 #include <shelf/components/sampling/muse_reasoning_guard.h>
+#include <shelf/components/spec/speculative_budget.h>
 #include <shelf/engine/muse_kv_fork.h>
 #include <shelf/models/muse_glimmer/kernels/nope_crystal_spike.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
+#include <shelf/runtime/dflash2/dflash2_session_pool.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/spec/online_ngram.h>
 
 #include <hip/hip_runtime.h>
 
@@ -175,28 +180,10 @@ bool check_branch_repeat_kill(
     const std::vector<int32_t>& gen,
     uint32_t ngram,
     uint32_t hits_threshold,
+    float max_unique_4gram_ratio,
     uint32_t& streak) noexcept {
-    const uint32_t ng = std::max<uint32_t>(4u, ngram);
-    if (gen.size() < ng * 2u) return false;
-    const std::size_t n = gen.size();
-    const std::size_t win_begin = (n > 192u) ? (n - 192u) : 0u;
-    const std::size_t search_end = n - ng;
-    bool found = false;
-    for (std::size_t k = win_begin; k + ng <= search_end; ++k) {
-        bool eq = true;
-        for (uint32_t j = 0u; j < ng; ++j) {
-            if (gen[k + j] != gen[n - ng + j]) {
-                eq = false;
-                break;
-            }
-        }
-        if (eq) {
-            found = true;
-            break;
-        }
-    }
-    streak = found ? (streak + 1u) : 0u;
-    return streak >= std::max<uint32_t>(2u, hits_threshold);
+    return muse_kv_fork_check_repeat_kill(
+        gen, ngram, hits_threshold, max_unique_4gram_ratio, streak);
 }
 
 std::vector<int32_t> extract_user_channel_tokens(const std::vector<int32_t>& gen) {
@@ -443,11 +430,6 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     }
     branches[0].seq.emplace(seq0_res.release());
     branches[0].active = true;
-    if (req.config.asymmetric_crystal) {
-        muse_glimmer::muse_nope_crystal_begin_session(
-            branches[0].seq->slot, req.config.crystal_w_obs);
-        crystal_session_started = true;
-    }
 
     runtime::MuseReasoningGuardConfig gcfg = runtime::muse_reasoning_guard_config();
     gcfg.stop_to_answer_enabled = true;
@@ -460,67 +442,270 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     const uint32_t prefill_chunk = std::max<uint32_t>(
         1u, std::min<uint32_t>(executor.config.max_batch_rows, 2048u));
 
-    TopKOut topk{};
-    uint32_t pref_off = 0u;
-    while (pref_off < prompt_len) {
-        const uint32_t take = std::min<uint32_t>(prefill_chunk, prompt_len - pref_off);
-        const bool is_last = (pref_off + take == prompt_len);
-        Status rst = state::reserve_sequence_append(*branches[0].seq, take, stream);
-        if (!rst.ok()) {
-            cleanup();
-            return rst;
-        }
-        scheduling::ScheduledRequest sr{};
-        sr.sequence = &(*branches[0].seq);
-        sr.handle = branches[0].seq->request_handle();
-        sr.execution_class = runtime::ExecutionClass::PREFILL;
-        sr.token_begin = 0u;
-        sr.num_tokens = take;
-        sr.prefix_tokens = branches[0].seq->position;
-        sr.compute_logits = is_last;
-        sr.sample = false;
-        sr.num_output_rows = 1u;
+    MuseKvForkResult result{};
+    const uint32_t gear_down_step =
+        (req.config.crystal_fork_step > req.config.crystal_w_obs)
+            ? (req.config.crystal_fork_step - req.config.crystal_w_obs)
+            : 0u;
+    const bool use_dflash_phase0 =
+        req.config.asymmetric_crystal &&
+        req.config.use_dflash2 &&
+        req.dflash2.executor != nullptr &&
+        req.dflash2.sessions != nullptr &&
+        req.dflash2.step_workspace != nullptr &&
+        gear_down_step > 32u &&
+        max_new > 32u;
 
-        scheduling::ScheduledBatch sb{};
-        sb.token_ids = req.input_ids.data() + pref_off;
-        sb.token_ids_location = scheduling::TokenIdsLocation::Host;
-        sb.requests = std::span<const scheduling::ScheduledRequest>(&sr, 1u);
-        sb.num_tokens = take;
-        sb.num_requests = 1u;
-        sb.num_prefill_requests = 1u;
-        sb.sampled_ids_only = !is_last;
-
-        runtime::ExecuteBatchOptions opts{};
-        auto out_res = runtime::execute_batch(executor, sb, stream, opts);
-        if (!out_res.ok()) {
+    if (use_dflash_phase0) {
+        const auto td0 = std::chrono::steady_clock::now();
+        auto sess_res = req.dflash2.sessions->acquire();
+        if (!sess_res.ok()) {
             cleanup();
-            return out_res.status();
+            return sess_res.status();
         }
-        if (is_last) {
-            Status tst = extract_topk(out_res.value().logits, topk);
-            if (!tst.ok()) {
+        const uint32_t dflash_sess_idx = sess_res.value();
+        runtime::DFlash2SessionSlot& dslot = req.dflash2.sessions->slot(dflash_sess_idx);
+
+        runtime::DFlash2SpecDecoderConfig dcfg{};
+        const uint32_t single_verify_budget = runtime::effective_dflash2_verify_budget(
+            executor.verify_batch_row_budget(), executor.config.max_batch_rows,
+            req.dflash2.spec_verify_budget);
+        const uint32_t draft_cap = runtime::DFlash2AdaptiveController::verify_budget_draft_cap(
+            1u, single_verify_budget);
+        dcfg.num_drafts = std::min<uint32_t>(
+            std::max<uint32_t>(1u, req.dflash2.num_drafts),
+            std::max<uint32_t>(1u, draft_cap));
+        dcfg.copy_drafts = std::min<uint32_t>(impl_->config_.hybrid_copy_drafts(), draft_cap);
+        dcfg.tree = false;
+        dcfg.adaptive_tree = false;
+        dcfg.sampled_ids_only =
+            impl_->config_.sampled_ids_only && !impl_->config_.require_exact_logits;
+        dcfg.eos_tokens = stop_tokens;
+        dcfg.host_token_ids = impl_->config_.dflash2_host_token_ids;
+
+        auto dec_res = runtime::create_dflash2_spec_decoder(
+            executor, *req.dflash2.executor, dslot.context, *branches[0].seq,
+            impl_->gdn_pool(), impl_->arena(), dcfg, stream, nullptr, nullptr,
+            req.dflash2.step_workspace);
+        if (!dec_res.ok()) {
+            (void)req.dflash2.sessions->release(dflash_sess_idx);
+            cleanup();
+            return dec_res.status();
+        }
+        runtime::DFlash2SpecDecoder decoder = dec_res.release();
+        auto release_dflash = [&]() noexcept {
+            (void)runtime::dflash2_spec_decoder_shutdown(decoder);
+            (void)req.dflash2.sessions->release(dflash_sess_idx);
+        };
+
+        scheduling::SamplingConfig greedy_samp{};
+        greedy_samp.temperature = 0.0f;
+        greedy_samp.top_p = 1.0f;
+        greedy_samp.top_k = 1u;
+        greedy_samp.seed = req.config.seed;
+        runtime::dflash2_spec_decoder_set_sampling(decoder, greedy_samp);
+
+        auto pref_res = runtime::dflash2_spec_prefill(
+            decoder, req.input_ids.data(), prompt_len, 0u, 0u, {}, 0u);
+        if (!pref_res.ok()) {
+            release_dflash();
+            cleanup();
+            return pref_res.status();
+        }
+
+        int32_t pending = pref_res.value().pending_token;
+        branches[0].generated.push_back(pending);
+        branches[0].pending_token = pending;
+        branches[0].guard.ingest_token(pending, 1u, runtime::kMuseSidecarActionContinue);
+
+        runtime::OnlineNgramMatcher ngram(impl_->config_.ngram);
+        if (impl_->config_.ngram.enabled) {
+            ngram.ingest_span(req.input_ids);
+            ngram.ingest_timed(pending);
+        }
+
+        runtime::DFlash2AdaptiveController controller(dcfg.num_drafts);
+        if (executor.config.custom_decode.dflash2_adaptive_profile != nullptr) {
+            controller.set_cost_profile(*executor.config.custom_decode.dflash2_adaptive_profile);
+        }
+
+        const uint32_t eff_reserve = std::min<uint32_t>(
+            gcfg.stop_min_answer_reserve, std::max<uint32_t>(32u, max_new / 4u));
+        const uint32_t stop_at = (max_new > eff_reserve) ? (max_new - eff_reserve) : 0u;
+
+        bool dflash_finished = is_stop_token(pending, stop_tokens);
+        if (dflash_finished) {
+            branches[0].active = false;
+            branches[0].finished = true;
+            branches[0].finish_reason = "stop";
+        } else if (max_new <= 1u) {
+            branches[0].active = false;
+            branches[0].finished = true;
+            branches[0].truncated = true;
+            branches[0].finish_reason = "length";
+            dflash_finished = true;
+        }
+
+        while (!dflash_finished && branches[0].generated.size() < max_new) {
+            if (branches[0].guard.has_forced_tokens()) break;
+            if (branches[0].guard.in_thinking &&
+                branches[0].guard.think_steps >= gear_down_step) {
+                break;
+            }
+            const uint32_t cur_gen = static_cast<uint32_t>(branches[0].generated.size());
+            uint32_t step_rem = max_new - cur_gen;
+            if (branches[0].guard.in_thinking) {
+                if (cur_gen >= stop_at) break;
+                step_rem = std::min<uint32_t>(step_rem, stop_at - cur_gen);
+                if (gear_down_step > branches[0].guard.think_steps) {
+                    step_rem = std::min<uint32_t>(
+                        step_rem, gear_down_step - branches[0].guard.think_steps);
+                }
+            }
+            if (step_rem == 0u) break;
+
+            const uint32_t k = req.dflash2.adaptive
+                ? controller.apply_batch_limit(1u, single_verify_budget)
+                : std::min<uint32_t>(dcfg.num_drafts, draft_cap);
+            const auto hits_before = ngram.stats().hits;
+            decoder.presence_tokens = branches[0].generated.data();
+            decoder.presence_token_count = cur_gen;
+            auto step_res = runtime::dflash2_spec_step(
+                decoder, pending, step_rem, 0u, nullptr, k, -1,
+                impl_->config_.ngram.enabled ? &ngram : nullptr);
+            if (!step_res.ok()) {
+                release_dflash();
                 cleanup();
-                return tst;
+                return step_res.status();
+            }
+            auto step = step_res.release();
+            const bool used_copy = ngram.stats().hits != hits_before;
+            if (used_copy) {
+                ngram.record_outcome(step.num_accepted);
+            }
+            if (req.dflash2.adaptive) {
+                controller.observe(step.num_accepted, step.num_drafts, used_copy, 1u, single_verify_budget);
+            } else if (impl_->config_.ngram.enabled && !used_copy) {
+                controller.observe_fixed(step.num_accepted, step.num_drafts);
+            }
+            const bool was_in_thinking = branches[0].guard.in_thinking;
+            for (uint32_t i = 0u; i < step.emitted_count; ++i) {
+                const int32_t tok = step.emitted[i];
+                branches[0].generated.push_back(tok);
+                if (impl_->config_.ngram.enabled) {
+                    ngram.ingest_timed(tok);
+                }
+                branches[0].guard.ingest_token(
+                    tok,
+                    static_cast<uint32_t>(branches[0].generated.size()),
+                    runtime::kMuseSidecarActionContinue);
+            }
+            if (req.dflash2.adaptive && was_in_thinking && !branches[0].guard.in_thinking) {
+                controller.on_phase_boundary();
+            }
+            pending = step.pending_token;
+            branches[0].pending_token = pending;
+            if (step.finished || is_stop_token(pending, stop_tokens)) {
+                branches[0].active = false;
+                branches[0].finished = true;
+                branches[0].finish_reason = "stop";
+                dflash_finished = true;
+            } else if (branches[0].generated.size() >= max_new ||
+                       branches[0].seq->position + 1u >= max_seq_len) {
+                branches[0].active = false;
+                branches[0].finished = true;
+                branches[0].truncated = true;
+                branches[0].finish_reason = "length";
+                dflash_finished = true;
             }
         }
-        pref_off += take;
+
+        const hipError_t sync_err = hipStreamSynchronize(stream);
+        release_dflash();
+        if (sync_err != hipSuccess) {
+            cleanup();
+            return Status::hip_error("kv_fork dflash sync", hipGetErrorString(sync_err), __FILE__, __LINE__);
+        }
+        const auto td1 = std::chrono::steady_clock::now();
+        result.dflash_used = true;
+        result.dflash_tokens = static_cast<uint32_t>(branches[0].generated.size());
+        result.dflash_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+        if (branches[0].active) {
+            result.dflash_gear_shifted = true;
+            muse_glimmer::muse_nope_crystal_begin_session(
+                branches[0].seq->slot, req.config.crystal_w_obs);
+            crystal_session_started = true;
+        }
+    } else {
+        if (req.config.asymmetric_crystal) {
+            muse_glimmer::muse_nope_crystal_begin_session(
+                branches[0].seq->slot, req.config.crystal_w_obs);
+            crystal_session_started = true;
+        }
+
+        TopKOut topk{};
+        uint32_t pref_off = 0u;
+        while (pref_off < prompt_len) {
+            const uint32_t take = std::min<uint32_t>(prefill_chunk, prompt_len - pref_off);
+            const bool is_last = (pref_off + take == prompt_len);
+            Status rst = state::reserve_sequence_append(*branches[0].seq, take, stream);
+            if (!rst.ok()) {
+                cleanup();
+                return rst;
+            }
+            scheduling::ScheduledRequest sr{};
+            sr.sequence = &(*branches[0].seq);
+            sr.handle = branches[0].seq->request_handle();
+            sr.execution_class = runtime::ExecutionClass::PREFILL;
+            sr.token_begin = 0u;
+            sr.num_tokens = take;
+            sr.prefix_tokens = branches[0].seq->position;
+            sr.compute_logits = is_last;
+            sr.sample = false;
+            sr.num_output_rows = 1u;
+
+            scheduling::ScheduledBatch sb{};
+            sb.token_ids = req.input_ids.data() + pref_off;
+            sb.token_ids_location = scheduling::TokenIdsLocation::Host;
+            sb.requests = std::span<const scheduling::ScheduledRequest>(&sr, 1u);
+            sb.num_tokens = take;
+            sb.num_requests = 1u;
+            sb.num_prefill_requests = 1u;
+            sb.sampled_ids_only = !is_last;
+
+            runtime::ExecuteBatchOptions opts{};
+            auto out_res = runtime::execute_batch(executor, sb, stream, opts);
+            if (!out_res.ok()) {
+                cleanup();
+                return out_res.status();
+            }
+            if (is_last) {
+                Status tst = extract_topk(out_res.value().logits, topk);
+                if (!tst.ok()) {
+                    cleanup();
+                    return tst;
+                }
+            }
+            pref_off += take;
+        }
+
+        int32_t first_tok = topk.ids[0];
+        branches[0].generated.push_back(first_tok);
+        branches[0].pending_token = first_tok;
+        branches[0].guard.ingest_token(first_tok, 1u, runtime::kMuseSidecarActionContinue);
+        if (is_stop_token(first_tok, stop_tokens)) {
+            branches[0].active = false;
+            branches[0].finished = true;
+            branches[0].finish_reason = "stop";
+        } else if (max_new <= 1u) {
+            branches[0].active = false;
+            branches[0].finished = true;
+            branches[0].truncated = true;
+            branches[0].finish_reason = "length";
+        }
     }
 
-    MuseKvForkResult result{};
-    int32_t first_tok = topk.ids[0];
-    branches[0].generated.push_back(first_tok);
-    branches[0].pending_token = first_tok;
-    branches[0].guard.ingest_token(first_tok, 1u, runtime::kMuseSidecarActionContinue);
-    if (is_stop_token(first_tok, stop_tokens)) {
-        branches[0].active = false;
-        branches[0].finished = true;
-        branches[0].finish_reason = "stop";
-    } else if (max_new <= 1u) {
-        branches[0].active = false;
-        branches[0].finished = true;
-        branches[0].truncated = true;
-        branches[0].finish_reason = "length";
-    }
+    TopKOut topk{};
 
     bool forked = false;
     uint32_t fallback_wait = 0u;
@@ -865,7 +1050,8 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 br.finish_reason = "length";
             } else if (bidx > 0u && br.generated.size() >= 640u &&
                        check_branch_repeat_kill(
-                           br.generated, req.config.repeat_ngram, req.config.repeat_hits, br.repeat_streak)) {
+                           br.generated, req.config.repeat_ngram, req.config.repeat_hits,
+                           req.config.repeat_max_unique_4gram_ratio, br.repeat_streak)) {
                 br.active = false;
                 br.finished = true;
                 br.killed = true;
@@ -882,7 +1068,7 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     const uint32_t no_count = static_cast<uint32_t>(
         std::min<std::size_t>(req.judge_no_ids.size(), kKvForkMaxJudgeIds));
 
-    if (!req.judge_prompt_ids.empty() && yes_count > 0u && no_count > 0u && branches.size() >= 1u) {
+    if (!req.judge_prompt_ids.empty() && yes_count > 0u && no_count > 0u && branches.size() >= 2u) {
         std::vector<uint32_t> judge_indices;
         std::vector<std::vector<int32_t>> judge_chunks;
         for (uint32_t b = 0u; b < branches.size(); ++b) {
@@ -1035,7 +1221,10 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         return best;
     };
 
-    if (best_cluster_count * 2u > pool.size() && best_cluster_count >= 2u) {
+    if (branches.size() == 1u && result.dflash_used && !result.dflash_gear_shifted) {
+        result.winner_index = 0u;
+        result.selection_reason = "dflash2_fast_path";
+    } else if (best_cluster_count * 2u > pool.size() && best_cluster_count >= 2u) {
         result.winner_index = pick_best_judge(best_cluster_members);
         result.selection_reason = "majority_cluster_plus_judge";
     } else {
@@ -1053,6 +1242,53 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     const auto t_end = std::chrono::steady_clock::now();
     result.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
     return result;
+}
+
+bool muse_kv_fork_check_repeat_kill(
+    const std::vector<int32_t>& gen,
+    uint32_t ngram,
+    uint32_t hits_threshold,
+    float max_unique_4gram_ratio,
+    uint32_t& streak) noexcept {
+    const uint32_t ng = std::max<uint32_t>(8u, ngram);
+    const uint32_t hits = std::max<uint32_t>(8u, hits_threshold);
+    if (gen.size() < ng * 2u) return false;
+    const std::size_t n = gen.size();
+    const std::size_t win_begin = (n > 256u) ? (n - 256u) : 0u;
+    const std::size_t search_end = n - ng;
+    bool found = false;
+    for (std::size_t k = win_begin; k + ng <= search_end; ++k) {
+        bool eq = true;
+        for (uint32_t j = 0u; j < ng; ++j) {
+            if (gen[k + j] != gen[n - ng + j]) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) {
+            found = true;
+            break;
+        }
+    }
+    streak = found ? (streak + 1u) : 0u;
+    if (streak < hits) return false;
+
+    const std::size_t u_len = std::min<std::size_t>(n, 192u);
+    if (u_len < 8u) return true;
+    const std::size_t u_begin = n - u_len;
+    const std::size_t total_4g = u_len - 3u;
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(total_4g * 2u);
+    for (std::size_t i = u_begin; i + 4u <= n; ++i) {
+        uint64_t h = 14695981039346656037ull;
+        for (std::size_t j = 0u; j < 4u; ++j) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(gen[i + j]));
+            h *= 1099511628211ull;
+        }
+        seen.insert(h);
+    }
+    const float unique_ratio = static_cast<float>(seen.size()) / static_cast<float>(total_4g);
+    return unique_ratio < max_unique_4gram_ratio;
 }
 
 }

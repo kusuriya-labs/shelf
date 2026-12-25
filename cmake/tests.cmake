@@ -373,6 +373,7 @@ shelf_add_test(NAME test_muse_glimmer_qsa_sidecar_cpu SOURCE unit/test_muse_glim
 shelf_add_test(NAME test_muse_glimmer_kv_bank_cpu SOURCE unit/test_muse_glimmer_kv_bank_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_runtime)
 shelf_add_test(NAME test_muse_glimmer_franken_ple_cpu SOURCE unit/test_muse_glimmer_franken_ple_cpu.cpp LABELS "cpu;required" TIMEOUT 60 LIBRARIES shelf_models shelf_runtime)
 shelf_add_test(NAME test_muse_reasoning_guard_cpu SOURCE unit/test_muse_reasoning_guard_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_runtime)
+shelf_add_test(NAME test_muse_kv_fork_repeat_cpu SOURCE unit/test_muse_kv_fork_repeat_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_engine)
 shelf_add_test(NAME test_dflash2_online_lora_cpu SOURCE unit/test_dflash2_online_lora_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_dflash2)
 shelf_add_test(NAME test_muse_glimmer_dstreamer_cpu SOURCE unit/test_muse_glimmer_dstreamer_cpu.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_runtime)
 shelf_add_test(NAME test_muse_glimmer_direct_contract SOURCE unit/test_muse_glimmer_direct_contract.cpp LABELS "cpu;required" TIMEOUT 30 LIBRARIES shelf_models shelf_runtime)
