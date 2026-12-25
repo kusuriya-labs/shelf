@@ -2520,6 +2520,12 @@ async def _serve(opts) -> int:
         str(opts.model_dir),
         is_muse_glimmer=is_muse_glimmer,
     )
+    if is_muse_glimmer and sv7_defaults.get("kv_fork_enabled") and opts.max_concurrent_requests < 2:
+        _log(
+            f"MuseGlimmer KV-Fork requires at least 2 sequence slots; raising "
+            f"--max-concurrent-requests from {opts.max_concurrent_requests} to 2"
+        )
+        opts.max_concurrent_requests = 2
     opts._sidecar_vram_reserve_mb = (
         estimate_muse_sidecar_vram_reserve_mb(opts, sv7_defaults, initial_max_seq_len)
         if is_muse_glimmer

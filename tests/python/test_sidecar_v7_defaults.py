@@ -584,4 +584,26 @@ def test_chat_service_muse_kv_fork_default_and_fallbacks():
         assert res4.content == "99"
         assert len(c4.fork_calls) == 0 and c4.gen_calls == 1
 
+        req_tools = parse_chat_request({
+            "model": "shelf",
+            "messages": [{"role": "user", "content": "Run bash to check."}],
+            "max_tokens": 4096,
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": "run command",
+                    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+                },
+            }],
+        }, inference_budget_tokens=8192)
+        c5 = StubCompute(kv_mounted=False, fork_busy=False)
+        svc5 = ChatService(
+            proc, c5, "shelf", 16384, vocab_size=202048,
+            muse_glimmer=True, kv_fork_enabled=True, kv_fork_step=2400,
+        )
+        res5 = await svc5.complete(req_tools)
+        assert res5.content == "42"
+        assert len(c5.fork_calls) == 1 and c5.gen_calls == 0
+
     asyncio.run(run_cases())

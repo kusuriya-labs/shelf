@@ -1344,21 +1344,29 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
         ? nullptr
         : (d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride);
 
+    const bool is_c_slot = (slot == d.crystal_slot);
     const std::uint32_t g_off = (l.sliding_window == 0u) ? d.global_pos_offset : 0u;
-    std::uint32_t min_row_pos = d.positions[row_begin] + g_off;
+    const std::uint32_t c_drop = (l.sliding_window == 0u && is_c_slot) ? d.crystal_global_drop : 0u;
+    const std::uint32_t raw_first = d.positions[row_begin] + g_off;
+    std::uint32_t min_row_pos = (raw_first >= c_drop) ? (raw_first - c_drop) : 0u;
     std::uint32_t max_row_pos = min_row_pos;
     for (std::uint32_t r = 1u; r < row_count; ++r) {
         if ((row_begin + r) >= d.rows) break;
-        const std::uint32_t rp = d.positions[row_begin + r] + g_off;
+        const std::uint32_t raw_rp = d.positions[row_begin + r] + g_off;
+        const std::uint32_t rp = (raw_rp >= c_drop) ? (raw_rp - c_drop) : 0u;
         if (rp < min_row_pos) min_row_pos = rp;
         if (rp > max_row_pos) max_row_pos = rp;
     }
 
     const std::uint32_t group_max_visible = max_row_pos + 1u;
-    const std::uint32_t group_min_pos =
+    std::uint32_t group_min_pos =
         (l.sliding_window != 0u && (min_row_pos + 1u) > l.sliding_window)
             ? ((min_row_pos + 1u) - l.sliding_window)
             : 0u;
+    if (l.sliding_window != 0u && is_c_slot &&
+        d.crystal_swa_floor > group_min_pos && d.crystal_swa_floor <= max_row_pos) {
+        group_min_pos = d.crystal_swa_floor;
+    }
     const std::uint32_t page_count = (group_max_visible + 15u) >> 4u;
     const std::uint32_t min_page = group_min_pos >> 4u;
     const std::uint32_t active_pages = (page_count > min_page) ? (page_count - min_page) : 0u;
@@ -1381,15 +1389,21 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
     __shared__ float key_scale[16];
     __shared__ float value_scale[16];
 
-    const std::uint32_t row_pos = d.positions[row] + g_off;
+    const std::uint32_t raw_row_pos = d.positions[row] + g_off;
+    const std::uint32_t row_pos = (raw_row_pos >= c_drop) ? (raw_row_pos - c_drop) : 0u;
     const std::uint32_t visible = row_pos + 1u;
-    const std::uint32_t row_min_pos =
+    std::uint32_t row_min_pos =
         (l.sliding_window != 0u && visible > l.sliding_window) ? (visible - l.sliding_window) : 0u;
+    if (l.sliding_window != 0u && is_c_slot &&
+        d.crystal_swa_floor > row_min_pos && d.crystal_swa_floor <= row_pos) {
+        row_min_pos = d.crystal_swa_floor;
+    }
     const bool has_tree =
         (d.has_tree_mask != 0u && d.tree_anc_offsets != nullptr && d.tree_anc_positions != nullptr &&
          (d.has_tree_mask_dev == nullptr || *d.has_tree_mask_dev != 0u));
-    const std::uint32_t cend =
+    const std::uint32_t raw_cend =
         ((d.tree_committed_end_rows != nullptr) ? d.tree_committed_end_rows[row] : d.tree_committed_end) + g_off;
+    const std::uint32_t cend = (raw_cend >= c_drop) ? (raw_cend - c_drop) : 0u;
     const std::uint32_t anc_beg = has_tree ? d.tree_anc_offsets[row] : 0u;
     const std::uint32_t anc_end = has_tree ? d.tree_anc_offsets[row + 1u] : 0u;
 
@@ -1585,7 +1599,9 @@ __device__ void attn_verify_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
                         tok_ok = true;
                     } else {
                         for (std::uint32_t ai = anc_beg; ai < anc_end; ++ai) {
-                            if (d.tree_anc_positions[ai] + g_off == pos) {
+                            const std::uint32_t raw_ap = d.tree_anc_positions[ai] + g_off;
+                            const std::uint32_t ap = (raw_ap >= c_drop) ? (raw_ap - c_drop) : 0u;
+                            if (ap == pos) {
                                 tok_ok = true;
                                 break;
                             }

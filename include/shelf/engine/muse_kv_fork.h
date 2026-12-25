@@ -9,6 +9,7 @@
 namespace shelf::runtime {
 class DFlash2SessionPool;
 struct DFlash2GdnRankBinding;
+struct DFlash2SpecBatchContext;
 struct DFlash2SpecWorkspace;
 namespace dflash2 {
 struct DFlash2Executor;
@@ -20,6 +21,7 @@ namespace shelf::engine {
 struct MuseKvForkDFlash2Binding {
     runtime::dflash2::DFlash2Executor* executor = nullptr;
     runtime::DFlash2SessionPool* sessions = nullptr;
+    runtime::DFlash2SpecBatchContext* batch_context = nullptr;
     runtime::DFlash2SpecWorkspace* step_workspace = nullptr;
     const std::vector<runtime::DFlash2GdnRankBinding>* rank_bindings = nullptr;
     uint32_t num_drafts = 15u;
@@ -97,6 +99,11 @@ struct MuseKvForkResult {
     bool dflash_gear_shifted = false;
     uint32_t dflash_tokens = 0u;
     double dflash_ms = 0.0;
+    uint32_t restored_tokens = 0u;
+    uint32_t post_fork_dflash_rounds = 0u;
+    uint32_t post_fork_dflash_accepted = 0u;
+    uint32_t post_fork_dflash_drafted = 0u;
+    uint32_t post_fork_dflash_tokens = 0u;
     uint32_t winner_index = 0u;
     std::string selection_reason;
     std::vector<MuseKvForkBranchResult> branches;

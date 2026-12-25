@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -1154,14 +1155,15 @@ class ChatService:
         if not prepared.enable_thinking or kv_captured or kv_mounted:
             return False
         if (prepared.mm_payload_path or prepared.grammar is not None
-                or prepared.tools or request.tools or request.stop
+                or request.tool_choice in ("required", "named")
+                or request.stop
                 or request.ignore_eos or request.presence_penalty != 0.0
                 or request.min_p != 0.0):
             return False
         fork_step = int(getattr(self, "_kv_fork_step", 2400))
-        if prepared.max_new_tokens < fork_step + 512:
-            return False
-        if len(prepared.prompt_ids) + prepared.max_new_tokens >= self._max_seq_len:
+        avail = self._max_seq_len - len(prepared.prompt_ids) - 64
+        effective_max_new = min(int(prepared.max_new_tokens), avail)
+        if effective_max_new < fork_step + 512:
             return False
         return True
 
@@ -1169,9 +1171,11 @@ class ChatService:
         judge_prompt_ids, judge_yes_ids, judge_no_ids = self._get_muse_kv_fork_judge_ids()
         fork_step = int(getattr(self, "_kv_fork_step", 2400))
         seed = int(request.seed) if request.seed is not None else 42
+        avail = max(1, self._max_seq_len - len(prepared.prompt_ids) - 64)
+        max_new = min(int(prepared.max_new_tokens), avail)
         payload: dict[str, Any] = {
             "input_ids": list(prepared.prompt_ids),
-            "max_new_tokens": int(prepared.max_new_tokens),
+            "max_new_tokens": max_new,
             "max_branches": 2,
             "asymmetric_crystal": True,
             "use_dflash2": True,
@@ -1226,7 +1230,23 @@ class ChatService:
         if event is None:
             return None
         gen_ids, finish = self._extract_kv_fork_winner(event)
-        return {"generated_ids": gen_ids, "finish_reason": finish}
+        cached_toks = int(event.get("cached_tokens", event.get("restored_tokens", 0)) or 0)
+        pf_rounds = int(event.get("post_fork_dflash_rounds", 0) or 0)
+        pf_acc = int(event.get("post_fork_dflash_accepted", 0) or 0)
+        pf_drf = int(event.get("post_fork_dflash_drafted", 0) or 0)
+        pf_toks = int(event.get("post_fork_dflash_tokens", 0) or 0)
+        sys.stderr.write(
+            f"MUSE_KV_FORK_EVENT prompt={len(prepared.prompt_ids)} cached={cached_toks} gen={len(gen_ids)} "
+            f"forked={int(bool(event.get('forked', False)))} "
+            f"gear_shifted={int(bool(event.get('dflash_gear_shifted', False)))} "
+            f"pf_df={pf_rounds}({pf_acc}/{pf_drf},{pf_toks}t) "
+            f"winner={int(event.get('winner_index', 0))} "
+            f"reason={event.get('selection_reason', '')} "
+            f"tools={int(bool(prepared.tools or request.tools))} "
+            f"finish={finish} total_ms={float(event.get('total_ms', 0.0)):.1f}\n"
+        )
+        sys.stderr.flush()
+        return {"generated_ids": gen_ids, "finish_reason": finish, "cached_tokens": cached_toks}
 
     async def _complete_muse_glimmer(self, request: ChatRequest) -> AssistantResult:
         prepared = await self.prepare_async(request)

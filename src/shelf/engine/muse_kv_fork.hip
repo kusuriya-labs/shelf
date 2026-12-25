@@ -11,6 +11,7 @@
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
 #include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/executor.h>
+#include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/spec/online_ngram.h>
 
 #include <hip/hip_runtime.h>
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <unordered_set>
 #include <vector>
@@ -406,8 +408,38 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     std::vector<ForkBranch> branches;
     bool crystal_session_started = false;
 
+    struct PostForkDFlashBranch {
+        bool initialized = false;
+        bool synced = false;
+        uint32_t session_idx = UINT32_MAX;
+        runtime::DFlash2SpecDecoder decoder{};
+        runtime::DFlash2AdaptiveController controller{15u};
+        runtime::OnlineNgramMatcher ngram{};
+    };
+    std::vector<PostForkDFlashBranch> pf_dflash;
+    bool pf_dflash_setup_attempted = false;
+
+    auto release_post_fork_dflash_branch = [&](PostForkDFlashBranch& pfb) noexcept {
+        if (!pfb.initialized) return;
+        (void)runtime::dflash2_spec_decoder_shutdown(pfb.decoder);
+        if (req.dflash2.sessions != nullptr && pfb.session_idx != UINT32_MAX) {
+            (void)req.dflash2.sessions->release(pfb.session_idx);
+        }
+        pfb.session_idx = UINT32_MAX;
+        pfb.initialized = false;
+        pfb.synced = false;
+    };
+
+    auto release_all_post_fork_dflash = [&]() noexcept {
+        for (auto& pfb : pf_dflash) {
+            release_post_fork_dflash_branch(pfb);
+        }
+        pf_dflash.clear();
+    };
+
     auto cleanup = [&]() noexcept {
         pause_resident();
+        release_all_post_fork_dflash();
         if (crystal_session_started) {
             muse_glimmer::muse_nope_crystal_end_session();
             crystal_session_started = false;
@@ -524,6 +556,23 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
     };
 
     MuseKvForkResult result{};
+    runtime::PrefixCache* prefix_cache =
+        impl_->prefix_cache_.has_value() ? &(*impl_->prefix_cache_) : nullptr;
+    const uint32_t page_tokens = std::max<uint32_t>(1u, impl_->config_.page_tokens);
+    std::vector<uint32_t> prefix_u32;
+    if (prefix_cache != nullptr) {
+        prefix_u32.resize(prompt_len);
+        for (uint32_t i = 0u; i < prompt_len; ++i) {
+            prefix_u32[i] = static_cast<uint32_t>(req.input_ids[i]);
+        }
+    }
+    const uint32_t tail_position =
+        (prefix_cache != nullptr && prompt_len > page_tokens)
+            ? ((prompt_len - 1u) / page_tokens) * page_tokens
+            : 0u;
+    const uint32_t save_interval =
+        (prefix_cache != nullptr) ? prefix_cache->save_interval() : 0u;
+
     const uint32_t gear_down_step =
         (req.config.crystal_fork_step > req.config.crystal_w_obs)
             ? (req.config.crystal_fork_step - req.config.crystal_w_obs)
@@ -546,6 +595,41 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         }
         const uint32_t dflash_sess_idx = sess_res.value();
         runtime::DFlash2SessionSlot& dslot = req.dflash2.sessions->slot(dflash_sess_idx);
+
+        uint32_t restored_tokens = 0u;
+        if (prefix_cache != nullptr && prompt_len > 1u) {
+            const runtime::PrefixHit hit = prefix_cache->lookup(prefix_u32, prompt_len - 1u);
+            const bool ring_ready = hit.ring_covers_state();
+            if (hit.hit() && ring_ready && hit.state_position > 0u &&
+                hit.state_position < prompt_len) {
+                pause_resident();
+                runtime::SpecRingOut ring_out{};
+                runtime::SpecRingOut* ring_out_ptr = nullptr;
+                if (dslot.context.initialized) {
+                    ring_out.k = dslot.context.k_ring.data<bf16_t>();
+                    ring_out.v = dslot.context.v_ring.data<bf16_t>();
+                    ring_out_ptr = &ring_out;
+                }
+                const auto restore_st = prefix_cache->try_restore(
+                    hit.entry_id, *branches[0].seq, stream, ring_out_ptr);
+                if (restore_st.ok() && restore_st.value()) {
+                    if (ring_out_ptr != nullptr && dslot.context.initialized) {
+                        dslot.context.length = ring_out.length;
+                        dslot.context.next_position = ring_out.next_position;
+                    }
+                    restored_tokens = hit.state_position;
+                    if (tp != nullptr) {
+                        Status mst = tp->on_sequence_restored(*branches[0].seq);
+                        if (!mst.ok()) {
+                            (void)req.dflash2.sessions->release(dflash_sess_idx);
+                            cleanup();
+                            return mst;
+                        }
+                    }
+                }
+            }
+        }
+        result.restored_tokens = restored_tokens;
 
         runtime::DFlash2SpecDecoderConfig dcfg{};
         const uint32_t single_verify_budget = runtime::effective_dflash2_verify_budget(
@@ -582,8 +666,44 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         runtime::dflash2_spec_decoder_set_sampling(
             decoder, resolve_branch_sampling(0u, branches[0].guard.in_thinking, 0u));
 
+        uint32_t last_saved_pos = restored_tokens;
+        std::function<void(uint32_t)> on_chunk_complete;
+        if (prefix_cache != nullptr) {
+            on_chunk_complete = [&](uint32_t offset) {
+                if (offset <= restored_tokens || offset > prompt_len ||
+                    offset != branches[0].seq->position ||
+                    (offset % page_tokens) != 0u) {
+                    return;
+                }
+                const bool at_tail = (tail_position != 0u && offset == tail_position);
+                const bool at_end = (offset == prompt_len);
+                const bool periodic = (save_interval != 0u && offset >= last_saved_pos + save_interval);
+                if (!at_tail && !at_end && !periodic) {
+                    return;
+                }
+                runtime::SpecRingRef ring{};
+                const runtime::SpecRingRef* ring_ptr = nullptr;
+                if (dslot.context.initialized) {
+                    ring.k = dslot.context.k_ring.data<bf16_t>();
+                    ring.v = dslot.context.v_ring.data<bf16_t>();
+                    ring.length = dslot.context.length;
+                    ring.next_position = dslot.context.next_position;
+                    ring_ptr = &ring;
+                }
+                std::vector<uint32_t> saved_tokens(
+                    prefix_u32.begin(),
+                    prefix_u32.begin() + static_cast<std::ptrdiff_t>(offset));
+                const Status sst = prefix_cache->save_input_boundary(
+                    *branches[0].seq, saved_tokens, offset, stream, ring_ptr);
+                if (sst.ok()) {
+                    last_saved_pos = std::max(last_saved_pos, offset);
+                }
+            };
+        }
+
         auto pref_res = runtime::dflash2_spec_prefill(
-            decoder, req.input_ids.data(), prompt_len, 0u, 0u, {}, 0u);
+            decoder, req.input_ids.data(), prompt_len, restored_tokens, 0u,
+            on_chunk_complete, 0u, tail_position);
         if (!pref_res.ok()) {
             release_dflash();
             cleanup();
@@ -724,6 +844,27 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             crystal_session_started = true;
         }
     } else {
+        uint32_t restored_tokens = 0u;
+        if (prefix_cache != nullptr && prompt_len > 1u) {
+            const runtime::PrefixHit hit = prefix_cache->lookup(prefix_u32, prompt_len - 1u);
+            if (hit.hit() && hit.state_position > 0u && hit.state_position < prompt_len) {
+                pause_resident();
+                const auto restore_st = prefix_cache->try_restore(
+                    hit.entry_id, *branches[0].seq, stream, nullptr);
+                if (restore_st.ok() && restore_st.value()) {
+                    restored_tokens = hit.state_position;
+                    if (tp != nullptr) {
+                        Status mst = tp->on_sequence_restored(*branches[0].seq);
+                        if (!mst.ok()) {
+                            cleanup();
+                            return mst;
+                        }
+                    }
+                }
+            }
+        }
+        result.restored_tokens = restored_tokens;
+
         if (req.config.asymmetric_crystal) {
             pause_resident();
             muse_glimmer::muse_nope_crystal_begin_session(
@@ -735,9 +876,14 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         int32_t sampled_first_tok = -1;
         const auto pref_samp = resolve_branch_sampling(0u, branches[0].guard.in_thinking, 0u);
         const bool pref_stoch = req.config.asymmetric_crystal && pref_samp.temperature > 0.0f;
-        uint32_t pref_off = 0u;
+        uint32_t pref_off = restored_tokens;
+        uint32_t last_saved_pos = restored_tokens;
         while (pref_off < prompt_len) {
-            const uint32_t take = std::min<uint32_t>(prefill_chunk, prompt_len - pref_off);
+            uint32_t chunk_end = std::min<uint32_t>(prompt_len, pref_off + prefill_chunk);
+            if (prefix_cache != nullptr && tail_position > pref_off && tail_position < chunk_end) {
+                chunk_end = tail_position;
+            }
+            const uint32_t take = chunk_end - pref_off;
             const bool is_last = (pref_off + take == prompt_len);
             Status rst = state::reserve_sequence_append(*branches[0].seq, take, stream);
             if (!rst.ok()) {
@@ -789,6 +935,22 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 }
             }
             pref_off += take;
+            if (prefix_cache != nullptr && pref_off == branches[0].seq->position &&
+                (pref_off % page_tokens) == 0u) {
+                const bool at_tail = (tail_position != 0u && pref_off == tail_position);
+                const bool at_end = (pref_off == prompt_len);
+                const bool periodic = (save_interval != 0u && pref_off >= last_saved_pos + save_interval);
+                if (at_tail || at_end || periodic) {
+                    std::vector<uint32_t> saved_tokens(
+                        prefix_u32.begin(),
+                        prefix_u32.begin() + static_cast<std::ptrdiff_t>(pref_off));
+                    const Status sst = prefix_cache->save_input_boundary(
+                        *branches[0].seq, saved_tokens, pref_off, stream, nullptr);
+                    if (sst.ok()) {
+                        last_saved_pos = std::max(last_saved_pos, pref_off);
+                    }
+                }
+            }
         }
 
         int32_t first_tok = pref_stoch ? sampled_first_tok : topk.ids[0];
@@ -1057,6 +1219,277 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
         }
 
         const uint32_t B = static_cast<uint32_t>(active_indices.size());
+        const bool need_direct_crystal = muse_glimmer::muse_nope_crystal_needs_direct_forward();
+
+        const uint32_t eff_reserve_pf = std::min<uint32_t>(
+            gcfg.stop_min_answer_reserve, std::max<uint32_t>(32u, max_new / 4u));
+        const uint32_t stop_at_pf =
+            (max_new > eff_reserve_pf) ? (max_new - eff_reserve_pf) : 0u;
+
+        if (forked && !need_direct_crystal && !pf_dflash_setup_attempted &&
+            req.config.use_dflash2 &&
+            req.dflash2.executor != nullptr &&
+            req.dflash2.sessions != nullptr &&
+            req.dflash2.batch_context != nullptr &&
+            req.dflash2.batch_context->initialized &&
+            req.dflash2.sessions->num_free() >= branches.size()) {
+            pf_dflash_setup_attempted = true;
+            const uint32_t verify_budget_pf = std::min<uint32_t>(
+                runtime::effective_dflash2_verify_budget(
+                    executor.verify_batch_row_budget(), executor.config.max_batch_rows,
+                    req.dflash2.spec_verify_budget),
+                req.dflash2.batch_context->max_rows);
+            const uint32_t single_cap_pf = std::max<uint32_t>(
+                1u, runtime::DFlash2AdaptiveController::verify_budget_draft_cap(1u, verify_budget_pf));
+            runtime::DFlash2SpecDecoderConfig pf_dcfg{};
+            pf_dcfg.num_drafts = std::min<uint32_t>(
+                std::max<uint32_t>(1u, req.dflash2.num_drafts), single_cap_pf);
+            pf_dcfg.copy_drafts = std::min<uint32_t>(
+                impl_->config_.hybrid_copy_drafts(), single_cap_pf);
+            pf_dcfg.tree = false;
+            pf_dcfg.adaptive_tree = false;
+            pf_dcfg.sampled_ids_only =
+                impl_->config_.sampled_ids_only && !impl_->config_.require_exact_logits;
+            pf_dcfg.eos_tokens = stop_tokens;
+            pf_dcfg.host_token_ids = impl_->config_.dflash2_host_token_ids;
+
+            pf_dflash.resize(branches.size());
+            bool all_ok = true;
+            for (uint32_t b = 0u; b < branches.size(); ++b) {
+                if (!branches[b].active || !branches[b].seq.has_value()) continue;
+                auto sres = req.dflash2.sessions->acquire();
+                if (!sres.ok()) {
+                    all_ok = false;
+                    break;
+                }
+                const uint32_t sidx = sres.value();
+                runtime::DFlash2SessionSlot& dslot = req.dflash2.sessions->slot(sidx);
+                auto dec_res = runtime::create_dflash2_spec_decoder(
+                    executor, *req.dflash2.executor, dslot.context, *branches[b].seq,
+                    impl_->gdn_pool(), impl_->arena(), pf_dcfg, stream,
+                    req.dflash2.rank_bindings, tp, &dslot.workspace);
+                if (!dec_res.ok()) {
+                    (void)req.dflash2.sessions->release(sidx);
+                    all_ok = false;
+                    break;
+                }
+                pf_dflash[b].session_idx = sidx;
+                pf_dflash[b].decoder = dec_res.release();
+                pf_dflash[b].controller = runtime::DFlash2AdaptiveController(pf_dcfg.num_drafts);
+                if (executor.config.custom_decode.dflash2_adaptive_profile != nullptr) {
+                    pf_dflash[b].controller.set_cost_profile(
+                        *executor.config.custom_decode.dflash2_adaptive_profile);
+                }
+                pf_dflash[b].ngram = runtime::OnlineNgramMatcher(impl_->config_.ngram);
+                if (impl_->config_.ngram.enabled) {
+                    pf_dflash[b].ngram.ingest_span(req.input_ids);
+                    pf_dflash[b].ngram.ingest_span(branches[b].generated);
+                }
+                pf_dflash[b].initialized = true;
+                pf_dflash[b].synced = false;
+            }
+            if (!all_ok) {
+                release_all_post_fork_dflash();
+            }
+        }
+
+        bool can_run_pf_dflash = forked && !need_direct_crystal && !pf_dflash.empty();
+        if (can_run_pf_dflash) {
+            for (uint32_t bidx : active_indices) {
+                const ForkBranch& br = branches[bidx];
+                if (bidx >= pf_dflash.size() || !pf_dflash[bidx].initialized) {
+                    can_run_pf_dflash = false;
+                    break;
+                }
+                if (br.guard.has_forced_tokens()) {
+                    can_run_pf_dflash = false;
+                    break;
+                }
+                const uint32_t cur_gen = static_cast<uint32_t>(br.generated.size());
+                if (cur_gen >= max_new || br.seq->position + 1u >= max_seq_len) {
+                    can_run_pf_dflash = false;
+                    break;
+                }
+                if (br.guard.in_thinking && cur_gen >= stop_at_pf) {
+                    can_run_pf_dflash = false;
+                    break;
+                }
+            }
+        }
+
+        if (can_run_pf_dflash) {
+            const uint32_t batch_verify_budget = std::min<uint32_t>(
+                runtime::effective_dflash2_verify_budget(
+                    executor.verify_batch_row_budget(), executor.config.max_batch_rows,
+                    req.dflash2.spec_verify_budget),
+                req.dflash2.batch_context->max_rows);
+            const uint32_t batch_draft_cap =
+                runtime::DFlash2AdaptiveController::verify_budget_draft_cap(B, batch_verify_budget);
+            const uint32_t max_copy_w = std::min<uint32_t>(
+                impl_->config_.hybrid_copy_drafts(), batch_draft_cap);
+
+            std::vector<runtime::DFlash2SpecBatchSlot> bslots(B);
+            std::vector<runtime::OnlineNgramProposal> ngram_props(B);
+            std::vector<uint8_t> slot_was_sync(B, 0u);
+            std::vector<uint8_t> slot_used_ngram(B, 0u);
+
+            for (uint32_t i = 0u; i < B; ++i) {
+                const uint32_t bidx = active_indices[i];
+                ForkBranch& br = branches[bidx];
+                PostForkDFlashBranch& pfb = pf_dflash[bidx];
+                const uint32_t cur_gen = static_cast<uint32_t>(br.generated.size());
+                uint32_t step_rem = max_new - cur_gen;
+                if (br.guard.in_thinking && stop_at_pf > cur_gen) {
+                    step_rem = std::min<uint32_t>(step_rem, stop_at_pf - cur_gen);
+                }
+                step_rem = std::max<uint32_t>(1u, step_rem);
+
+                const auto samp = resolve_branch_sampling(
+                    bidx, br.guard.in_thinking, br.steps_since_fork);
+                runtime::dflash2_spec_decoder_set_sampling(pfb.decoder, samp);
+                pfb.decoder.presence_tokens = br.generated.data();
+                pfb.decoder.presence_token_count = cur_gen;
+
+                auto& dslot = req.dflash2.sessions->slot(pfb.session_idx);
+                const bool need_sync =
+                    !pfb.synced || !dslot.context.initialized ||
+                    dslot.context.length == 0u ||
+                    dslot.context.next_position != br.seq->position;
+
+                auto& sl = bslots[i];
+                sl.decoder = &pfb.decoder;
+                sl.anchor_token = br.pending_token;
+                sl.remaining_tokens = step_rem;
+                sl.page_tokens = 0u;
+                sl.disable_tree = true;
+
+                if (need_sync || batch_draft_cap == 0u || step_rem <= 1u) {
+                    if (need_sync && dslot.context.initialized) {
+                        Status rst = runtime::dflash2::dflash2_context_reset(
+                            dslot.context, br.seq->position);
+                        if (!rst.ok()) {
+                            cleanup();
+                            return rst;
+                        }
+                    }
+                    sl.num_drafts = 0u;
+                    sl.proposal_drafts = 0u;
+                    sl.batch_anchor_only = true;
+                    slot_was_sync[i] = 1u;
+                } else {
+                    const uint32_t k_lim = req.dflash2.adaptive
+                        ? pfb.controller.apply_batch_limit(B, batch_verify_budget)
+                        : std::min<uint32_t>(pfb.decoder.config.num_drafts, batch_draft_cap);
+                    const uint32_t k = std::min<uint32_t>(
+                        k_lim, std::min<uint32_t>(batch_draft_cap, step_rem - 1u));
+                    bool used_ng = false;
+                    if (impl_->config_.ngram.enabled && max_copy_w > 0u && k > 0u) {
+                        const uint32_t copy_lim = std::min<uint32_t>(max_copy_w, step_rem - 1u);
+                        if (copy_lim >= k) {
+                            ngram_props[i] = pfb.ngram.propose_hybrid(
+                                copy_lim, k,
+                                pfb.controller.expected_rate(samp.temperature > 0.0f),
+                                B, samp.temperature > 0.0f);
+                            if (ngram_props[i].hit && ngram_props[i].count > 0u) {
+                                const uint32_t ng_n = std::min<uint32_t>(
+                                    ngram_props[i].count, copy_lim);
+                                sl.precomputed_drafts = ngram_props[i].tokens.data();
+                                sl.num_drafts = ng_n;
+                                sl.proposal_drafts = ng_n;
+                                sl.batch_anchor_only = false;
+                                pfb.ngram.note_drafter_skipped();
+                                used_ng = true;
+                                slot_used_ngram[i] = 1u;
+                            }
+                        }
+                    }
+                    if (!used_ng) {
+                        sl.num_drafts = k;
+                        sl.proposal_drafts = k;
+                        sl.batch_anchor_only = (k == 0u);
+                    }
+                }
+            }
+
+            auto bout_res = runtime::dflash2_spec_step_batch(
+                *req.dflash2.batch_context,
+                std::span<const runtime::DFlash2SpecBatchSlot>(bslots.data(), B),
+                0u);
+            if (!bout_res.ok()) {
+                cleanup();
+                return bout_res.status();
+            }
+            auto bout = bout_res.release();
+            for (uint32_t i = 0u; i < B && i < bout.slots.size(); ++i) {
+                const uint32_t bidx = active_indices[i];
+                ForkBranch& br = branches[bidx];
+                PostForkDFlashBranch& pfb = pf_dflash[bidx];
+                const auto& st_out = bout.slots[i];
+                pfb.synced = true;
+
+                if (slot_used_ngram[i] != 0u) {
+                    pfb.ngram.record_outcome(st_out.num_accepted);
+                }
+                if (slot_was_sync[i] == 0u && st_out.num_drafts > 0u) {
+                    result.post_fork_dflash_rounds += 1u;
+                    result.post_fork_dflash_drafted += st_out.num_drafts;
+                    result.post_fork_dflash_accepted += st_out.num_accepted;
+                    result.post_fork_dflash_tokens += st_out.emitted_count;
+                    if (req.dflash2.adaptive) {
+                        pfb.controller.observe(
+                            st_out.num_accepted, st_out.num_drafts,
+                            slot_used_ngram[i] != 0u, B, batch_verify_budget);
+                    } else if (impl_->config_.ngram.enabled && slot_used_ngram[i] == 0u) {
+                        pfb.controller.observe_fixed(st_out.num_accepted, st_out.num_drafts);
+                    }
+                }
+
+                const bool was_in_thinking = br.guard.in_thinking;
+                for (uint32_t j = 0u; j < st_out.emitted_count; ++j) {
+                    const int32_t tok = st_out.emitted[j];
+                    br.generated.push_back(tok);
+                    br.steps_since_fork += 1u;
+                    if (impl_->config_.ngram.enabled) {
+                        pfb.ngram.ingest_timed(tok);
+                    }
+                    br.guard.ingest_token(
+                        tok,
+                        static_cast<uint32_t>(br.generated.size()),
+                        runtime::kMuseSidecarActionContinue);
+                }
+                if (req.dflash2.adaptive && was_in_thinking && !br.guard.in_thinking) {
+                    pfb.controller.on_phase_boundary();
+                }
+                br.pending_token = st_out.pending_token;
+
+                if (st_out.finished || is_stop_token(br.pending_token, stop_tokens)) {
+                    br.active = false;
+                    br.finished = true;
+                    br.finish_reason = "stop";
+                    release_post_fork_dflash_branch(pfb);
+                } else if (br.generated.size() >= max_new ||
+                           br.seq->position + 1u >= max_seq_len) {
+                    br.active = false;
+                    br.finished = true;
+                    br.truncated = true;
+                    br.finish_reason = "length";
+                    release_post_fork_dflash_branch(pfb);
+                } else if (bidx > 0u && br.generated.size() >= 640u &&
+                           check_branch_repeat_kill(
+                               br.generated, req.config.repeat_ngram, req.config.repeat_hits,
+                               req.config.repeat_max_unique_4gram_ratio, br.repeat_streak)) {
+                    br.active = false;
+                    br.finished = true;
+                    br.killed = true;
+                    br.truncated = true;
+                    br.finish_reason = "killed";
+                    release_post_fork_dflash_branch(pfb);
+                    release_branch_seq(br);
+                }
+            }
+            continue;
+        }
+
         std::vector<int32_t> batch_tokens(B);
         std::vector<scheduling::ScheduledRequest> sreqs(B);
         std::vector<uint8_t> forced_flags(B, 0u);
@@ -1131,6 +1564,12 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
             br.generated.push_back(next_tok);
             br.pending_token = next_tok;
             br.steps_since_fork += 1u;
+            if (bidx < pf_dflash.size() && pf_dflash[bidx].initialized) {
+                pf_dflash[bidx].synced = false;
+                if (impl_->config_.ngram.enabled) {
+                    pf_dflash[bidx].ngram.ingest_timed(next_tok);
+                }
+            }
             if (forced_flags[i] == 0u) {
                 br.guard.ingest_token(
                     next_tok,
@@ -1141,11 +1580,13 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 br.active = false;
                 br.finished = true;
                 br.finish_reason = "stop";
+                if (bidx < pf_dflash.size()) release_post_fork_dflash_branch(pf_dflash[bidx]);
             } else if (br.generated.size() >= max_new || br.seq->position + 1u >= max_seq_len) {
                 br.active = false;
                 br.finished = true;
                 br.truncated = true;
                 br.finish_reason = "length";
+                if (bidx < pf_dflash.size()) release_post_fork_dflash_branch(pf_dflash[bidx]);
             } else if (bidx > 0u && br.generated.size() >= 640u &&
                        check_branch_repeat_kill(
                            br.generated, req.config.repeat_ngram, req.config.repeat_hits,
@@ -1155,9 +1596,15 @@ Result<MuseKvForkResult> ComputeSession::run_muse_kv_fork(const MuseKvForkReques
                 br.killed = true;
                 br.truncated = true;
                 br.finish_reason = "killed";
+                if (bidx < pf_dflash.size()) release_post_fork_dflash_branch(pf_dflash[bidx]);
                 release_branch_seq(br);
             }
         }
+    }
+
+    if (!pf_dflash.empty()) {
+        (void)hipStreamSynchronize(stream);
+        release_all_post_fork_dflash();
     }
 
     const uint32_t yes_count = static_cast<uint32_t>(

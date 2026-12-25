@@ -3702,6 +3702,7 @@ MuseKvForkDFlash2Binding ServeController::borrow_dflash2_for_kv_fork() noexcept 
     }
     binding.executor = &impl_->dflash_executor;
     binding.sessions = &impl_->dflash_sessions;
+    binding.batch_context = impl_->dflash_batch_ready ? &impl_->dflash_batch : nullptr;
     binding.step_workspace = &impl_->dflash_step_workspace;
     binding.rank_bindings = impl_->dflash_kv_fork_rank_bindings.empty()
         ? nullptr
