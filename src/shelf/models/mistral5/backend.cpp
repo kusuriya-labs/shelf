@@ -21,6 +21,14 @@
 namespace shelf::mistral5 {
 namespace {
 
+bool gdp_linear_fused_enabled() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("SHELF_MISTRAL5_GDP_LINEAR_FUSED");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
 Status hip_check(hipError_t err, const char* what, const char* file, int line) {
     if (err == hipSuccess) return Status::make_ok();
     return Status::hip_error(what, hipGetErrorString(err), file, line);
@@ -769,8 +777,17 @@ Status Executor::run_rank_chunk(
 
             {
                 ProfScope ps(prof, ProfCat::GdpLinear);
+                const bool gdp_fused_opt = gdp_linear_fused_enabled();
+                const bool use_gdp_exl3_fused =
+                    use_exl3_fused_group ||
+                    (gdp_fused_opt && rows >= 1u &&
+                     (rows < 32u || (rows == 32u && batch_desc != nullptr)));
+                const bool use_gdp_bf16_fused =
+                    use_bf16_fusion(D) ||
+                    (gdp_fused_opt && rows >= 1u && rows <= 4u &&
+                     (batch_desc == nullptr || (D >= 768u && D % 256u == 0u)));
                 bool gdp_qkvg_done = false;
-                if (use_exl3_fused_group && g.wq.format == MatrixStorageFormat::Exl3Int8 &&
+                if (use_gdp_exl3_fused && g.wq.format == MatrixStorageFormat::Exl3Int8 &&
                     g.wk.format == MatrixStorageFormat::Exl3Int8 &&
                     g.wv.format == MatrixStorageFormat::Exl3Int8 &&
                     g.wo_gate.format == MatrixStorageFormat::Exl3Int8) {
@@ -780,9 +797,13 @@ Status Executor::run_rank_chunk(
                         {&g.wv, ws.gdp_v},
                         {&g.wo_gate, ws.gdp_gate},
                     }};
+                    const bool force_no_splitk = gdp_fused_opt && !use_exl3_fused_group && rows <= 4u;
                     const hipError_t ferr = launch_exl3_fused_decode_group(
                         items.data(), 4u, ws.mixer_in, rows, false, 0.0f, stream,
-                        ws.exl3_yprime, ws.exl3_decode_ctl, ws.exl3_yprime_floats, ws.exl3_decode_ctl_words,
+                        force_no_splitk ? nullptr : ws.exl3_yprime,
+                        force_no_splitk ? nullptr : ws.exl3_decode_ctl,
+                        force_no_splitk ? 0u : ws.exl3_yprime_floats,
+                        force_no_splitk ? 0u : ws.exl3_decode_ctl_words,
                         ws.exl3_act_codes, ws.exl3_act_scales, exl3_act_codes_cap, exl3_act_scales_cap);
                     if (ferr == hipSuccess) {
                         gdp_qkvg_done = true;
@@ -801,7 +822,7 @@ Status Executor::run_rank_chunk(
                     if (!st.ok()) return st;
                 }
                 bool gdp_db_done = false;
-                if (use_bf16_fusion(D) && g.w_decay.format == MatrixStorageFormat::Bf16 &&
+                if (use_gdp_bf16_fused && g.w_decay.format == MatrixStorageFormat::Bf16 &&
                     g.w_beta.format == MatrixStorageFormat::Bf16) {
                     const hipError_t ferr = launch_bf16_dual_small_linear(
                         static_cast<const bf16_t*>(g.w_decay.data), g.w_decay.rows, ws.gdp_decay_logits,
