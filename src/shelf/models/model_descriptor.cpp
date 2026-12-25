@@ -1474,7 +1474,11 @@ public:
         return make_muse_glimmer_state_specs(model_->config);
     }
 
-    ModelMemoryReport memory_report() const noexcept override { return {}; }
+    ModelMemoryReport memory_report() const noexcept override {
+        ModelMemoryReport r;
+        r.host_pinned_embedding_bytes = model_->weights.pinned_host.used();
+        return r;
+    }
 
     shelf::weights::Exl3LinearShape exl3_linear_shape() const override {
         shelf::weights::Exl3LinearShape shape;

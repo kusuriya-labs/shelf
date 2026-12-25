@@ -6,6 +6,7 @@
 #include <shelf/models/muse_glimmer/model/config.h>
 #include <shelf/runtime/tp/tensor_parallel_context.h>
 #include <shelf/weights/matrix_weight.h>
+#include <shelf/weights/pinned_host_arena.h>
 #include <shelf/weights/weight_loader.h>
 
 #include <hip/hip_runtime.h>
@@ -33,6 +34,7 @@ struct LayerWeights {
 
 struct ModelWeights {
     shelf::weights::MatrixWeight embed_tokens;
+    shelf::weights::PinnedHostArena pinned_host;
     shelf::weights::MatrixWeight lm_head;
     bool lm_head_tied = false;
     gpu::Tensor final_norm;

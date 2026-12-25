@@ -344,12 +344,16 @@ Result<ModelWeights> load_weights(const std::string& dir,
     auto load_mat = [&](const std::string& name,
                         bool allow_int8_w32_compress,
                         const shelf::weights::ShardSpec& shard,
-                        shelf::weights::MatrixWeight& dst) -> Status {
+                        shelf::weights::MatrixWeight& dst,
+                        shelf::weights::ResidencyKind residency =
+                            shelf::weights::ResidencyKind::DeviceVram,
+                        shelf::weights::PinnedHostArena* host_arena = nullptr) -> Status {
         MatrixLoadRequest req;
         req.logical_name = name;
         req.shard = shard;
+        req.placement.primary = residency;
         req.placement.allow_int8_w32_compress = allow_int8_w32_compress;
-        auto r = store.load_matrix(req, arena, nullptr, stream);
+        auto r = store.load_matrix(req, arena, host_arena, stream);
         if (!r.ok()) return r.status();
         dst = r.release();
         return Status::make_ok();
@@ -362,7 +366,8 @@ Result<ModelWeights> load_weights(const std::string& dir,
     };
 
     ModelWeights w;
-    st = load_mat(prefix + "embed_tokens.weight", false, replicated_shard, w.embed_tokens);
+    st = load_mat(prefix + "embed_tokens.weight", false, replicated_shard, w.embed_tokens,
+                  shelf::weights::ResidencyKind::PinnedHostUnified, &w.pinned_host);
     if (!st.ok()) return st;
     if (has_standalone_head) {
         shelf::weights::ShardSpec lm_head_shard = replicated_shard;
@@ -375,18 +380,11 @@ Result<ModelWeights> load_weights(const std::string& dir,
         st = load_mat("lm_head.weight", options.quantize_lm_head_int8_w32, lm_head_shard, w.lm_head);
         if (!st.ok()) return st;
         w.lm_head_tied = false;
-    } else if (options.quantize_lm_head_int8_w32) {
-        if (w.embed_tokens.format() == WeightFormat::Int8W32) {
-            w.lm_head = w.embed_tokens;
-            w.lm_head_tied = true;
-        } else {
-            st = load_mat(prefix + "embed_tokens.weight", true, replicated_shard, w.lm_head);
-            if (!st.ok()) return st;
-            w.lm_head_tied = false;
-        }
     } else {
-        w.lm_head = w.embed_tokens;
-        w.lm_head_tied = true;
+        st = load_mat(prefix + "embed_tokens.weight", options.quantize_lm_head_int8_w32,
+                      replicated_shard, w.lm_head);
+        if (!st.ok()) return st;
+        w.lm_head_tied = false;
     }
     st = load_vec(prefix + "norm.weight", w.final_norm);
     if (!st.ok()) return st;

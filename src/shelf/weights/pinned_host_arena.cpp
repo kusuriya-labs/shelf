@@ -54,13 +54,38 @@ Status PinnedHostArena::allocate(std::size_t bytes, void** out, bool small_pages
             munmap(ptr, bytes);
             return status;
         }
-        err = hipHostRegister(ptr, bytes, hipHostRegisterMapped);
+        err = hipHostRegister(ptr, bytes, hipHostRegisterMapped | hipHostRegisterPortable);
+        if (err != hipSuccess && err != hipErrorOutOfMemory) {
+            (void)hipGetLastError();
+            err = hipHostRegister(ptr, bytes, hipHostRegisterMapped);
+        }
         if (err != hipSuccess) munmap(ptr, bytes);
     } else {
-        err = hipHostMalloc(&ptr, bytes, hipHostMallocMapped);
+        err = hipHostMalloc(&ptr, bytes, hipHostMallocMapped | hipHostMallocPortable);
+        if (err != hipSuccess && err != hipErrorOutOfMemory) {
+            (void)hipGetLastError();
+            ptr = nullptr;
+            err = hipHostMalloc(&ptr, bytes, hipHostMallocMapped);
+        }
     }
     if (err != hipSuccess) {
         return Status::hip_error("hipHostMalloc", hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    void* dev_ptr = nullptr;
+    const hipError_t dev_err = hipHostGetDevicePointer(&dev_ptr, ptr, 0);
+    if (dev_err != hipSuccess || dev_ptr == nullptr || dev_ptr != ptr) {
+        if (small_pages) {
+            shelf::gpu::discard_cleanup_result(hipHostUnregister(ptr));
+            munmap(ptr, bytes);
+        } else {
+            shelf::gpu::discard_cleanup_result(hipHostFree(ptr));
+        }
+        if (dev_err != hipSuccess) {
+            return Status::hip_error("hipHostGetDevicePointer", hipGetErrorString(dev_err),
+                                     __FILE__, __LINE__);
+        }
+        return Status::unsupported("pinned host allocation is not unified with device pointer",
+                                   __FILE__, __LINE__);
     }
     state_->blocks.push_back({ptr, small_pages ? bytes : 0});
     state_->used += bytes;

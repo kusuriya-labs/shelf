@@ -981,7 +981,7 @@ Status TpCoordinator::shutdown() {
     }
     workers_.clear();
     const Status rel = release_resident_decode();
-    if (!rel.ok() && first.ok()) first = rel;
+    if (!rel.ok()) return rel;
     for (const auto& rank : ranks_) {
         if (!rank || !rank->stream()) continue;
         auto scope = shelf::gpu::ScopedDevice::create(rank->device_id());

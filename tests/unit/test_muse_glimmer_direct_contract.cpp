@@ -400,6 +400,44 @@ int main() {
         }
     }
 
+    {
+        std::uint16_t dummy_bf16[4] = {};
+        std::int8_t dummy_codes[4] = {};
+        std::uint16_t dummy_scales[4] = {};
+
+        shelf::muse_glimmer::ModelWeights wp = w;
+        wp.embed_tokens.encoding = shelf::weights::MatrixEncoding::Bf16;
+        wp.embed_tokens.host_resident = true;
+        wp.embed_tokens.residency = shelf::weights::ResidencyKind::PinnedHostUnified;
+        wp.embed_tokens.host_payload = dummy_bf16;
+        wp.lm_head.host_resident = false;
+        wp.lm_head.residency = shelf::weights::ResidencyKind::DeviceVram;
+
+        auto d_bf16 = shelf::muse_glimmer::build_direct_forward(
+            c, wp, std::span<const std::uint32_t>(taps, 2), 16u, 16u);
+        CHECK(d_bf16.ok());
+        CHECK(!d_bf16.value().weights.empty());
+        CHECK(d_bf16.value().weights.front().residency ==
+              shelf::weights::ResidencyKind::PinnedHostUnified);
+        CHECK(d_bf16.value().weights.front().payload.bf16.data == dummy_bf16);
+        CHECK(d_bf16.value().weights.back().residency ==
+              shelf::weights::ResidencyKind::DeviceVram);
+
+        wp.embed_tokens.encoding = shelf::weights::MatrixEncoding::Int8W32;
+        wp.embed_tokens.host_payload = nullptr;
+        wp.embed_tokens.host_codes = dummy_codes;
+        wp.embed_tokens.host_scales = dummy_scales;
+        auto d_i8 = shelf::muse_glimmer::build_direct_forward(
+            c, wp, std::span<const std::uint32_t>(taps, 2), 16u, 16u);
+        CHECK(d_i8.ok());
+        CHECK(d_i8.value().weights.front().residency ==
+              shelf::weights::ResidencyKind::PinnedHostUnified);
+        CHECK(d_i8.value().weights.front().payload.block.codes == dummy_codes);
+        CHECK(d_i8.value().weights.front().payload.block.scales == dummy_scales);
+        CHECK(d_i8.value().weights.back().residency ==
+              shelf::weights::ResidencyKind::DeviceVram);
+    }
+
     std::printf("test_muse_glimmer_direct_contract: PASS\n");
     return 0;
 }

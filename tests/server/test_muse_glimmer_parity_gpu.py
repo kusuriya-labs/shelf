@@ -493,13 +493,35 @@ def main():
         ref_ids_p, ref_logits_p = _reference_greedy(config, bf16_tensors, prompt_perturbed, steps)
         assert np.max(np.abs(ref_logits[0] - ref_logits_p[0])) > 1e-4, "global NoPE layer must observe token 0"
 
-        gpu_ids, gpu_logits, _, _ = _run_compute(binary, bf16_dir, prompt, steps, "bf16", dump_logits=logits_path, vocab_size=vocab)
+        gpu_ids, gpu_logits, _, gpu_err = _run_compute(binary, bf16_dir, prompt, steps, "bf16", dump_logits=logits_path, vocab_size=vocab)
         assert gpu_logits is not None and np.all(np.isfinite(gpu_logits))
+        assert "embedding (pinned)" in gpu_err, f"missing host pinned embedding report in stderr:\n{gpu_err}"
         max_abs = float(np.max(np.abs(gpu_logits - ref_logits)))
         cos = _cosine(gpu_logits, ref_logits)
         print(f"[BF16 AR] ids={gpu_ids} ref={ref_ids} max_abs={max_abs:.5f} cos={cos:.6f}")
         assert gpu_ids == ref_ids, f"BF16 AR greedy mismatch: {gpu_ids} != {ref_ids}"
         assert max_abs < 0.25 and cos > 0.9995, f"BF16 AR parity failed: max_abs={max_abs} cos={cos}"
+
+        tied_dir = root / "bf16_tied"
+        tied_dir.mkdir()
+        tied_cfg = json.loads(json.dumps(config))
+        tied_cfg["text_config"]["tie_word_embeddings"] = True
+        tied_tensors = {k: v for k, v in bf16_tensors.items() if k != "lm_head.weight"}
+        (tied_dir / "config.json").write_text(json.dumps(tied_cfg), encoding="utf8")
+        save_file(tied_tensors, str(tied_dir / "model.safetensors"))
+        tied_ref_tensors = dict(tied_tensors)
+        tied_ref_tensors["lm_head.weight"] = tied_tensors["model.language_model.embed_tokens.weight"]
+        tied_ref_ids, tied_ref_logits = _reference_greedy(tied_cfg, tied_ref_tensors, prompt, steps)
+        tied_gpu_ids, tied_gpu_logits, _, tied_err = _run_compute(
+            binary, tied_dir, prompt, steps, "bf16", dump_logits=logits_path, vocab_size=vocab
+        )
+        assert tied_gpu_logits is not None and np.all(np.isfinite(tied_gpu_logits))
+        assert "embedding (pinned)" in tied_err, f"missing host pinned embedding report for tied model:\n{tied_err}"
+        tied_cos = _cosine(tied_gpu_logits, tied_ref_logits)
+        tied_max = float(np.max(np.abs(tied_gpu_logits - tied_ref_logits)))
+        print(f"[BF16 tied host-embed/vram-head] ids={tied_gpu_ids} ref={tied_ref_ids} max_abs={tied_max:.5f} cos={tied_cos:.6f}")
+        assert tied_gpu_ids == tied_ref_ids, f"Tied BF16 AR greedy mismatch: {tied_gpu_ids} != {tied_ref_ids}"
+        assert tied_max < 0.25 and tied_cos > 0.9995, f"Tied BF16 parity failed: max_abs={tied_max} cos={tied_cos}"
 
         gpu_ids_p, gpu_logits_p, _, _ = _run_compute(binary, bf16_dir, prompt_perturbed, steps, "bf16", dump_logits=logits_path, vocab_size=vocab)
         assert gpu_logits_p is not None

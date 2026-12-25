@@ -1523,6 +1523,10 @@ Status ComputeSession::shutdown() {
     }
     Status first_error = Status::make_ok();
 
+    if (state.tp_coordinator_ != nullptr) {
+        const auto st = state.tp_coordinator_->release_resident_decode();
+        if (!st.ok()) return st;
+    }
     if (state.local_.executor_ready()) {
         const auto st = state.local_.executor().release_resident_decode();
         if (!st.ok()) return st;
