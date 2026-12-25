@@ -1162,6 +1162,10 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     const std::string tag = request.value("tag", std::string{});
                     const bool auto_tomb_tag = request.value("auto_tombstone_tag", false);
                     const float auto_tomb_qsa = request.value("auto_tombstone_qsa_th", 0.0f);
+                    const bool auto_tomb_req_key =
+                        request.value("auto_tombstone_require_key_match", false);
+                    const auto role = shelf::muse_glimmer::parse_kv_bank_role(
+                        request.value("role", std::string{"user"}));
                     std::vector<std::int32_t> explicit_toks;
                     if (request.contains("token_ids") && request["token_ids"].is_array()) {
                         explicit_toks.reserve(request["token_ids"].size());
@@ -1171,8 +1175,23 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                             }
                         }
                     }
+                    std::vector<std::string> entity_keys;
+                    if (request.contains("entity_keys") && request["entity_keys"].is_array()) {
+                        entity_keys.reserve(request["entity_keys"].size());
+                        for (const auto& v : request["entity_keys"]) {
+                            if (v.is_string()) {
+                                entity_keys.push_back(v.get<std::string>());
+                            }
+                        }
+                    }
+                    if (request.contains("entity_text") && request["entity_text"].is_string()) {
+                        auto extracted = shelf::muse_glimmer::extract_kv_bank_entity_keys(
+                            request["entity_text"].get<std::string>());
+                        entity_keys.insert(entity_keys.end(), extracted.begin(), extracted.end());
+                    }
                     bank.arm_capture(
-                        sp, np, append, tag, auto_tomb_tag, auto_tomb_qsa, std::move(explicit_toks));
+                        sp, np, append, tag, auto_tomb_tag, auto_tomb_qsa,
+                        std::move(explicit_toks), role, std::move(entity_keys), auto_tomb_req_key);
                 } else if (action == "disarm") {
                     bank.disarm_capture();
                 } else if (action == "mount") {
@@ -1209,7 +1228,10 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     const std::uint32_t top_k = request.value("top_k", 4u);
                     const float min_score = request.value("min_score", 1.25f);
                     const std::uint32_t max_pages = request.value("max_pages", 64u);
-                    const auto sel = bank.select_chunks(qtoks, top_k, min_score, max_pages);
+                    const std::uint32_t max_tool_chunks = request.contains("max_tool_chunks")
+                        ? request.value("max_tool_chunks", shelf::muse_glimmer::MuseKvBankRuntime::kAutoMaxToolChunks)
+                        : shelf::muse_glimmer::MuseKvBankRuntime::kAutoMaxToolChunks;
+                    const auto sel = bank.select_chunks(qtoks, top_k, min_score, max_pages, max_tool_chunks);
                     const auto mst = runtime.mount_muse_kv_bank_chunks(sel.chunk_ids);
                     if (!mst.ok()) {
                         emit_error_with_code(nullptr, "internal", mst.message());
@@ -1219,6 +1241,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     extra["scores"] = sel.scores;
                     extra["best_score"] = sel.best_score;
                     extra["selected_pages"] = sel.selected_pages;
+                    extra["selected_tool_chunks"] = sel.selected_tool_chunks;
                     extra["zero_fired"] = sel.zero_fired;
                     extra["search_ms"] = sel.search_ms;
                 } else if (action == "unmount") {
@@ -1256,13 +1279,17 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     extra["path"] = path;
                 } else if (action == "compact") {
                     const std::uint32_t max_pages = request.value("max_pages", 0u);
+                    const float redundancy_qsa_th = request.value(
+                        "redundancy_qsa_th",
+                        shelf::muse_glimmer::MuseKvBankRuntime::kDefaultCompactRedundancyQsaTh);
                     const auto ust = runtime.unmount_muse_kv_bank();
                     if (!ust.ok()) {
                         emit_error_with_code(nullptr, "internal", ust.message());
                         continue;
                     }
-                    const auto cres = bank.compact(max_pages);
+                    const auto cres = bank.compact(max_pages, redundancy_qsa_th);
                     extra["removed_tombstones"] = cres.removed_tombstones;
+                    extra["evicted_redundant"] = cres.evicted_redundant;
                     extra["evicted_lru"] = cres.evicted_lru;
                     extra["freed_pages"] = cres.freed_pages;
                     extra["remaining_chunks"] = cres.remaining_chunks;
@@ -1270,13 +1297,17 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 } else if (action == "tombstone") {
                     const bool tomb = request.value("tombstone", true);
                     const std::string tag = request.value("tag", std::string{});
+                    const auto actor_role = shelf::muse_glimmer::parse_kv_bank_role(
+                        request.value("role", std::string{"user"}));
                     if (!tag.empty()) {
-                        const std::uint32_t cnt = bank.set_tombstone_by_tag(tag, tomb);
+                        const std::uint32_t cnt = bank.set_tombstone_by_tag(tag, tomb, actor_role);
                         extra["updated"] = cnt;
                     } else {
                         const std::uint64_t cid = request.value("chunk_id", 0ull);
-                        if (!bank.set_tombstone(cid, tomb)) {
-                            emit_error_with_code(nullptr, "invalid_argument", "kv_bank: unknown chunk_id");
+                        if (!bank.set_tombstone(cid, tomb, actor_role)) {
+                            emit_error_with_code(
+                                nullptr, "invalid_argument",
+                                "kv_bank: unknown chunk_id or protected by trust lock");
                             continue;
                         }
                         extra["updated"] = 1u;
@@ -1294,7 +1325,9 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                             {"token_count", c.token_count},
                             {"tombstone", c.tombstone},
                             {"has_qsa", c.has_qsa},
+                            {"role", shelf::muse_glimmer::kv_bank_role_name(c.role)},
                             {"tag", c.tag},
+                            {"entity_keys", c.entity_keys},
                         });
                     }
                     extra["chunks"] = std::move(arr);
@@ -1311,6 +1344,7 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                             {"hit_count", h.hit_count},
                             {"last_hit_ts", h.last_hit_ts},
                             {"num_pages", h.num_pages},
+                            {"role", shelf::muse_glimmer::kv_bank_role_name(h.role)},
                             {"tag", h.tag},
                             {"token_ids", h.token_ids},
                         });

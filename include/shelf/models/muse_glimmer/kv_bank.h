@@ -15,6 +15,23 @@
 
 namespace shelf::muse_glimmer {
 
+enum class MuseKvBankRole : std::uint8_t {
+    User = 0u,
+    Tool = 1u,
+};
+
+const char* kv_bank_role_name(MuseKvBankRole role) noexcept;
+MuseKvBankRole parse_kv_bank_role(const std::string& name) noexcept;
+bool kv_bank_can_tombstone(MuseKvBankRole actor, MuseKvBankRole target) noexcept;
+std::vector<std::string> normalize_kv_bank_entity_keys(const std::vector<std::string>& keys);
+std::vector<std::string> extract_kv_bank_entity_keys(const std::string& text);
+
+struct MuseKvBankIngestOptions {
+    bool auto_tombstone_tag = false;
+    float auto_tombstone_qsa_th = 0.0f;
+    bool auto_tombstone_require_key_match = false;
+};
+
 struct MuseKvBankChunk {
     std::uint64_t chunk_id = 0u;
     std::uint64_t timestamp_unix = 0u;
@@ -31,7 +48,9 @@ struct MuseKvBankChunk {
     ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
     bool tombstone = false;
     bool has_qsa = false;
+    MuseKvBankRole role = MuseKvBankRole::User;
     std::string tag;
+    std::vector<std::string> entity_keys;
     std::vector<std::int32_t> token_ids;
     std::vector<std::uint8_t> k_bytes;
     std::vector<std::uint8_t> v_bytes;
@@ -49,7 +68,9 @@ struct MuseKvBankChunkSummary {
     std::uint32_t token_count = 0u;
     bool tombstone = false;
     bool has_qsa = false;
+    MuseKvBankRole role = MuseKvBankRole::User;
     std::string tag;
+    std::vector<std::string> entity_keys;
 };
 
 struct MuseKvBankSelectResult {
@@ -57,6 +78,7 @@ struct MuseKvBankSelectResult {
     std::vector<float> scores;
     float best_score = 0.0f;
     std::uint32_t selected_pages = 0u;
+    std::uint32_t selected_tool_chunks = 0u;
     bool zero_fired = false;
     double search_ms = 0.0;
 };
@@ -67,12 +89,14 @@ struct MuseKvBankHotChunk {
     std::uint64_t hit_count = 0u;
     std::uint64_t last_hit_ts = 0u;
     std::uint32_t num_pages = 0u;
+    MuseKvBankRole role = MuseKvBankRole::User;
     std::string tag;
     std::vector<std::int32_t> token_ids;
 };
 
 struct MuseKvBankCompactResult {
     std::uint32_t removed_tombstones = 0u;
+    std::uint32_t evicted_redundant = 0u;
     std::uint32_t evicted_lru = 0u;
     std::uint32_t freed_pages = 0u;
     std::uint32_t remaining_chunks = 0u;
@@ -118,6 +142,9 @@ public:
         return mounted_tokens_.load(std::memory_order_acquire);
     }
 
+    static constexpr std::uint32_t kAutoMaxToolChunks = 0xFFFFFFFFu;
+    static constexpr float kDefaultCompactRedundancyQsaTh = 0.92f;
+
     void arm_capture(
         std::uint32_t start_page,
         std::uint32_t num_pages,
@@ -125,12 +152,25 @@ public:
         std::string tag = {},
         bool auto_tombstone_tag = false,
         float auto_tombstone_qsa_th = 0.0f,
-        std::vector<std::int32_t> explicit_token_ids = {});
+        std::vector<std::int32_t> explicit_token_ids = {},
+        MuseKvBankRole role = MuseKvBankRole::User,
+        std::vector<std::string> entity_keys = {},
+        bool auto_tombstone_require_key_match = false);
     void disarm_capture();
-    bool set_tombstone(std::uint64_t chunk_id, bool tombstone);
-    std::uint32_t set_tombstone_by_tag(const std::string& tag, bool tombstone);
+    bool set_tombstone(
+        std::uint64_t chunk_id,
+        bool tombstone,
+        MuseKvBankRole actor_role = MuseKvBankRole::User);
+    std::uint32_t set_tombstone_by_tag(
+        const std::string& tag,
+        bool tombstone,
+        MuseKvBankRole actor_role = MuseKvBankRole::User);
 
     Status add_host_chunk_for_test(MuseKvBankChunk chunk, std::uint64_t& out_chunk_id);
+    Status add_host_chunk_with_options(
+        MuseKvBankChunk chunk,
+        const MuseKvBankIngestOptions& options,
+        std::uint64_t& out_chunk_id);
     Status save_file(const std::string& path) const;
     Status load_file(const std::string& path);
 
@@ -138,9 +178,12 @@ public:
         const std::vector<std::int32_t>& query_token_ids,
         std::uint32_t top_k = 4u,
         float min_score = 1.25f,
-        std::uint32_t max_pages = 64u);
+        std::uint32_t max_pages = 64u,
+        std::uint32_t max_tool_chunks = kAutoMaxToolChunks);
 
-    MuseKvBankCompactResult compact(std::uint32_t max_live_pages = 0u);
+    MuseKvBankCompactResult compact(
+        std::uint32_t max_live_pages = 0u,
+        float redundancy_qsa_th = kDefaultCompactRedundancyQsaTh);
     std::vector<MuseKvBankChunkSummary> list_chunks() const;
     std::vector<MuseKvBankHotChunk> export_hot_chunks(
         std::uint64_t min_hits = 2u,
@@ -194,6 +237,14 @@ private:
     static std::uint64_t now_unix_seconds() noexcept;
     static void compute_qsa_centroid(MuseKvBankChunk& chunk);
     static float cosine_qsa_centroid(const std::vector<float>& a, const std::vector<float>& b) noexcept;
+    static bool has_shared_entity_key(
+        const std::vector<std::string>& a,
+        const std::vector<std::string>& b) noexcept;
+    void apply_auto_tombstone_locked(
+        const MuseKvBankChunk& incoming,
+        bool auto_tombstone_tag,
+        float auto_tombstone_qsa_th,
+        bool auto_tombstone_require_key_match);
     void rebuild_index_locked();
     Status release_device_scratch_locked() noexcept;
     Status mount_selected_locked(
@@ -214,6 +265,9 @@ private:
     std::string capture_tag_;
     bool capture_auto_tombstone_tag_ = false;
     float capture_auto_tombstone_qsa_th_ = 0.0f;
+    bool capture_auto_tombstone_require_key_match_ = false;
+    MuseKvBankRole capture_role_ = MuseKvBankRole::User;
+    std::vector<std::string> capture_entity_keys_;
     std::vector<std::int32_t> capture_explicit_tokens_;
 
     std::uint64_t next_chunk_id_ = 1u;

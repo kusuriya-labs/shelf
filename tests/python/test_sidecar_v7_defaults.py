@@ -281,36 +281,60 @@ def test_kv_bank_cli_http_routes_and_shallow_ple_hot_export(tmp_path: Path):
     assert opts.kv_bank_max_pages == 2048
 
     toks = [101, 202, 303, 404, 505, 606]
+    toks2 = [707, 808, 909, 1010]
     tag_b = b"kurogane"
-    fhdr = sh_ple._SFKB_FILE_HDR.pack(sh_ple.SFKB_MAGIC, 1, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0)
-    chdr = sh_ple._SFKB_CHUNK_HDR.pack(
-        1, 1000, 5, 1010, 2, 16, 13, 4, 128, 64, 64, 0, 4, 4, 16, 0, 0,
-        len(tag_b), len(toks), 0, 0, 0, 0, 0, 0, 0, 0,
+    tag2_b = b"tool_out"
+    keys_b = b"server_port\x00/etc/app.conf\x00"
+    fhdr = sh_ple._SFKB_FILE_HDR.pack(sh_ple.SFKB_MAGIC, 1, 2, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0)
+    chdr1 = sh_ple._SFKB_CHUNK_HDR.pack(
+        1, 1000, 5, 1010, 2, 16, 13, 4, 128, 64, 64, 0, 4, 4, 16, 0, 0, 0,
+        len(tag_b), len(toks), 0, 0, 0, 0, 0, len(keys_b), 0, 0,
+    )
+    chdr2 = sh_ple._SFKB_CHUNK_HDR.pack(
+        2, 1020, 3, 1030, 1, 16, 13, 4, 128, 64, 64, 0, 4, 4, 16, 0, 0, 1,
+        len(tag2_b), len(toks2), 0, 0, 0, 0, 0, 0, 0, 0,
     )
     with bank_file.open("wb") as f:
         f.write(fhdr)
-        f.write(chdr)
+        f.write(chdr1)
         f.write(tag_b)
         f.write(struct.pack(f"<{len(toks)}i", *toks))
+        f.write(keys_b)
+        f.write(chdr2)
+        f.write(tag2_b)
+        f.write(struct.pack(f"<{len(toks2)}i", *toks2))
 
     hot = sh_ple.load_hot_chunks_from_sfkvbank(bank_file, min_hits=2, max_chunks=8)
-    assert len(hot) == 1
+    assert len(hot) == 2
     assert hot[0]["chunk_id"] == 1
     assert hot[0]["hit_count"] == 5
+    assert hot[0]["role"] == "user"
     assert hot[0]["tag"] == "kurogane"
     assert hot[0]["token_ids"] == toks
+    assert hot[1]["chunk_id"] == 2
+    assert hot[1]["role"] == "tool"
+    assert hot[1]["token_ids"] == toks2
     seqs = sh_ple.build_shallow_ple_training_sequences(hot, num_slots=1024, num_heads=8)
-    assert len(seqs) == 1
+    assert len(seqs) == 2
     assert seqs[0]["slot_ids"].shape == (len(toks), 8)
+
+    from serverlib.chat_service import ChatService
+    ekeys = ChatService._extract_kv_bank_entity_keys(
+        "server_port = 47192 path=/etc/shelf/app.conf at 127.0.0.1:47192"
+    )
+    assert "server_port" in ekeys and "47192" in ekeys and "/etc/shelf/app.conf" in ekeys
+
+    seen_calls: list[tuple[str, dict]] = []
 
     class FakeComputeKv:
         async def kv_bank(self, action, **kw):
+            seen_calls.append((action, dict(kw)))
             if action == "status":
-                return {"ok": True, "live_chunks": 1, "live_pages": 2}
+                return {"ok": True, "live_chunks": 2, "live_pages": 3}
             if action == "list":
-                return {"ok": True, "chunks": [{"chunk_id": 1, "hit_count": 5}]}
+                return {"ok": True, "chunks": [{"chunk_id": 1, "hit_count": 5, "role": "user"}]}
             if action == "export_hot":
-                return {"ok": True, "hot_count": 1, "hot_chunks": hot}
+                return {"ok": True, "hot_count": 2, "hot_chunks": hot}
             return {"ok": True, "action": action, **kw}
 
         async def shutdown(self):
@@ -330,11 +354,11 @@ def test_kv_bank_cli_http_routes_and_shallow_ple_hot_export(tmp_path: Path):
             r2 = await cli.get("/v1/kv_bank/hot?min_hits=2&max_chunks=8")
             assert r2.status == 200
             d2 = await r2.json()
-            assert d2["ok"] is True and d2["hot_count"] == 1
+            assert d2["ok"] is True and d2["hot_count"] == 2
 
-            r3 = await cli.post("/v1/kv_bank/tombstone", json={"chunk_id": 1, "tombstone": True})
+            r3 = await cli.post("/v1/kv_bank/tombstone", json={"chunk_id": 1, "tombstone": True, "role": "tool"})
             assert r3.status == 200
-            r4 = await cli.post("/v1/kv_bank/compact", json={"max_pages": 100})
+            r4 = await cli.post("/v1/kv_bank/compact", json={"max_pages": 100, "redundancy_qsa_th": 0.9})
             assert r4.status == 200
             r5 = await cli.post("/v1/kv_bank/save", json={})
             assert r5.status == 200
@@ -342,3 +366,5 @@ def test_kv_bank_cli_http_routes_and_shallow_ple_hot_export(tmp_path: Path):
             assert r6.status == 200
 
     asyncio.run(run_http())
+    assert ("tombstone", {"tombstone": True, "role": "tool", "chunk_id": 1}) in seen_calls
+    assert ("compact", {"max_pages": 100, "redundancy_qsa_th": 0.9}) in seen_calls

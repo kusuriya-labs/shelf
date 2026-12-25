@@ -941,21 +941,69 @@ class ChatService:
             parse_tools=bool(prepared.tools or prepared.tool_prefix or request.tool_choice in ("required", "named")),
             prefix=prepared.tool_prefix or prepared.channel_prefix, ignore_eos=request.ignore_eos)
 
+    @staticmethod
+    def _message_text(msg: dict) -> str:
+        content = msg.get("content", "")
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts = [
+                str(item.get("text", ""))
+                for item in content
+                if isinstance(item, dict) and item.get("type") == "text"
+            ]
+            return "\n".join(p for p in parts if p).strip()
+        return ""
+
     def _extract_last_user_text(self, request: ChatRequest) -> str:
         for msg in reversed(getattr(request, "messages", []) or []):
             if not isinstance(msg, dict) or msg.get("role") != "user":
                 continue
-            content = msg.get("content", "")
-            if isinstance(content, str):
-                return content.strip()
-            if isinstance(content, list):
-                parts = [
-                    str(item.get("text", ""))
-                    for item in content
-                    if isinstance(item, dict) and item.get("type") == "text"
-                ]
-                return "\n".join(p for p in parts if p).strip()
+            return self._message_text(msg)
         return ""
+
+    def _extract_last_capture_source(self, request: ChatRequest) -> tuple[str, str]:
+        for msg in reversed(getattr(request, "messages", []) or []):
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role") or "").strip().lower()
+            if role not in ("user", "tool"):
+                continue
+            text = self._message_text(msg)
+            if text:
+                return role, text
+        return "user", ""
+
+    @staticmethod
+    def _extract_kv_bank_entity_keys(text: str) -> list[str]:
+        if not text:
+            return []
+        keys: set[str] = set()
+        for m in re.finditer(r"([A-Za-z0-9_./-]{2,64}|[^\s,:：=「」『』()\[\]{}<>?!]{2,24})[ \t]*[:：=][ \t]*[^\s\r\n]", text):
+            cand = m.group(1).strip(" ,;\"'`()[]{}<>?!:.").lower()
+            if len(cand) >= 2 and cand not in ("http", "https") and not cand.isdigit():
+                keys.add(cand[:128])
+        for m in re.finditer(r"(?:https?://)?([A-Za-z0-9_.-]+):(\d{2,5})\b", text):
+            host = m.group(1).lower()
+            port = m.group(2)
+            if len(host) >= 2:
+                keys.add(host[:128])
+                keys.add(f"{host}:{port}"[:128])
+            keys.add(port)
+        for m in re.finditer(r"(?<![A-Za-z0-9_.-])(?:\.?/)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", text):
+            p = m.group(0).strip(".").lower()
+            if len(p) >= 3:
+                keys.add(p[:128])
+        for m in re.finditer(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text):
+            keys.add(m.group(0))
+        for m in re.finditer(r"\b\d{4,5}\b", text):
+            keys.add(m.group(0))
+        for m in re.finditer(r"\b[A-Za-z0-9_.-]{3,64}\b", text):
+            tok = m.group(0)
+            low = tok.lower()
+            if any(c in tok for c in ("_", "-")) or (any(c.isalpha() for c in tok) and any(c.isdigit() for c in tok)):
+                keys.add(low[:128])
+        return sorted(keys)[:64]
 
     def _encode_muse_query(self, text: str) -> list[int]:
         if not text:
@@ -996,13 +1044,11 @@ class ChatService:
     async def _prepare_muse_kv_bank(self, request: ChatRequest, prepared: PreparedChat) -> bool:
         if not getattr(self, "_kv_bank_enabled", False) or not hasattr(self._compute, "kv_bank"):
             return False
-        user_text = self._extract_last_user_text(request)
-        user_ids = self._encode_muse_query(user_text)
-        if not user_ids:
-            return False
-        if self._kv_bank_auto_capture and self._should_auto_capture(user_text, user_ids):
+        cap_role, cap_text = self._extract_last_capture_source(request)
+        cap_ids = self._encode_muse_query(cap_text)
+        if self._kv_bank_auto_capture and cap_ids and self._should_auto_capture(cap_text, cap_ids):
             prompt_ids = list(prepared.prompt_ids)
-            needle = user_ids[:min(8, len(user_ids))]
+            needle = cap_ids[:min(8, len(cap_ids))]
             u_off = 0
             if needle:
                 for i in range(0, max(0, len(prompt_ids) - len(needle) + 1)):
@@ -1010,10 +1056,11 @@ class ChatService:
                         u_off = i
                         break
             start_page = u_off // 16
-            end_tok = min(len(prompt_ids), u_off + len(user_ids))
+            end_tok = min(len(prompt_ids), u_off + len(cap_ids))
             total_prompt_pages = max(1, (len(prompt_ids) + 15) // 16)
             end_page = min(total_prompt_pages, max(start_page + 1, (end_tok + 15) // 16))
             num_pages = min(64, max(1, end_page - start_page))
+            entity_keys = self._extract_kv_bank_entity_keys(cap_text)
             try:
                 await self._compute.kv_bank("unmount")
                 await self._compute.kv_bank(
@@ -1021,11 +1068,19 @@ class ChatService:
                     start_page=start_page,
                     num_pages=num_pages,
                     append=True,
-                    token_ids=user_ids,
+                    token_ids=cap_ids,
+                    role=cap_role,
+                    entity_keys=entity_keys,
+                    auto_tombstone_qsa_th=0.88 if entity_keys else 0.0,
+                    auto_tombstone_require_key_match=bool(entity_keys),
                 )
                 return True
             except ComputeError:
                 return False
+        user_text = self._extract_last_user_text(request)
+        user_ids = self._encode_muse_query(user_text)
+        if not user_ids:
+            return False
         try:
             await self._compute.kv_bank(
                 "select_mount",

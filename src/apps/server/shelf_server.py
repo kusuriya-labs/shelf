@@ -1112,6 +1112,8 @@ async def handle_kv_bank_tombstone(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         return web.json_response({"ok": False, "error": "json object required"}, status=400)
     kw = {"tombstone": bool(body.get("tombstone", True))}
+    if "role" in body and body["role"]:
+        kw["role"] = str(body["role"])
     if "tag" in body and body["tag"]:
         kw["tag"] = str(body["tag"])
     elif "chunk_id" in body:
@@ -1129,15 +1131,18 @@ async def handle_kv_bank_compact(request: web.Request) -> web.Response:
     compute = request.app["compute"]
     if not hasattr(compute, "kv_bank"):
         return web.json_response({"ok": False, "error": "kv_bank unavailable"}, status=501)
-    max_pages = 0
+    kw: dict[str, Any] = {"max_pages": 0}
     try:
         body = await request.json()
-        if isinstance(body, dict) and "max_pages" in body:
-            max_pages = int(body["max_pages"])
+        if isinstance(body, dict):
+            if "max_pages" in body:
+                kw["max_pages"] = int(body["max_pages"])
+            if "redundancy_qsa_th" in body:
+                kw["redundancy_qsa_th"] = float(body["redundancy_qsa_th"])
     except Exception:
         pass
     try:
-        res = await compute.kv_bank("compact", max_pages=max_pages)
+        res = await compute.kv_bank("compact", **kw)
     except Exception as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=500)
     return web.json_response({"ok": True, "result": res})

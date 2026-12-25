@@ -204,7 +204,7 @@ class ShallowGatedConvPle(nn.Module):
 
 SFKB_MAGIC = b"SFKB0001"
 _SFKB_FILE_HDR = struct.Struct("<8s2I2QI7I")
-_SFKB_CHUNK_HDR = struct.Struct("<4Q8I5B3x2I4Q4I")
+_SFKB_CHUNK_HDR = struct.Struct("<4Q8I6B2x2I4Q4I")
 assert _SFKB_FILE_HDR.size == 64
 assert _SFKB_CHUNK_HDR.size == 128
 
@@ -235,20 +235,22 @@ def load_hot_chunks_from_sfkvbank(
             last_hit_ts = int(fields[3])
             num_pages = int(fields[4])
             tombstone = int(fields[15]) != 0
-            tag_len = int(fields[17])
-            tok_cnt = int(fields[18])
-            k_len = int(fields[19])
-            v_len = int(fields[20])
-            qsa_i8_len = int(fields[21])
-            qsa_sc_len = int(fields[22])
-            cent_len = int(fields[23])
+            role = "tool" if int(fields[17]) == 1 else "user"
+            tag_len = int(fields[18])
+            tok_cnt = int(fields[19])
+            k_len = int(fields[20])
+            v_len = int(fields[21])
+            qsa_i8_len = int(fields[22])
+            qsa_sc_len = int(fields[23])
+            cent_len = int(fields[24])
+            entity_keys_bytes = int(fields[25])
             tag = f.read(tag_len).decode("utf-8", errors="replace") if tag_len > 0 else ""
             if tok_cnt > 0:
                 tok_raw = f.read(tok_cnt * 4)
                 toks = np.frombuffer(tok_raw, dtype="<i4").tolist()
             else:
                 toks = []
-            skip_bytes = k_len + v_len + qsa_i8_len + (qsa_sc_len * 4) + (cent_len * 4)
+            skip_bytes = k_len + v_len + qsa_i8_len + (qsa_sc_len * 4) + (cent_len * 4) + entity_keys_bytes
             if skip_bytes > 0:
                 f.seek(skip_bytes, 1)
             if not tombstone and hit_count >= min_hits and toks:
@@ -258,6 +260,7 @@ def load_hot_chunks_from_sfkvbank(
                     "hit_count": hit_count,
                     "last_hit_ts": last_hit_ts,
                     "num_pages": num_pages,
+                    "role": role,
                     "tag": tag,
                     "token_ids": [int(t) for t in toks],
                 })

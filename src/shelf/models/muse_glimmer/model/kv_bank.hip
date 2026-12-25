@@ -2,6 +2,7 @@
 #include <shelf/models/muse_glimmer/qsa_sidecar.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -46,7 +47,8 @@ struct SfkbChunkHeader {
     std::uint8_t sink_tokens;
     std::uint8_t tombstone;
     std::uint8_t has_qsa;
-    std::uint8_t pad[3];
+    std::uint8_t role;
+    std::uint8_t pad[2];
     std::uint32_t tag_len;
     std::uint32_t token_count;
     std::uint64_t k_bytes_len;
@@ -54,9 +56,109 @@ struct SfkbChunkHeader {
     std::uint64_t qsa_i8_len;
     std::uint64_t qsa_sc_len;
     std::uint32_t centroid_len;
-    std::uint32_t reserved[3];
+    std::uint32_t entity_keys_bytes;
+    std::uint32_t reserved[2];
 };
 static_assert(sizeof(SfkbChunkHeader) == 128u);
+
+constexpr std::size_t kMaxEntityKeys = 64u;
+constexpr std::size_t kMaxEntityKeyBytes = 128u;
+
+inline std::string trim_and_lower_key(const std::string& raw) {
+    std::size_t b = 0u;
+    std::size_t e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b])) != 0) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1u])) != 0) --e;
+    if (e <= b) return {};
+    std::string out;
+    out.reserve(std::min<std::size_t>(e - b, kMaxEntityKeyBytes));
+    for (std::size_t i = b; i < e && out.size() < kMaxEntityKeyBytes; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(raw[i]);
+        if (ch == '\0' || ch == '\r' || ch == '\n') continue;
+        out.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    return out;
+}
+
+inline bool is_ascii_alnum(unsigned char ch) noexcept {
+    return std::isalnum(ch) != 0;
+}
+
+inline bool is_ident_char(unsigned char ch) noexcept {
+    return std::isalnum(ch) != 0 || ch == '_' || ch == '-' || ch == '.';
+}
+
+inline bool is_path_char(unsigned char ch) noexcept {
+    return std::isalnum(ch) != 0 || ch == '_' || ch == '-' || ch == '.' || ch == '/' || ch == '~';
+}
+
+inline bool looks_like_ipv4(const std::string& s) noexcept {
+    int dots = 0;
+    int part_digits = 0;
+    int part_val = 0;
+    for (char c : s) {
+        if (c == '.') {
+            if (part_digits == 0 || part_val > 255) return false;
+            ++dots;
+            part_digits = 0;
+            part_val = 0;
+        } else if (c >= '0' && c <= '9') {
+            part_val = part_val * 10 + (c - '0');
+            ++part_digits;
+            if (part_digits > 3 || part_val > 255) return false;
+        } else {
+            return false;
+        }
+    }
+    return dots == 3 && part_digits > 0 && part_val <= 255;
+}
+
+inline bool is_all_digits(const std::string& s) noexcept {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+inline std::string strip_edge_punct(const std::string& tok) {
+    std::size_t b = 0u;
+    std::size_t e = tok.size();
+    auto is_trim = [](unsigned char c) noexcept {
+        return c == ',' || c == ';' || c == '"' || c == '\'' || c == '`' ||
+               c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
+               c == '<' || c == '>' || c == '?' || c == '!' || c == ':';
+    };
+    while (b < e && is_trim(static_cast<unsigned char>(tok[b]))) ++b;
+    while (e > b && is_trim(static_cast<unsigned char>(tok[e - 1u]))) --e;
+    while (e > b && tok[e - 1u] == '.') --e;
+    return tok.substr(b, e - b);
+}
+
+inline std::string serialize_entity_keys(const std::vector<std::string>& keys) {
+    std::string blob;
+    for (const auto& k : keys) {
+        if (k.empty()) continue;
+        blob.append(k);
+        blob.push_back('\0');
+    }
+    return blob;
+}
+
+inline std::vector<std::string> deserialize_entity_keys(const std::string& blob) {
+    std::vector<std::string> raw;
+    std::size_t pos = 0u;
+    while (pos < blob.size()) {
+        const std::size_t nul = blob.find('\0', pos);
+        const std::size_t end = (nul == std::string::npos) ? blob.size() : nul;
+        if (end > pos) {
+            raw.push_back(blob.substr(pos, end - pos));
+        }
+        if (nul == std::string::npos) break;
+        pos = nul + 1u;
+    }
+    return normalize_kv_bank_entity_keys(raw);
+}
 
 inline std::uint64_t pack_bigram(std::int32_t a, std::int32_t b) noexcept {
     return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a)) << 32u) |
@@ -139,6 +241,234 @@ void muse_kv_bank_copy_qsa_keys_kernel(
 
 }
 
+const char* kv_bank_role_name(MuseKvBankRole role) noexcept {
+    return role == MuseKvBankRole::Tool ? "tool" : "user";
+}
+
+MuseKvBankRole parse_kv_bank_role(const std::string& name) noexcept {
+    const std::string low = trim_and_lower_key(name);
+    if (low == "tool") return MuseKvBankRole::Tool;
+    return MuseKvBankRole::User;
+}
+
+bool kv_bank_can_tombstone(MuseKvBankRole actor, MuseKvBankRole target) noexcept {
+    return !(actor == MuseKvBankRole::Tool && target == MuseKvBankRole::User);
+}
+
+std::vector<std::string> normalize_kv_bank_entity_keys(const std::vector<std::string>& keys) {
+    std::vector<std::string> out;
+    out.reserve(std::min(keys.size(), kMaxEntityKeys));
+    for (const auto& k : keys) {
+        std::string norm = trim_and_lower_key(k);
+        if (norm.size() < 2u) continue;
+        out.push_back(std::move(norm));
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    if (out.size() > kMaxEntityKeys) {
+        out.resize(kMaxEntityKeys);
+    }
+    return out;
+}
+
+std::vector<std::string> extract_kv_bank_entity_keys(const std::string& text) {
+    std::vector<std::string> raw;
+    if (text.empty()) return raw;
+
+    auto push_key = [&](const std::string& k) {
+        if (k.size() >= 2u) raw.push_back(k);
+    };
+
+    const std::size_t n = text.size();
+    for (std::size_t i = 0u; i < n; ++i) {
+        const bool is_eq = (text[i] == '=');
+        const bool is_colon = (text[i] == ':');
+        const bool is_fw_colon =
+            (i + 2u < n &&
+             static_cast<unsigned char>(text[i]) == 0xEFu &&
+             static_cast<unsigned char>(text[i + 1u]) == 0xBCu &&
+             static_cast<unsigned char>(text[i + 2u]) == 0x9Au);
+        if (!is_eq && !is_colon && !is_fw_colon) continue;
+        if (is_colon && i + 2u < n && text[i + 1u] == '/' && text[i + 2u] == '/') continue;
+
+        const std::size_t rhs_start = is_fw_colon ? (i + 3u) : (i + 1u);
+        std::size_t rhs = rhs_start;
+        while (rhs < n && (text[rhs] == ' ' || text[rhs] == '\t')) ++rhs;
+        if (rhs >= n || text[rhs] == '\n' || text[rhs] == '\r') {
+            if (is_fw_colon) i += 2u;
+            continue;
+        }
+
+        std::size_t end = i;
+        while (end > 0u && std::isspace(static_cast<unsigned char>(text[end - 1u])) != 0) --end;
+        std::size_t start = end;
+        while (start > 0u) {
+            const unsigned char ch = static_cast<unsigned char>(text[start - 1u]);
+            if (ch < 0x80u) {
+                if (is_ident_char(ch) || ch == '/') {
+                    --start;
+                } else {
+                    break;
+                }
+            } else {
+                if (start >= 3u &&
+                    static_cast<unsigned char>(text[start - 3u]) == 0xE3u &&
+                    static_cast<unsigned char>(text[start - 2u]) == 0x80u &&
+                    (static_cast<unsigned char>(text[start - 1u]) == 0x80u ||
+                     static_cast<unsigned char>(text[start - 1u]) == 0x81u ||
+                     static_cast<unsigned char>(text[start - 1u]) == 0x82u)) {
+                    break;
+                }
+                --start;
+            }
+        }
+        if (end > start && (end - start) <= 64u) {
+            const std::string lhs = strip_edge_punct(text.substr(start, end - start));
+            const std::string low_lhs = trim_and_lower_key(lhs);
+            if (low_lhs.size() >= 2u && low_lhs != "http" && low_lhs != "https" &&
+                !is_all_digits(low_lhs)) {
+                push_key(low_lhs);
+            }
+        }
+        if (is_fw_colon) i += 2u;
+    }
+
+    auto inspect_token = [&](const std::string& raw_tok, const std::string& prev_low) {
+        const std::string tok = strip_edge_punct(raw_tok);
+        if (tok.size() < 2u) return;
+        const std::string low = trim_and_lower_key(tok);
+
+        const std::size_t scheme_pos = tok.find("://");
+        if (scheme_pos != std::string::npos && scheme_pos + 3u < tok.size()) {
+            const std::string rest = tok.substr(scheme_pos + 3u);
+            const std::size_t slash = rest.find('/');
+            const std::string hostport = (slash == std::string::npos) ? rest : rest.substr(0u, slash);
+            const std::string path_part = (slash == std::string::npos) ? std::string{} : rest.substr(slash);
+            if (!hostport.empty()) push_key(hostport);
+            const std::size_t cp = hostport.rfind(':');
+            if (cp != std::string::npos && cp > 0u && cp + 1u < hostport.size()) {
+                const std::string h = hostport.substr(0u, cp);
+                const std::string p = hostport.substr(cp + 1u);
+                if (!h.empty()) push_key(h);
+                if (is_all_digits(p) && p.size() >= 2u && p.size() <= 5u) push_key(p);
+            }
+            if (path_part.size() >= 2u) push_key(path_part);
+            return;
+        }
+
+        if (tok.find('/') != std::string::npos) {
+            bool path_ok = (tok.size() >= 3u);
+            bool has_alnum = false;
+            for (char c : tok) {
+                const unsigned char uc = static_cast<unsigned char>(c);
+                if (!is_path_char(uc)) {
+                    path_ok = false;
+                    break;
+                }
+                if (is_ascii_alnum(uc)) has_alnum = true;
+            }
+            if (path_ok && has_alnum) {
+                push_key(low);
+            }
+        }
+
+        const std::size_t colon = tok.rfind(':');
+        if (colon != std::string::npos && colon > 0u && colon + 1u < tok.size()) {
+            const std::string h = tok.substr(0u, colon);
+            const std::string p = tok.substr(colon + 1u);
+            if (is_all_digits(p) && p.size() >= 2u && p.size() <= 5u) {
+                bool host_ok = true;
+                for (char c : h) {
+                    if (!is_ident_char(static_cast<unsigned char>(c))) {
+                        host_ok = false;
+                        break;
+                    }
+                }
+                if (host_ok) {
+                    push_key(low);
+                    push_key(h);
+                    push_key(p);
+                }
+            }
+        }
+
+        if (looks_like_ipv4(low)) {
+            push_key(low);
+        }
+
+        if (is_all_digits(low)) {
+            const bool near_port =
+                (prev_low == "port" || prev_low == "ポート" ||
+                 prev_low.find("port") != std::string::npos);
+            if ((low.size() >= 4u && low.size() <= 5u) || (near_port && low.size() >= 2u && low.size() <= 5u)) {
+                push_key(low);
+            }
+        } else {
+            bool ascii_ident = true;
+            bool has_alpha = false;
+            bool has_digit = false;
+            bool has_upper = false;
+            bool has_lower = false;
+            bool has_sep = false;
+            for (char c : tok) {
+                const unsigned char uc = static_cast<unsigned char>(c);
+                if (!is_ident_char(uc)) {
+                    ascii_ident = false;
+                    break;
+                }
+                if (std::isalpha(uc) != 0) {
+                    has_alpha = true;
+                    if (std::isupper(uc) != 0) has_upper = true;
+                    if (std::islower(uc) != 0) has_lower = true;
+                } else if (std::isdigit(uc) != 0) {
+                    has_digit = true;
+                } else if (uc == '_' || uc == '-' || uc == '.') {
+                    has_sep = true;
+                }
+            }
+            if (ascii_ident && has_alpha && low.size() >= 3u) {
+                const bool is_structured =
+                    has_sep ||
+                    has_digit ||
+                    (has_upper && has_lower && std::isupper(static_cast<unsigned char>(tok[0])) == 0) ||
+                    (has_upper && !has_lower && low.size() >= 3u);
+                if (is_structured) {
+                    push_key(low);
+                }
+            }
+        }
+    };
+
+    std::size_t pos = 0u;
+    std::string prev_word_low;
+    while (pos < n) {
+        while (pos < n && std::isspace(static_cast<unsigned char>(text[pos])) != 0) ++pos;
+        if (pos >= n) break;
+        const std::size_t wstart = pos;
+        while (pos < n && std::isspace(static_cast<unsigned char>(text[pos])) == 0) ++pos;
+        const std::string word = text.substr(wstart, pos - wstart);
+        const std::string low_word = trim_and_lower_key(strip_edge_punct(word));
+        const std::size_t eq_pos = word.find('=');
+        if (eq_pos != std::string::npos && eq_pos + 1u < word.size()) {
+            const std::string lhs_low = trim_and_lower_key(strip_edge_punct(word.substr(0u, eq_pos)));
+            inspect_token(word.substr(0u, eq_pos), prev_word_low);
+            inspect_token(word.substr(eq_pos + 1u), lhs_low);
+        } else {
+            const std::size_t fw_pos = word.find("\xEF\xBC\x9A");
+            if (fw_pos != std::string::npos && fw_pos + 3u < word.size()) {
+                const std::string lhs_low = trim_and_lower_key(strip_edge_punct(word.substr(0u, fw_pos)));
+                inspect_token(word.substr(0u, fw_pos), prev_word_low);
+                inspect_token(word.substr(fw_pos + 3u), lhs_low);
+            } else {
+                inspect_token(word, prev_word_low);
+            }
+        }
+        prev_word_low = low_word;
+    }
+
+    return normalize_kv_bank_entity_keys(raw);
+}
+
 std::uint64_t MuseKvBankRuntime::now_unix_seconds() noexcept {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
     return static_cast<std::uint64_t>(
@@ -200,6 +530,51 @@ float MuseKvBankRuntime::cosine_qsa_centroid(
     return sum / static_cast<float>(kMuseQsaGlobalLayers);
 }
 
+bool MuseKvBankRuntime::has_shared_entity_key(
+    const std::vector<std::string>& a,
+    const std::vector<std::string>& b) noexcept {
+    if (a.empty() || b.empty()) return false;
+    std::size_t i = 0u;
+    std::size_t j = 0u;
+    while (i < a.size() && j < b.size()) {
+        if (a[i] == b[j]) return true;
+        if (a[i] < b[j]) ++i;
+        else ++j;
+    }
+    return false;
+}
+
+void MuseKvBankRuntime::apply_auto_tombstone_locked(
+    const MuseKvBankChunk& incoming,
+    bool auto_tombstone_tag,
+    float auto_tombstone_qsa_th,
+    bool auto_tombstone_require_key_match) {
+    for (auto& prev : chunks_) {
+        if (prev.tombstone) continue;
+        if (!kv_bank_can_tombstone(incoming.role, prev.role)) continue;
+        bool mark = false;
+        if (auto_tombstone_tag && !incoming.tag.empty() && prev.tag == incoming.tag) {
+            mark = true;
+        }
+        if (!mark && auto_tombstone_qsa_th > 0.0f &&
+            !incoming.qsa_centroid.empty() && !prev.qsa_centroid.empty()) {
+            const float sim = cosine_qsa_centroid(prev.qsa_centroid, incoming.qsa_centroid);
+            if (sim >= auto_tombstone_qsa_th) {
+                const bool use_key_gate =
+                    auto_tombstone_require_key_match ||
+                    !incoming.entity_keys.empty() ||
+                    !prev.entity_keys.empty();
+                if (!use_key_gate || has_shared_entity_key(prev.entity_keys, incoming.entity_keys)) {
+                    mark = true;
+                }
+            }
+        }
+        if (mark) {
+            prev.tombstone = true;
+        }
+    }
+}
+
 void MuseKvBankRuntime::rebuild_index_locked() {
     token_to_chunks_.clear();
     bigram_to_chunks_.clear();
@@ -247,7 +622,10 @@ void MuseKvBankRuntime::arm_capture(
     std::string tag,
     bool auto_tombstone_tag,
     float auto_tombstone_qsa_th,
-    std::vector<std::int32_t> explicit_token_ids) {
+    std::vector<std::int32_t> explicit_token_ids,
+    MuseKvBankRole role,
+    std::vector<std::string> entity_keys,
+    bool auto_tombstone_require_key_match) {
     std::lock_guard<std::mutex> lk(mu_);
     capture_start_page_ = start_page;
     capture_num_pages_ = num_pages;
@@ -255,6 +633,9 @@ void MuseKvBankRuntime::arm_capture(
     capture_tag_ = std::move(tag);
     capture_auto_tombstone_tag_ = auto_tombstone_tag;
     capture_auto_tombstone_qsa_th_ = auto_tombstone_qsa_th;
+    capture_auto_tombstone_require_key_match_ = auto_tombstone_require_key_match;
+    capture_role_ = role;
+    capture_entity_keys_ = normalize_kv_bank_entity_keys(entity_keys);
     capture_explicit_tokens_ = std::move(explicit_token_ids);
     capture_armed_ = (num_pages > 0u);
     capture_flag_.store(capture_armed_, std::memory_order_release);
@@ -264,14 +645,23 @@ void MuseKvBankRuntime::disarm_capture() {
     std::lock_guard<std::mutex> lk(mu_);
     capture_armed_ = false;
     capture_tag_.clear();
+    capture_entity_keys_.clear();
     capture_explicit_tokens_.clear();
+    capture_role_ = MuseKvBankRole::User;
+    capture_auto_tombstone_require_key_match_ = false;
     capture_flag_.store(false, std::memory_order_release);
 }
 
-bool MuseKvBankRuntime::set_tombstone(std::uint64_t chunk_id, bool tombstone) {
+bool MuseKvBankRuntime::set_tombstone(
+    std::uint64_t chunk_id,
+    bool tombstone,
+    MuseKvBankRole actor_role) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& c : chunks_) {
         if (c.chunk_id == chunk_id) {
+            if (tombstone && !kv_bank_can_tombstone(actor_role, c.role)) {
+                return false;
+            }
             if (c.tombstone != tombstone) {
                 c.tombstone = tombstone;
                 index_dirty_ = true;
@@ -282,12 +672,18 @@ bool MuseKvBankRuntime::set_tombstone(std::uint64_t chunk_id, bool tombstone) {
     return false;
 }
 
-std::uint32_t MuseKvBankRuntime::set_tombstone_by_tag(const std::string& tag, bool tombstone) {
+std::uint32_t MuseKvBankRuntime::set_tombstone_by_tag(
+    const std::string& tag,
+    bool tombstone,
+    MuseKvBankRole actor_role) {
     if (tag.empty()) return 0u;
     std::lock_guard<std::mutex> lk(mu_);
     std::uint32_t count = 0u;
     for (auto& c : chunks_) {
         if (c.tag == tag && c.tombstone != tombstone) {
+            if (tombstone && !kv_bank_can_tombstone(actor_role, c.role)) {
+                continue;
+            }
             c.tombstone = tombstone;
             index_dirty_ = true;
             ++count;
@@ -297,6 +693,13 @@ std::uint32_t MuseKvBankRuntime::set_tombstone_by_tag(const std::string& tag, bo
 }
 
 Status MuseKvBankRuntime::add_host_chunk_for_test(MuseKvBankChunk chunk, std::uint64_t& out_chunk_id) {
+    return add_host_chunk_with_options(std::move(chunk), MuseKvBankIngestOptions{}, out_chunk_id);
+}
+
+Status MuseKvBankRuntime::add_host_chunk_with_options(
+    MuseKvBankChunk chunk,
+    const MuseKvBankIngestOptions& options,
+    std::uint64_t& out_chunk_id) {
     if (chunk.num_pages == 0u || chunk.num_layers == 0u) {
         return Status::invalid_argument("kv_bank: empty test chunk", __FILE__, __LINE__);
     }
@@ -305,9 +708,15 @@ Status MuseKvBankRuntime::add_host_chunk_for_test(MuseKvBankChunk chunk, std::ui
     if (chunk.timestamp_unix == 0u) {
         chunk.timestamp_unix = now_unix_seconds();
     }
+    chunk.entity_keys = normalize_kv_bank_entity_keys(chunk.entity_keys);
     if (chunk.has_qsa && chunk.qsa_centroid.empty()) {
         compute_qsa_centroid(chunk);
     }
+    apply_auto_tombstone_locked(
+        chunk,
+        options.auto_tombstone_tag,
+        options.auto_tombstone_qsa_th,
+        options.auto_tombstone_require_key_match);
     out_chunk_id = chunk.chunk_id;
     last_captured_chunk_id_ = chunk.chunk_id;
     captures_completed_ += 1u;
@@ -342,6 +751,7 @@ Status MuseKvBankRuntime::save_file(const std::string& path) const {
     ofs.write(reinterpret_cast<const char*>(&fhdr), sizeof(fhdr));
 
     for (const auto& c : chunks_) {
+        const std::string keys_blob = serialize_entity_keys(c.entity_keys);
         SfkbChunkHeader ch{};
         ch.chunk_id = c.chunk_id;
         ch.timestamp_unix = c.timestamp_unix;
@@ -360,6 +770,7 @@ Status MuseKvBankRuntime::save_file(const std::string& path) const {
         ch.sink_tokens = c.rotg4_format.sink_tokens;
         ch.tombstone = c.tombstone ? 1u : 0u;
         ch.has_qsa = c.has_qsa ? 1u : 0u;
+        ch.role = static_cast<std::uint8_t>(c.role);
         ch.tag_len = static_cast<std::uint32_t>(c.tag.size());
         ch.token_count = static_cast<std::uint32_t>(c.token_ids.size());
         ch.k_bytes_len = static_cast<std::uint64_t>(c.k_bytes.size());
@@ -367,6 +778,7 @@ Status MuseKvBankRuntime::save_file(const std::string& path) const {
         ch.qsa_i8_len = static_cast<std::uint64_t>(c.qsa_k_i8.size());
         ch.qsa_sc_len = static_cast<std::uint64_t>(c.qsa_k_scale.size());
         ch.centroid_len = static_cast<std::uint32_t>(c.qsa_centroid.size());
+        ch.entity_keys_bytes = static_cast<std::uint32_t>(keys_blob.size());
         ofs.write(reinterpret_cast<const char*>(&ch), sizeof(ch));
         if (!c.tag.empty()) {
             ofs.write(c.tag.data(), static_cast<std::streamsize>(c.tag.size()));
@@ -394,6 +806,9 @@ Status MuseKvBankRuntime::save_file(const std::string& path) const {
         if (!c.qsa_centroid.empty()) {
             ofs.write(reinterpret_cast<const char*>(c.qsa_centroid.data()),
                       static_cast<std::streamsize>(c.qsa_centroid.size() * sizeof(float)));
+        }
+        if (!keys_blob.empty()) {
+            ofs.write(keys_blob.data(), static_cast<std::streamsize>(keys_blob.size()));
         }
     }
 
@@ -439,7 +854,8 @@ Status MuseKvBankRuntime::load_file(const std::string& path) {
             return Status::invalid_argument("kv_bank: truncated chunk header", __FILE__, __LINE__);
         }
         if (ch.num_pages == 0u || ch.num_layers == 0u || ch.page_tokens == 0u ||
-            ch.tag_len > (1u << 20u) || ch.token_count > (1u << 24u)) {
+            ch.tag_len > (1u << 20u) || ch.token_count > (1u << 24u) ||
+            ch.role > 1u || ch.entity_keys_bytes > (1u << 20u)) {
             return Status::invalid_argument("kv_bank: corrupt chunk metadata", __FILE__, __LINE__);
         }
         MuseKvBankChunk c{};
@@ -460,6 +876,7 @@ Status MuseKvBankRuntime::load_file(const std::string& path) {
         c.rotg4_format.sink_tokens = ch.sink_tokens;
         c.tombstone = (ch.tombstone != 0u);
         c.has_qsa = (ch.has_qsa != 0u);
+        c.role = (ch.role == 1u) ? MuseKvBankRole::Tool : MuseKvBankRole::User;
 
         if (ch.tag_len > 0u) {
             c.tag.resize(ch.tag_len);
@@ -497,6 +914,11 @@ Status MuseKvBankRuntime::load_file(const std::string& path) {
         } else if (c.has_qsa) {
             compute_qsa_centroid(c);
         }
+        if (ch.entity_keys_bytes > 0u) {
+            std::string keys_blob(ch.entity_keys_bytes, '\0');
+            ifs.read(keys_blob.data(), static_cast<std::streamsize>(ch.entity_keys_bytes));
+            c.entity_keys = deserialize_entity_keys(keys_blob);
+        }
         if (!ifs.good()) {
             return Status::invalid_argument("kv_bank: truncated chunk payload", __FILE__, __LINE__);
         }
@@ -517,7 +939,8 @@ MuseKvBankSelectResult MuseKvBankRuntime::select_chunks(
     const std::vector<std::int32_t>& query_token_ids,
     std::uint32_t top_k,
     float min_score,
-    std::uint32_t max_pages) {
+    std::uint32_t max_pages,
+    std::uint32_t max_tool_chunks) {
     const auto t0 = std::chrono::steady_clock::now();
     MuseKvBankSelectResult res{};
     if (query_token_ids.empty() || top_k == 0u) {
@@ -632,13 +1055,23 @@ MuseKvBankSelectResult MuseKvBankRuntime::select_chunks(
 
     std::sort(cands.begin(), cands.end(), [&](const ScoredChunk& a, const ScoredChunk& b) {
         if (std::fabs(a.score - b.score) > 1e-5f) return a.score > b.score;
+        if (chunks_[a.idx].role != chunks_[b.idx].role) {
+            return chunks_[a.idx].role == MuseKvBankRole::User;
+        }
         return chunks_[a.idx].chunk_id > chunks_[b.idx].chunk_id;
     });
 
+    const std::uint32_t eff_tool_cap =
+        (max_tool_chunks == kAutoMaxToolChunks)
+            ? (top_k <= 1u ? 1u : (top_k / 2u))
+            : max_tool_chunks;
     const std::uint64_t now_ts = now_unix_seconds();
     for (const auto& c : cands) {
         if (res.chunk_ids.size() >= top_k) break;
         auto& chunk = chunks_[c.idx];
+        if (chunk.role == MuseKvBankRole::Tool && res.selected_tool_chunks >= eff_tool_cap) {
+            continue;
+        }
         if (max_pages > 0u && res.selected_pages + chunk.num_pages > max_pages) {
             continue;
         }
@@ -647,6 +1080,9 @@ MuseKvBankSelectResult MuseKvBankRuntime::select_chunks(
         res.chunk_ids.push_back(chunk.chunk_id);
         res.scores.push_back(c.score);
         res.selected_pages += chunk.num_pages;
+        if (chunk.role == MuseKvBankRole::Tool) {
+            res.selected_tool_chunks += 1u;
+        }
     }
 
     res.zero_fired = res.chunk_ids.empty();
@@ -655,7 +1091,9 @@ MuseKvBankSelectResult MuseKvBankRuntime::select_chunks(
     return res;
 }
 
-MuseKvBankCompactResult MuseKvBankRuntime::compact(std::uint32_t max_live_pages) {
+MuseKvBankCompactResult MuseKvBankRuntime::compact(
+    std::uint32_t max_live_pages,
+    float redundancy_qsa_th) {
     std::lock_guard<std::mutex> lk(mu_);
     MuseKvBankCompactResult out{};
     std::vector<MuseKvBankChunk> kept;
@@ -672,25 +1110,76 @@ MuseKvBankCompactResult MuseKvBankRuntime::compact(std::uint32_t max_live_pages)
     }
 
     if (max_live_pages > 0u && live_pages > max_live_pages && !kept.empty()) {
-        std::vector<std::size_t> order(kept.size());
-        for (std::size_t i = 0u; i < kept.size(); ++i) order[i] = i;
-        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            const std::uint64_t ta = std::max(kept[a].last_hit_ts, kept[a].timestamp_unix);
-            const std::uint64_t tb = std::max(kept[b].last_hit_ts, kept[b].timestamp_unix);
-            if (ta != tb) return ta < tb;
-            if (kept[a].hit_count != kept[b].hit_count) return kept[a].hit_count < kept[b].hit_count;
-            return kept[a].chunk_id < kept[b].chunk_id;
-        });
+        auto keep_higher = [](const MuseKvBankChunk& a, const MuseKvBankChunk& b) noexcept -> bool {
+            if (a.role != b.role) return a.role == MuseKvBankRole::User;
+            const std::uint64_t ta = std::max(a.last_hit_ts, a.timestamp_unix);
+            const std::uint64_t tb = std::max(b.last_hit_ts, b.timestamp_unix);
+            if (ta != tb) return ta > tb;
+            if (a.hit_count != b.hit_count) return a.hit_count > b.hit_count;
+            return a.chunk_id > b.chunk_id;
+        };
+
         std::vector<std::uint8_t> drop(kept.size(), 0u);
-        for (std::size_t idx : order) {
-            if (live_pages <= max_live_pages) break;
-            drop[idx] = 1u;
-            live_pages -= kept[idx].num_pages;
-            out.evicted_lru += 1u;
-            out.freed_pages += kept[idx].num_pages;
+
+        if (redundancy_qsa_th > 0.0f) {
+            while (live_pages > max_live_pages) {
+                std::size_t best_idx = kept.size();
+                float best_sim = -2.0f;
+                for (std::size_t i = 0u; i < kept.size(); ++i) {
+                    if (drop[i] || kept[i].qsa_centroid.empty()) continue;
+                    float max_sim = -2.0f;
+                    for (std::size_t j = 0u; j < kept.size(); ++j) {
+                        if (i == j || drop[j] || kept[j].qsa_centroid.empty()) continue;
+                        if (!keep_higher(kept[j], kept[i])) continue;
+                        const float sim = cosine_qsa_centroid(kept[i].qsa_centroid, kept[j].qsa_centroid);
+                        if (sim > max_sim) max_sim = sim;
+                    }
+                    if (max_sim < redundancy_qsa_th) continue;
+                    const bool better =
+                        (best_idx == kept.size()) ||
+                        (max_sim > best_sim + 1e-5f) ||
+                        (std::fabs(max_sim - best_sim) <= 1e-5f &&
+                         keep_higher(kept[best_idx], kept[i]));
+                    if (better) {
+                        best_idx = i;
+                        best_sim = max_sim;
+                    }
+                }
+                if (best_idx == kept.size()) break;
+                drop[best_idx] = 1u;
+                live_pages -= kept[best_idx].num_pages;
+                out.evicted_redundant += 1u;
+                out.freed_pages += kept[best_idx].num_pages;
+            }
         }
+
+        if (live_pages > max_live_pages) {
+            std::vector<std::size_t> order;
+            order.reserve(kept.size());
+            for (std::size_t i = 0u; i < kept.size(); ++i) {
+                if (!drop[i]) order.push_back(i);
+            }
+            std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+                const std::uint64_t ta = std::max(kept[a].last_hit_ts, kept[a].timestamp_unix);
+                const std::uint64_t tb = std::max(kept[b].last_hit_ts, kept[b].timestamp_unix);
+                if (ta != tb) return ta < tb;
+                if (kept[a].hit_count != kept[b].hit_count) return kept[a].hit_count < kept[b].hit_count;
+                if (kept[a].role != kept[b].role) return kept[a].role == MuseKvBankRole::Tool;
+                return kept[a].chunk_id < kept[b].chunk_id;
+            });
+            for (std::size_t idx : order) {
+                if (live_pages <= max_live_pages) break;
+                drop[idx] = 1u;
+                live_pages -= kept[idx].num_pages;
+                out.evicted_lru += 1u;
+                out.freed_pages += kept[idx].num_pages;
+            }
+        }
+
+        const std::size_t dropped_total =
+            static_cast<std::size_t>(out.evicted_redundant) + out.evicted_lru;
         std::vector<MuseKvBankChunk> final_kept;
-        final_kept.reserve(kept.size() - out.evicted_lru);
+        final_kept.reserve(kept.size() - dropped_total);
         for (std::size_t i = 0u; i < kept.size(); ++i) {
             if (!drop[i]) final_kept.push_back(std::move(kept[i]));
         }
@@ -718,7 +1207,9 @@ std::vector<MuseKvBankChunkSummary> MuseKvBankRuntime::list_chunks() const {
         s.token_count = static_cast<std::uint32_t>(c.token_ids.size());
         s.tombstone = c.tombstone;
         s.has_qsa = c.has_qsa;
+        s.role = c.role;
         s.tag = c.tag;
+        s.entity_keys = c.entity_keys;
         out.push_back(std::move(s));
     }
     return out;
@@ -752,6 +1243,7 @@ std::vector<MuseKvBankHotChunk> MuseKvBankRuntime::export_hot_chunks(
         h.hit_count = c.hit_count;
         h.last_hit_ts = c.last_hit_ts;
         h.num_pages = c.num_pages;
+        h.role = c.role;
         h.tag = c.tag;
         h.token_ids = c.token_ids;
         out.push_back(std::move(h));
@@ -849,7 +1341,9 @@ Status MuseKvBankRuntime::maybe_capture_prefill(
     chunk.v_bytes_per_page = rkv.v_bytes_per_page;
     chunk.dtype = ::shelf::kernel::KVCacheDType::ROTG4;
     chunk.rotg4_format = rkv.format;
+    chunk.role = capture_role_;
     chunk.tag = capture_tag_;
+    chunk.entity_keys = capture_entity_keys_;
 
     if (!capture_explicit_tokens_.empty()) {
         chunk.token_ids = capture_explicit_tokens_;
@@ -952,23 +1446,11 @@ Status MuseKvBankRuntime::maybe_capture_prefill(
     if (!capture_append_) {
         chunks_.clear();
     } else {
-        if (capture_auto_tombstone_tag_ && !chunk.tag.empty()) {
-            for (auto& prev : chunks_) {
-                if (!prev.tombstone && prev.tag == chunk.tag) {
-                    prev.tombstone = true;
-                }
-            }
-        }
-        if (capture_auto_tombstone_qsa_th_ > 0.0f && !chunk.qsa_centroid.empty()) {
-            for (auto& prev : chunks_) {
-                if (!prev.tombstone && !prev.qsa_centroid.empty()) {
-                    const float sim = cosine_qsa_centroid(prev.qsa_centroid, chunk.qsa_centroid);
-                    if (sim >= capture_auto_tombstone_qsa_th_) {
-                        prev.tombstone = true;
-                    }
-                }
-            }
-        }
+        apply_auto_tombstone_locked(
+            chunk,
+            capture_auto_tombstone_tag_,
+            capture_auto_tombstone_qsa_th_,
+            capture_auto_tombstone_require_key_match_);
     }
 
     last_captured_chunk_id_ = chunk.chunk_id;
@@ -977,7 +1459,10 @@ Status MuseKvBankRuntime::maybe_capture_prefill(
     index_dirty_ = true;
     capture_armed_ = false;
     capture_tag_.clear();
+    capture_entity_keys_.clear();
     capture_explicit_tokens_.clear();
+    capture_role_ = MuseKvBankRole::User;
+    capture_auto_tombstone_require_key_match_ = false;
     capture_flag_.store(false, std::memory_order_release);
     return Status::make_ok();
 }
@@ -1236,7 +1721,10 @@ Status MuseKvBankRuntime::clear(::shelf::state::PagedKVPool* kv_pool) {
     std::lock_guard<std::mutex> lk(mu_);
     capture_armed_ = false;
     capture_tag_.clear();
+    capture_entity_keys_.clear();
     capture_explicit_tokens_.clear();
+    capture_role_ = MuseKvBankRole::User;
+    capture_auto_tombstone_require_key_match_ = false;
     capture_flag_.store(false, std::memory_order_release);
     chunks_.clear();
     token_to_chunks_.clear();
@@ -1262,7 +1750,10 @@ Status MuseKvBankRuntime::shutdown() noexcept {
     mounted_tokens_.store(0u, std::memory_order_release);
     capture_armed_ = false;
     capture_tag_.clear();
+    capture_entity_keys_.clear();
     capture_explicit_tokens_.clear();
+    capture_role_ = MuseKvBankRole::User;
+    capture_auto_tombstone_require_key_match_ = false;
     capture_flag_.store(false, std::memory_order_release);
     chunks_.clear();
     token_to_chunks_.clear();
