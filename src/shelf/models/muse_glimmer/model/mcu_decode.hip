@@ -1025,7 +1025,7 @@ Status try_muse_glimmer_mcu(
     };
 
     if (!muse_glimmer_mcu_env_enabled()) return decline(false);
-    if (muse_nope_crystal_any_active()) return decline(true);
+    if (muse_nope_crystal_needs_direct_forward()) return decline(true);
 
     hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
     const bool capturing =
@@ -1259,6 +1259,17 @@ Status try_muse_glimmer_mcu(
         if (bank_view.active) {
             dyn.table = bank_view.table;
             dyn.global_pos_offset = bank_view.pos_offset;
+        }
+    }
+    if (!bank_view.active && muse_nope_crystal_any_active()) {
+        const MuseNopeCrystalMcuView cview = st.nope_crystal_state.mcu_view();
+        if (cview.slot != UINT32_MAX) {
+            dyn.crystal_slot = cview.slot;
+            dyn.crystal_global_drop = cview.global_drop;
+            dyn.crystal_swa_floor = cview.swa_floor;
+            dyn.crystal_mass_bias = cview.mass_bias;
+            dyn.crystal_mass_k = cview.mass_k;
+            dyn.crystal_mass_v = cview.mass_v;
         }
     }
     dyn.kv_rotg4 = ctx.model_state.kv_rotg4;

@@ -66,7 +66,17 @@ void muse_nope_crystal_arm_slot(
     float mass_bias_scale) noexcept;
 void muse_nope_crystal_end_session() noexcept;
 bool muse_nope_crystal_any_active() noexcept;
+bool muse_nope_crystal_needs_direct_forward() noexcept;
 MuseNopeCrystalExternalControl muse_nope_crystal_snapshot_control() noexcept;
+
+struct MuseNopeCrystalMcuView {
+    std::uint32_t slot = UINT32_MAX;
+    std::uint32_t global_drop = 0u;
+    std::uint32_t swa_floor = 0u;
+    float mass_bias = 0.0f;
+    const float* mass_k = nullptr;
+    const float* mass_v = nullptr;
+};
 
 struct MuseNopeCrystalStepPlan {
     bool active = false;
@@ -137,6 +147,8 @@ public:
         hipStream_t stream);
 
     void finish_step(const MuseNopeCrystalConfig& cfg, const MuseNopeCrystalStepPlan& plan) noexcept;
+
+    MuseNopeCrystalMcuView mcu_view() const noexcept;
 
     Status shutdown() noexcept;
 

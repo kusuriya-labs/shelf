@@ -17,7 +17,7 @@ namespace {
 bool muse_glimmer_mcu_resident_eligible(
     const ::shelf::execution::HostExecutionContext& ctx) {
     if (!muse_glimmer_mcu_env_enabled()) return false;
-    if (muse_nope_crystal_any_active()) return false;
+    if (muse_nope_crystal_needs_direct_forward()) return false;
     const bool kv_is_rotg4 =
         ctx.model_state.kv_dtype == static_cast<std::uint32_t>(::shelf::kernel::KVCacheDType::ROTG4);
     const bool kv_is_bf16 =

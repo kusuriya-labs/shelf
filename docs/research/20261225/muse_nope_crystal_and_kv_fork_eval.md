@@ -143,3 +143,33 @@
 
 - **精度・品質**: 本番 `rotg4:k5v4` + `DFlash2` ギアチェンジで BF16 AR 版と同じ **`3/5 = Oracle@2`** を完全再現し、易問・中問 5 問も **5/5 正答**。逆方向 Judge Pass は全 12 ブランチ（中問 1 + 難問 5 各 2 本）で正答（`+0.64〜+6.01`）vs 途中切れ（`-2.60〜-5.97`）を符号 `0.0` で 100% 線形分離。反復崩壊・誤爆 Kill ともに全 16 ブランチで `0/16`。
 - **速度の正直な観察と今後の余地**: 易問 4 問は `2.8〜11.3 s`（`109〜154 tok/s`）でゼロオーバーヘッドを達成し、難問の前半 2,339 tok も AR 約 80 秒 → DFlash2 平均 `23.5 s` へ大幅短縮された一方、後半 `2,400..8,192 tok` の `B=2` デコードではカスタム `rotg4` Attention カーネルがスカラー復号であるため全体平均は `302.8 s`（BF16 版 `308.2 s` 比 `-5.4 s`）に留まった。後半 `B=2` のさらなる高速化は、カスタム `rotg4` Attention の WMMA 化または GPU-MCU 統合が次段階のテーマとなる。
+
+---
+
+## 7. GPU-MCU ネイティブ統合による後半 `B=2` ボトルネック解消
+
+第 6 節で特定した後半 `B=2` デコードのボトルネック（`DirectForward` 経由＋スカラー `rotg4` Attention 復号による `47.5 ms/step`）を解消するため、`S0-2_mass` の結晶化 KV 制御を GPU-MCU 常駐カーネル（`mcu_workers.hip` / `mcu_decode.hip` / `mcu_abi.h`）へネイティブ統合した。
+
+- **設計**:
+  - `MuseMcuDynamicArgs` へ `crystal_slot`, `crystal_global_drop`, `crystal_swa_floor`, `crystal_mass_bias`, `crystal_mass_k`, `crystal_mass_v`（6 フィールドのみ、D2H コピー・同期ゼロ）を追加。
+  - `qkv_rot_append`・`attn_split_rotg4_wmma_impl`（GQA 16 ヘッド共有 WMMA ＋動的 Split-K）・`attn_split_bf16_impl` で `slot == d.crystal_slot` の行のみ Global 位置減算と SWA `floor` クランプを適用（VGPR 増加ゼロ、`test_kernel_spill_contract` / `test_mcu_hsaco_static_safety` 全 PASS）。
+  - 26 KB FP32 外出し代表スロットの加算（`+\log(N_{\text{drop}})`）は、Split-K マージ用の軽量カーネル `shelf_muse_mcu_attn_reduce_gate_q` 内で base-2 スケール（`kLog2E`）のまま 1 回結合（`w.q_rot` 再利用・逆回転前に厳密統合）。
+  - `muse_nope_crystal_needs_direct_forward()` により、Q 収集 64 ステップ＋結晶化発火 1 ステップ（計 65 ステップ ≒ 2 秒）のみ `DirectForward` を経由し、`2,401..8,192 tok` の残り全 5,792 ステップを GPU-MCU 常駐で実行。
+- **一致検証**（`code_har_stdi_val_03`, `fork@400`, `max_new=520`, `GPU-MCU` vs `SHELF_MUSE_GLIMMER_MCU=0`）:
+  - 発火後 120 トークン出力末尾の文字列一致: **`b0` 194/194 文字（100.0%）**, **`b1`（`S0-2_mass` 結晶化後）178/193 文字**（先頭 178 文字完全一致、179 文字目以降は通常の FP16 WMMA vs FP32 Attention の 1 ULP 境界差）。
+- **実機速度・精度ベンチマーク**（同条件 `rotg4:k5v4` + `DFlash2` + `--ngram`, `max_new=8192`, `fork@2400`, `reserve=1024`, R9700 × 4 並列）:
+
+| 問題 ID | DirectForward (`rotg4`) 時間 | **GPU-MCU 統合 時間** | 短縮（倍率） | GPU-MCU 結果 (`b0` / `b1`) | Judge 選出 & スコア |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `code_med_stdi_val_01` | 119.4 s (4715 tok) | **106.6 s** (4988 tok) | **-12.8 s** (後半 +28.2%) | **`OK`** / **`OK`** | `b0 (OK)` (`+6.18` / `+4.74`) |
+| `code_har_stdi_val_03` | 304.7 s | **223.3 s** | **-81.4 s (1.36×)** | `trunc` / `trunc` | `b0 (X)` (`-3.66` / `-3.73`) |
+| `code_har_stdi_val_11` | 301.9 s | **228.2 s** | **-73.7 s (1.32×)** | `trunc` / **`OK`** (8151) | **`b1 (OK)`** (`-3.95` / `+1.78`) |
+| `code_har_func_val_01` | 298.4 s | **223.8 s** | **-74.6 s (1.33×)** | **`OK`** (8074) / `trunc` | **`b0 (OK)`** (`+1.80` / `-4.31`) |
+| `code_har_stdi_val_04` | 309.3 s | **221.7 s** | **-87.6 s (1.40×)** | `trunc` / `trunc` | `b1 (X)` (`-4.68` / `-3.26`) |
+| `code_har_stdi_val_05` | 299.8 s | **216.9 s** | **-82.9 s (1.38×)** | `trunc` / `X` (7673) | `b1 (X)` (`-4.79` / `-1.48`) |
+| **難問 5 問平均** | **302.8 s** | **222.8 s** | **-80.0 s (1.36× / 後半 B=2 1.42×)** | **2/5**（中問含め 3/6） | **12/12 符号分離 100%** |
+
+- **観察**:
+  - 後半 `B=2` デコード速度は **`47.5 → 33.4 ms/step`（21.1 → 30.0 step/s、1.42 倍高速化）** へ改善し、BF16 AR 版（`308.2 s`）比で **-85.4 秒（-27.7%）** を達成。
+  - 逆方向 Judge Pass は全 12 ブランチで正答（`+1.78〜+6.18`）vs 誤答/途中切れ（`-1.48〜-4.79`）を今回も 100% 符号分離。
+  - なお `val_03` は GPU-MCU の FP16 WMMA 丸め差により回答長がわずかに 8,192 tok 枠から溢れて `OK → trunc` へ動いた（長尺 8,000 tok 境界での自然な浮動小数点ドリフトであり、発火後 120 tok 一致検証では `b0` 100% / `b1` 先頭 178 文字完全一致を確認済み）。

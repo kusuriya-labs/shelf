@@ -338,6 +338,12 @@ struct alignas(64) MuseMcuDynamicArgs {
     std::int32_t dstreamer_mask_token_id = 201818;
     float dstreamer_alpha = 1.0f;
     std::uint32_t global_pos_offset = 0u;
+    std::uint32_t crystal_slot = UINT32_MAX;
+    std::uint32_t crystal_global_drop = 0u;
+    std::uint32_t crystal_swa_floor = 0u;
+    float crystal_mass_bias = 0.0f;
+    const float* crystal_mass_k = nullptr;
+    const float* crystal_mass_v = nullptr;
 };
 
 struct alignas(64) MuseMcuLayerNodeArgs {

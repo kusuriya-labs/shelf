@@ -691,7 +691,9 @@ __device__ void qkv_rot_append_impl(const MuseMcuLayerNodeArgs* na) {
         const auto& rkv = is_swa ? d.swa_kv_rotg4 : d.kv_rotg4;
         const auto& bkv = is_swa ? d.swa_kv_bf16 : d.kv_bf16;
         const std::uint32_t max_pages = kIsRotG4 ? rkv.num_pages : bkv.num_pages;
-        const std::uint32_t kv_pos_b = is_swa ? pos_b : (pos_b + d.global_pos_offset);
+        const std::uint32_t c_drop =
+            (!is_swa && slot == d.crystal_slot) ? d.crystal_global_drop : 0u;
+        const std::uint32_t kv_pos_b = is_swa ? pos_b : (pos_b + d.global_pos_offset - c_drop);
         const std::uint32_t lp = kv_pos_b / kPageTokens;
         const std::uint32_t phys = is_swa
             ? (slot * d.swa_ring_pages + (lp % d.swa_ring_pages))
@@ -845,12 +847,18 @@ __device__ void attn_split_rotg4_wmma_impl(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t* table =
         d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride;
 
+    const bool is_c_slot = (slot == d.crystal_slot);
     const std::uint32_t g_off = (l.sliding_window == 0u) ? d.global_pos_offset : 0u;
-    const std::uint32_t q_pos = static_cast<std::uint32_t>(d.positions[row]) + g_off;
-    const std::uint32_t min_pos =
+    const std::uint32_t c_drop = (l.sliding_window == 0u && is_c_slot) ? d.crystal_global_drop : 0u;
+    const std::uint32_t q_pos = static_cast<std::uint32_t>(d.positions[row]) + g_off - c_drop;
+    std::uint32_t min_pos =
         (l.sliding_window != 0u && q_pos + 1u > l.sliding_window)
             ? (q_pos + 1u - l.sliding_window)
             : 0u;
+    if (l.sliding_window != 0u && is_c_slot &&
+        d.crystal_swa_floor > min_pos && d.crystal_swa_floor <= q_pos) {
+        min_pos = d.crystal_swa_floor;
+    }
     const bool has_tree = (d.has_tree_mask != 0u) &&
         (d.has_tree_mask_dev == nullptr || *d.has_tree_mask_dev != 0u);
     std::uint32_t visible = q_pos + 1u;
@@ -1675,10 +1683,17 @@ __device__ void attn_split_bf16_impl(const MuseMcuLayerNodeArgs* na) {
     const std::uint32_t qh = kvh * kMuseMcuQPerKv + q_half * 8u + wave;
     const std::uint32_t part_idx = (m * kMuseMcuQHeads + qh) * splits + split;
 
+    const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[m]);
+    const bool is_c_slot = (slot == d.crystal_slot);
     const std::uint32_t g_off = (l.sliding_window == 0u) ? d.global_pos_offset : 0u;
-    const std::uint32_t pm = static_cast<std::uint32_t>(d.positions[m]) + g_off;
-    const std::uint32_t rmin =
+    const std::uint32_t c_drop = (l.sliding_window == 0u && is_c_slot) ? d.crystal_global_drop : 0u;
+    const std::uint32_t pm = static_cast<std::uint32_t>(d.positions[m]) + g_off - c_drop;
+    std::uint32_t rmin =
         (l.sliding_window > 0u && pm >= l.sliding_window) ? (pm - l.sliding_window + 1u) : 0u;
+    if (l.sliding_window > 0u && is_c_slot &&
+        d.crystal_swa_floor > rmin && d.crystal_swa_floor <= pm) {
+        rmin = d.crystal_swa_floor;
+    }
     const bool has_tree = (d.has_tree_mask != 0u) &&
         (d.has_tree_mask_dev == nullptr || *d.has_tree_mask_dev != 0u);
     std::uint32_t max_vis_tokens = pm + 1u;
@@ -1716,7 +1731,6 @@ __device__ void attn_split_bf16_impl(const MuseMcuLayerNodeArgs* na) {
         return;
     }
 
-    const std::uint32_t slot = static_cast<std::uint32_t>(d.slots[m]);
     const bool is_swa = (l.swa_layer_index != UINT32_MAX) && (d.swa_ring_pages > 0u);
     const std::uint32_t* table =
         d.table.block_tables + static_cast<std::size_t>(slot) * d.table.block_table_stride;
@@ -2145,6 +2159,43 @@ void shelf_muse_mcu_attn_reduce_gate_q(const MuseMcuLayerNodeArgs* na) {
         for (std::uint32_t s = 0u; s < active_splits; ++s) {
             m_max = fmaxf(m_max, w.attn_m_part[part_base + s]);
         }
+
+        const std::uint32_t slot_m = static_cast<std::uint32_t>(d.slots[m]);
+        const bool has_crystal_mass =
+            (l.sliding_window == 0u) &&
+            (slot_m == d.crystal_slot) &&
+            (d.crystal_mass_bias > 0.0f) &&
+            (d.crystal_mass_k != nullptr) &&
+            (d.crystal_mass_v != nullptr) &&
+            (l.global_layer_index != UINT32_MAX);
+        float mass_sc_log2 = -1e30f;
+        float mass_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (has_crystal_mass) {
+            const std::uint32_t kvh = qh / kMuseMcuQPerKv;
+            const std::size_t m_off =
+                (static_cast<std::size_t>(l.global_layer_index) * d.local_kv_heads + kvh) *
+                    kMuseMcuHeadDim +
+                d0;
+            const float4 mk = *reinterpret_cast<const float4*>(&d.crystal_mass_k[m_off]);
+            const float4 mv = *reinterpret_cast<const float4*>(&d.crystal_mass_v[m_off]);
+            float dot = 0.0f;
+            if (d.kv_is_rotg4 != 0u) {
+                const float4 qr = *reinterpret_cast<const float4*>(&w.q_rot[m][qh * kMuseMcuHeadDim + d0]);
+                dot = qr.x * mk.x + qr.y * mk.y + qr.z * mk.z + qr.w * mk.w;
+            } else {
+                const bf16_t* qp = w.q_ready[m] + qh * kMuseMcuHeadDim + d0;
+                dot = load_bf16(qp, 0u) * mk.x + load_bf16(qp, 1u) * mk.y +
+                      load_bf16(qp, 2u) * mk.z + load_bf16(qp, 3u) * mk.w;
+            }
+            const float sum_dot = device::wave32_sum(dot);
+            mass_sc_log2 = (sum_dot * d.sm_scale + d.crystal_mass_bias) * kLog2E;
+            m_max = fmaxf(m_max, mass_sc_log2);
+            mass_v[0] = mv.x;
+            mass_v[1] = mv.y;
+            mass_v[2] = mv.z;
+            mass_v[3] = mv.w;
+        }
+
         float sum_l = 0.0f;
         float out_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (std::uint32_t s = 0u; s < active_splits; ++s) {
@@ -2159,6 +2210,14 @@ void shelf_muse_mcu_attn_reduce_gate_q(const MuseMcuLayerNodeArgs* na) {
                 out_v[2] += ov.z * sc;
                 out_v[3] += ov.w * sc;
             }
+        }
+        if (has_crystal_mass && mass_sc_log2 > -1e29f) {
+            const float sc_m = (mass_sc_log2 == m_max) ? 1.0f : device::fast_exp2_f32(mass_sc_log2 - m_max);
+            sum_l += sc_m;
+            out_v[0] += mass_v[0] * sc_m;
+            out_v[1] += mass_v[1] * sc_m;
+            out_v[2] += mass_v[2] * sc_m;
+            out_v[3] += mass_v[3] * sc_m;
         }
         const float inv_l = sum_l > 0.0f ? (1.0f / sum_l) : 0.0f;
         #pragma unroll

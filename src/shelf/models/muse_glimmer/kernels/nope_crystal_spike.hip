@@ -23,6 +23,7 @@ namespace {
 std::mutex g_ext_mu;
 MuseNopeCrystalExternalControl g_ext_ctrl{};
 std::atomic<bool> g_ext_active{false};
+std::atomic<bool> g_ext_needs_direct{false};
 std::atomic<std::uint64_t> g_ext_epoch{0u};
 
 bool parse_env_bool(const char* name, bool def_val) noexcept {
@@ -1109,6 +1110,7 @@ void muse_nope_crystal_begin_session(std::uint32_t record_q_slot, std::uint32_t 
     g_ext_ctrl.record_q_slot = record_q_slot;
     g_ext_ctrl.w_obs = std::clamp<std::uint32_t>(w_obs, 8u, 128u);
     g_ext_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    g_ext_needs_direct.store(true, std::memory_order_release);
     g_ext_active.store(true, std::memory_order_release);
 }
 
@@ -1127,17 +1129,24 @@ void muse_nope_crystal_arm_slot(
     g_ext_ctrl.arm_keep_ratio = std::clamp(keep_ratio, 0.02f, 0.80f);
     g_ext_ctrl.arm_w_keep = std::max<std::uint32_t>(16u, w_keep);
     g_ext_ctrl.arm_mass_bias_scale = std::clamp(mass_bias_scale, 0.0f, 2.0f);
+    g_ext_needs_direct.store(true, std::memory_order_release);
 }
 
 void muse_nope_crystal_end_session() noexcept {
     std::lock_guard<std::mutex> lk(g_ext_mu);
     g_ext_ctrl.session_active = false;
     g_ext_ctrl.pending_arm = false;
+    g_ext_needs_direct.store(false, std::memory_order_release);
     g_ext_active.store(false, std::memory_order_release);
 }
 
 bool muse_nope_crystal_any_active() noexcept {
     return g_ext_active.load(std::memory_order_acquire) ||
+           read_nope_crystal_config_from_env().enabled;
+}
+
+bool muse_nope_crystal_needs_direct_forward() noexcept {
+    return g_ext_needs_direct.load(std::memory_order_acquire) ||
            read_nope_crystal_config_from_env().enabled;
 }
 
@@ -1825,6 +1834,9 @@ void MuseNopeCrystalSpikeState::finish_step(
             g_ext_ctrl.last_kept_mass_ratio = avg_mass;
             g_ext_ctrl.last_dropped_count = tr.dropped_count;
             g_ext_ctrl.last_swa_floor = tr.swa_floor_pos;
+            if (!g_ext_ctrl.pending_arm) {
+                g_ext_needs_direct.store(false, std::memory_order_release);
+            }
         }
         if (cfg.log_events || g_ext_active.load(std::memory_order_acquire)) {
             std::fprintf(
@@ -1837,6 +1849,24 @@ void MuseNopeCrystalSpikeState::finish_step(
             std::fflush(stderr);
         }
     }
+}
+
+MuseNopeCrystalMcuView MuseNopeCrystalSpikeState::mcu_view() const noexcept {
+    MuseNopeCrystalMcuView v{};
+    if (!g_ext_active.load(std::memory_order_acquire)) return v;
+    if (g_ext_epoch.load(std::memory_order_acquire) != session_epoch_seen_) return v;
+    for (std::size_t sl = 0u; sl < slots_.size(); ++sl) {
+        const SlotTrack& tr = slots_[sl];
+        if (!tr.compacted) continue;
+        v.slot = static_cast<std::uint32_t>(sl);
+        v.global_drop = tr.dropped_count;
+        v.swa_floor = tr.swa_floor_pos;
+        v.mass_bias = tr.mass_bias;
+        v.mass_k = d_mass_k_all_;
+        v.mass_v = d_mass_v_all_;
+        break;
+    }
+    return v;
 }
 
 Status MuseNopeCrystalSpikeState::shutdown() noexcept {
