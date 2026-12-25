@@ -102,7 +102,8 @@ class PrefixKVStore {
         std::span<const uint32_t> tokens,
         uint32_t position,
         uint64_t payload,
-        hipStream_t stream);
+        hipStream_t stream,
+        bool prompt_end = false);
 
     Status restore_pages(
         const PrefixKVHit& hit,
@@ -112,7 +113,8 @@ class PrefixKVStore {
     Result<uint64_t> payload_for(uint64_t entry_id) const;
     Result<uint32_t> position_for(uint64_t entry_id) const;
     Result<uint64_t> evict_lru();
-    Result<uint64_t> evict_for_save(std::span<const uint32_t> tokens, uint32_t position);
+    Result<uint64_t> evict_for_save(std::span<const uint32_t> tokens, uint32_t position,
+                                    bool prompt_end = false);
     Result<uint64_t> lru_entry_id() const;
     std::vector<uint64_t> lru_entry_ids() const;
     PrefixCachePolicy policy() const noexcept { return config_.policy; }
@@ -150,6 +152,9 @@ class PrefixKVStore {
         uint64_t payload = 0;
         uint64_t last_used = 0;
         uint64_t hits = 0;
+        // End of the chain's latest prompt. A client that sends the answer back without its
+        // reasoning leaves the chain here, so it is kept like the tip.
+        bool prompt_end = false;
         std::vector<PageId> pages;
     };
 
@@ -207,7 +212,7 @@ class PrefixKVStore {
                         uint32_t position, SavePlan& plan, hipStream_t stream);
     Status fill_pages(SavePlan& plan, PrefixSequenceSet& seqs);
     void register_entry(SavePlan& plan, std::span<const uint32_t> tokens,
-                        uint64_t payload);
+                        uint64_t payload, bool prompt_end);
 
     bool evict_one_leaf(std::span<const uint8_t> eligible);
 

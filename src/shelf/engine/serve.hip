@@ -905,7 +905,8 @@ struct ServeController::Impl {
             tokens[i] = static_cast<uint32_t>(req.input_tokens[i]);
         const uint64_t saves_before = cache->stats().saves;
         const shelf::Status saved = cache->save_input_boundary(
-            *req.sequence, tokens, position, stream, nullptr);
+            *req.sequence, tokens, position, stream, nullptr,
+            position + req.page_tokens >= req.input_tokens.size());
         if (!saved.ok()) {
             if (false) {
                 std::fprintf(stderr, "PFXDBG mtp save %u: %s\n", position,
