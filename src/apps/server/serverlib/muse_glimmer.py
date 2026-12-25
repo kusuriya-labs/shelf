@@ -27,6 +27,12 @@ EOT_TOKEN_ID = 200008
 IMAGE_TOKEN_ID = 200092
 VIDEO_TOKEN_ID = 200091
 STOP_TOKEN_IDS = (EOS_TOKEN_ID, EOT_TOKEN_ID)
+CONTROL_TOKEN_IDS = range(200000, 202048)
+_CONTROL = (r"<\|(?:begin_of_text|end_of_text|eom|eot|start|message|finetune_right_pad|image_start|image_end|vid_start"
+            r"|vid_end|vid_frame_separator|image|video|patch|reserved_special_token_\d+)\|>")
+_CONTROL_RE = re.compile(f"({_CONTROL})")
+_WRITTEN_CONTROL_RE = re.compile(f"(?<=<)(?={_CONTROL[1:]})")
+_PLAIN = "\ue000"  # stands between "<" and "|" that the model wrote as text, so that no marker matches them
 
 
 class ToolParseError(RuntimeError):
@@ -134,13 +140,49 @@ def encode_text(processor: Any, text: str) -> list[int]:
     return _flatten_ids(_tokenizer(processor).encode(text, add_special_tokens=False))
 
 
+def _strings(value: Any) -> Iterable[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _strings(key)
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def _mark(value: Any, mark: str) -> Any:
+    if isinstance(value, str):
+        return value.replace("<", "<" + mark)
+    if isinstance(value, dict):
+        return {_mark(key, mark): _mark(item, mark) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mark(item, mark) for item in value]
+    return value
+
+
+def _encode_rendered(processor: Any, rendered: str, mark: str) -> list[int]:
+    """Only the template's own control tokens become control tokens. One that a client wrote out is text: it is encoded in
+    two pieces, cut after its "<"."""
+    ids = []
+    for index, piece in enumerate(_CONTROL_RE.split(rendered)):
+        if index % 2:
+            ids += encode_text(processor, piece)
+            continue
+        for text in _WRITTEN_CONTROL_RE.split(piece.replace(mark, "")):
+            if text:
+                ids += encode_text(processor, text)
+    return ids
+
+
 def prompt_ids(processor: Any, messages: list[dict], tools: list[dict] | None = None,
                enable_thinking: bool = True, reasoning_effort: str | None = DEFAULT_REASONING_EFFORT,
                preserve_thinking: bool = True, template_kwargs: dict[str, Any] | None = None,
                *, add_generation_prompt: bool = True) -> list[int]:
     if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORT_MAP:
         raise ValueError(f"Unsupported reasoning_effort: {reasoning_effort}")
-    kwargs: dict[str, Any] = {"tokenize": True, "add_generation_prompt": add_generation_prompt}
+    kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": add_generation_prompt}
     if reasoning_effort is not None:
         kwargs["reasoning_effort"] = reasoning_effort
     if template_kwargs:
@@ -156,7 +198,20 @@ def prompt_ids(processor: Any, messages: list[dict], tools: list[dict] | None = 
         renderer = getattr(_tokenizer(processor), "apply_chat_template", None)
     if not callable(renderer):
         raise TypeError("MuseGlimmer processor has no apply_chat_template method")
-    return _flatten_ids(renderer(messages, **kwargs))
+    # The template breaks every "<|", "<image>" and "<video>" in client text with a space, so that a file with such text
+    # reaches the model changed. A mark behind each "<" of the client keeps the template from doing so.
+    client = [messages, kwargs.get("tools"), kwargs.get("response_format")]
+    number = 0
+    while any(f"@{number}@" in text for text in _strings(client)):
+        number += 1
+    mark = f"@{number}@"
+    for key in ("tools", "response_format"):
+        if kwargs.get(key) is not None:
+            kwargs[key] = _mark(kwargs[key], mark)
+    rendered = renderer(_mark(messages, mark), **kwargs)
+    if not isinstance(rendered, str):
+        return _flatten_ids(rendered)
+    return _encode_rendered(processor, rendered, mark)
 
 
 def iter_function_tools(tools: Iterable[dict] | None) -> list[tuple[str, dict]]:
@@ -310,6 +365,7 @@ class MuseGlimmerParser:
         self._saw_channel = False
         self._token_bytes = _build_token_byte_decoder(processor)
         self._utf8 = codecs.getincrementaldecoder("utf-8")("replace")
+        self._last = ""
         if prefix:
             self._feed_text(prefix, emit=False)
 
@@ -416,6 +472,7 @@ class MuseGlimmerParser:
         return True
 
     def _consume_body(self, text: str, events: list, emit: bool) -> None:
+        text = text.replace(_PLAIN, "")
         if not text:
             return
         if self.channel == "tool":
@@ -520,6 +577,14 @@ class MuseGlimmerParser:
             body = body.split(marker, 1)[0]
         return bool(body) and body not in markers
 
+    def _written(self, text: str) -> str:
+        """Text of tokens that are not control tokens: a marker spelled out in it is content."""
+        if not text:
+            return text
+        marked = re.sub(r"(?<=<)\|", _PLAIN + "|", self._last + text)[len(self._last):]
+        self._last = text[-1]
+        return marked
+
     def feed_ids(self, token_ids: Iterable[int]) -> list[dict]:
         if self.finalized:
             raise RuntimeError("MuseGlimmer parser already finalized")
@@ -534,9 +599,10 @@ class MuseGlimmerParser:
                 if is_special:
                     flushed = self._utf8.decode(b"", final=True)
                     self._utf8.reset()
-                    text = flushed + payload.decode("utf-8", "replace")
+                    text = self._written(flushed) + payload.decode("utf-8", "replace")
+                    self._last = ""
                 else:
-                    text = self._utf8.decode(payload, final=False)
+                    text = self._written(self._utf8.decode(payload, final=False))
                 events.extend(self._feed_text(text))
                 if (
                     self.enable_thinking
@@ -553,6 +619,10 @@ class MuseGlimmerParser:
                     self.reasoning_tokens += 1
             else:
                 text = self._decode_token(token)
+                if token in CONTROL_TOKEN_IDS:
+                    self._last = ""
+                else:
+                    text = self._written(text)
                 events.extend(self._feed_text(text))
                 if self._token_is_reasoning(previous, text):
                     self.reasoning_tokens += 1
