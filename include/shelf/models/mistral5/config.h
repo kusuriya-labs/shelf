@@ -103,7 +103,7 @@ struct ResolvedKvCacheFormat {
 
 inline constexpr std::uint32_t kDcpPageSize = 16u;
 inline constexpr std::uint32_t kMistral5MaxMtpDepth = 3u;
-inline constexpr std::uint32_t kGdpSnapshotSlots = 4u;
+inline constexpr std::uint32_t kGdpSnapshotSlots = 8u;
 inline constexpr std::uint32_t kMaxTpRanks = 4u;
 inline constexpr std::uint32_t kMistral5MaxSeqLenCap = 8388608u;
 

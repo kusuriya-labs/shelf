@@ -18,6 +18,7 @@ struct SpecDynKPolicy {
     float min_acc_ema_for_any_k = 0.08f;
     std::uint32_t min_rounds_for_k_scale = 4u;
     std::uint32_t min_rounds_for_k0_fallback = 8u;
+    std::uint32_t k0_probe_interval = 0u;
     SpecBudgetPolicy budget_policy = SpecBudgetPolicy::Auto;
 };
 

@@ -69,8 +69,13 @@ inline __m256 half8(const uint16_t* p) {
     return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
 }
 
+inline unsigned effective_rate_x2(const Matrix& m) {
+    return m.rate_x2 ? m.rate_x2 : 2u * m.bits;
+}
+
 Matrix select(Matrix m, unsigned expert) {
-    m.tiles += size_t(expert) * m.n * m.k * m.bits / 16;
+    const unsigned r = effective_rate_x2(m);
+    m.tiles += size_t(expert) * m.n * m.k * r / 32;
     m.suh += size_t(expert) * m.k;
     m.svh += size_t(expert) * m.n;
     return m;
@@ -115,10 +120,23 @@ struct Activation {
     }
 };
 
-template <int bits, int half> inline __m256i words(const uint32_t* tile) {
-    if constexpr (bits == 4)
+template <int rate_x2, int half> inline __m256i words(const uint32_t* tile) {
+    if constexpr (rate_x2 == 8)
         return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tile + half * 8));
-    else {
+    else if constexpr (rate_x2 == 7) {
+        constexpr int base = half * 7;
+        __m256i lo = _mm256_i32gather_epi32(
+            reinterpret_cast<const int*>(tile),
+            _mm256_setr_epi32(base, base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6), 4);
+        __m256i hi = _mm256_i32gather_epi32(
+            reinterpret_cast<const int*>(tile),
+            _mm256_setr_epi32(base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 6), 4);
+        return _mm256_and_si256(
+            _mm256_or_si256(
+                _mm256_sllv_epi32(lo, _mm256_setr_epi32(32, 24, 20, 16, 12, 8, 4, 32)),
+                _mm256_srlv_epi32(hi, _mm256_setr_epi32(4, 8, 12, 16, 20, 24, 28, 0))),
+            _mm256_set1_epi32(0x0fffffff));
+    } else {
         constexpr int base = half * 6;
         __m256i lo = _mm256_i32gather_epi32(
             reinterpret_cast<const int*>(tile),
@@ -136,9 +154,9 @@ template <int bits, int half> inline __m256i words(const uint32_t* tile) {
     }
 }
 
-template <int bits, int index> inline __m256i decode(__m256i prev, __m256i cur) {
-    constexpr int shift = (index + 1) * bits;
-    auto state = _mm256_srli_epi32(cur, 8 * bits - shift);
+template <int rate_x2, int index> inline __m256i decode(__m256i prev, __m256i cur) {
+    constexpr int shift = ((index + 1) * rate_x2) / 2;
+    auto state = _mm256_srli_epi32(cur, 4 * rate_x2 - shift);
     if constexpr (shift < 16)
         state = _mm256_or_si256(state, _mm256_slli_epi32(prev, shift));
     auto prod = _mm256_mullo_epi32(_mm256_and_si256(state, _mm256_set1_epi32(65535)),
@@ -183,9 +201,9 @@ inline void dot_half(const uint32_t* tile, unsigned k, const Activation* x, int 
             acc[row][half % 2], dot4(a0, q0, a1, q1, x[row].packed.data() + k / 4 + half / 2 * 2));
 }
 
-template <int bits>
+template <int rate_x2>
 inline void prefetch_weights(const uint32_t* tile, const uint32_t* end) {
-    constexpr unsigned words = 128 / 16 * 8 * bits;
+    constexpr unsigned words = 128 / 16 * 4 * rate_x2;
     if (size_t(end - tile) < kPrefetchBytes / 4 + words) return;
     const auto* ahead = reinterpret_cast<const char*>(tile + kPrefetchBytes / 4);
     for (unsigned offset = 0; offset < words * 4; offset += 64)
@@ -208,11 +226,11 @@ void finish_projection(Matrix m, unsigned rows, float* out, unsigned n, float* y
 }
 
 // 1 タスク = 1 エキスパート × 出力 128 列。16 列タイル（4bit で 20 KiB）を L1 に置いたまま全行グループへ再利用する。
-template <int bits, bool single>
+template <int rate_x2, bool single>
 void project_block(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y, bool hy4) {
-    const auto* end = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(m.n) * m.k * bits / 32;
+    const auto* end = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(m.n) * m.k * rate_x2 / 64;
     for (unsigned nt = n / 16; nt < (n + 128) / 16; ++nt) {
-        const auto* base = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(nt) * (m.k / 16) * 8 * bits;
+        const auto* base = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(nt) * (m.k / 16) * 4 * rate_x2;
         for (unsigned r0 = 0; r0 < rows; r0 += kRowGroup) {
             const unsigned rr = std::min(kRowGroup, rows - r0);
             const Activation* xr = x + r0;
@@ -220,13 +238,13 @@ void project_block(Matrix m, const Activation* x, unsigned rows, float* out, uns
             const auto* tile = base;
             for (unsigned k = 0; k < m.k; k += 128) {
                 // 4 KiB ページ境界でハードウェアプリフェッチが止まるため、4 KiB 先の重みを明示的に先読みする。
-                if (r0 == 0) prefetch_weights<bits>(tile, end);
+                if (r0 == 0) prefetch_weights<rate_x2>(tile, end);
                 __m256i acc[8][2]{};
-                for (unsigned j = 0; j < 128; j += 16, tile += 8 * bits) {
-                    dot_half<bits, 0, single>(tile, k + j, xr, rr, acc);
-                    dot_half<bits, 1, single>(tile, k + j, xr, rr, acc);
-                    dot_half<bits, 2, single>(tile, k + j, xr, rr, acc);
-                    dot_half<bits, 3, single>(tile, k + j, xr, rr, acc);
+                for (unsigned j = 0; j < 128; j += 16, tile += 4 * rate_x2) {
+                    dot_half<rate_x2, 0, single>(tile, k + j, xr, rr, acc);
+                    dot_half<rate_x2, 1, single>(tile, k + j, xr, rr, acc);
+                    dot_half<rate_x2, 2, single>(tile, k + j, xr, rr, acc);
+                    dot_half<rate_x2, 3, single>(tile, k + j, xr, rr, acc);
                 }
                 for (unsigned r = 0; r < (single ? 1 : rr); ++r)
                     for (int h = 0; h < 2; ++h)
@@ -242,22 +260,22 @@ void project_block(Matrix m, const Activation* x, unsigned rows, float* out, uns
 }
 
 // 9 行以上のバッチは 16 列 × 128 K の重みを 1 回だけ復号して L1 に置き、全行グループで再利用する。
-template <int bits>
+template <int rate_x2>
 void project_wide(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y, bool hy4) {
     __m256i q[8][4][2], a[8][4][2];
-    const auto* end = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(m.n) * m.k * bits / 32;
+    const auto* end = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(m.n) * m.k * rate_x2 / 64;
     for (unsigned nt = n / 16; nt < (n + 128) / 16; ++nt) {
-        const auto* tile = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(nt) * (m.k / 16) * 8 * bits;
+        const auto* tile = reinterpret_cast<const uint32_t*>(m.tiles) + size_t(nt) * (m.k / 16) * 4 * rate_x2;
         for (unsigned r = 0; r < rows; ++r)
             for (int h = 0; h < 16; h += 8)
                 _mm256_storeu_ps(y + size_t(r) * 128 + nt * 16 - n + h, _mm256_setzero_ps());
         for (unsigned k = 0; k < m.k; k += 128) {
-            prefetch_weights<bits>(tile, end);
-            for (int j = 0; j < 8; ++j, tile += 8 * bits) {
-                weights_half<bits, 0>(tile, q[j][0][0], q[j][0][1]);
-                weights_half<bits, 1>(tile, q[j][1][0], q[j][1][1]);
-                weights_half<bits, 2>(tile, q[j][2][0], q[j][2][1]);
-                weights_half<bits, 3>(tile, q[j][3][0], q[j][3][1]);
+            prefetch_weights<rate_x2>(tile, end);
+            for (int j = 0; j < 8; ++j, tile += 4 * rate_x2) {
+                weights_half<rate_x2, 0>(tile, q[j][0][0], q[j][0][1]);
+                weights_half<rate_x2, 1>(tile, q[j][1][0], q[j][1][1]);
+                weights_half<rate_x2, 2>(tile, q[j][2][0], q[j][2][1]);
+                weights_half<rate_x2, 3>(tile, q[j][3][0], q[j][3][1]);
                 for (int h = 0; h < 4; ++h)
                     for (int i = 0; i < 2; ++i)
                         a[j][h][i] = _mm256_abs_epi8(q[j][h][i]);
@@ -286,20 +304,28 @@ void project_wide(Matrix m, const Activation* x, unsigned rows, float* out, unsi
 }
 
 void project(Matrix m, const Activation* x, unsigned rows, float* out, unsigned n, float* y, bool hy4) {
-    if (m.bits == 4) {
+    const unsigned r = effective_rate_x2(m);
+    if (r == 8) {
         if (rows == 1)
-            project_block<4, true>(m, x, rows, out, n, y, hy4);
+            project_block<8, true>(m, x, rows, out, n, y, hy4);
         else if (rows <= kRowGroup)
-            project_block<4, false>(m, x, rows, out, n, y, hy4);
+            project_block<8, false>(m, x, rows, out, n, y, hy4);
         else
-            project_wide<4>(m, x, rows, out, n, y, hy4);
+            project_wide<8>(m, x, rows, out, n, y, hy4);
+    } else if (r == 7) {
+        if (rows == 1)
+            project_block<7, true>(m, x, rows, out, n, y, hy4);
+        else if (rows <= kRowGroup)
+            project_block<7, false>(m, x, rows, out, n, y, hy4);
+        else
+            project_wide<7>(m, x, rows, out, n, y, hy4);
     } else {
         if (rows == 1)
-            project_block<3, true>(m, x, rows, out, n, y, hy4);
+            project_block<6, true>(m, x, rows, out, n, y, hy4);
         else if (rows <= kRowGroup)
-            project_block<3, false>(m, x, rows, out, n, y, hy4);
+            project_block<6, false>(m, x, rows, out, n, y, hy4);
         else
-            project_wide<3>(m, x, rows, out, n, y, hy4);
+            project_wide<6>(m, x, rows, out, n, y, hy4);
     }
 }
 
@@ -345,6 +371,8 @@ struct Engine::Impl {
     uint16_t* weighted_picks = nullptr;
     unsigned top_k = 0;
     float swiglu_limit = 0.f;
+    bool two_matrix = false;
+    float clamp_scale = 0.f;
     unsigned count = 0, tokens = 0, h = 0, f = 0, hb = 0, fb = 0;
     unsigned end_prep = 0, end_gate_up = 0, end_swiglu = 0, end_down = 0, end_reduce = 0, reduce_units = 0;
     std::vector<Batch> batches;
@@ -443,35 +471,50 @@ struct Engine::Impl {
                                                   _mm256_cvtepu16_epi32(_mm_loadu_si128(
                                                       reinterpret_cast<const __m128i*>(src + j))),
                                                   16)));
-                x_gate[i].prepare(b.expert.gate, row, swiglu_limit > 0.f);
-                x_up[i].prepare(b.expert.up, row, swiglu_limit > 0.f);
+                x_gate[i].prepare(b.expert.gate, row, !two_matrix && swiglu_limit > 0.f);
+                if (!two_matrix)
+                    x_up[i].prepare(b.expert.up, row, swiglu_limit > 0.f);
                 prepared[route_batch[i]].fetch_add(1, std::memory_order_release);
             } else if (t < end_gate_up) {
-                const unsigned j = t - end_prep, bi = j / (2 * fb), r = j % (2 * fb);
+                const unsigned j = t - end_prep;
+                const unsigned stride = two_matrix ? fb : 2 * fb;
+                const unsigned bi = j / stride, r = j % stride;
                 const auto& b = batches[bi];
                 wait_for(prepared[bi], b.count);
-                const bool is_gate = r < fb;
+                const bool is_gate = two_matrix || r < fb;
                 project(is_gate ? b.expert.gate : b.expert.up, (is_gate ? x_gate : x_up).data() + b.begin,
                         b.count, (is_gate ? gate : up).data() + size_t(b.begin) * f, r % fb * 128,
-                        scratch[worker].data(), swiglu_limit > 0.f);
+                        scratch[worker].data(), !two_matrix && swiglu_limit > 0.f);
                 projected[bi].fetch_add(1, std::memory_order_release);
             } else if (t < end_swiglu) {
                 const unsigned i = t - end_gate_up, bi = route_batch[i];
-                wait_for(projected[bi], 2 * fb);
+                wait_for(projected[bi], two_matrix ? fb : 2 * fb);
                 float* row = scratch[worker].data();
                 const float* g = gate.data() + size_t(i) * f;
-                const float* u = up.data() + size_t(i) * f;
-                if (swiglu_limit > 0.f) {
+                if (two_matrix) {
+                    const float inv_clamp = 1.f / clamp_scale;
                     for (unsigned j = 0; j < f; ++j) {
-                        const float gc = std::min(bf16(g[j]), swiglu_limit);
-                        const float uc = std::clamp(bf16(u[j]), -swiglu_limit, swiglu_limit);
-                        row[j] = bf16(bf16(gc / (1.f + std::exp(-gc))) * uc);
+                        if (g[j] > 0.f) {
+                            const float c = clamp_scale * std::tanh(g[j] * inv_clamp);
+                            row[j] = bf16(c * c);
+                        } else {
+                            row[j] = 0.f;
+                        }
                     }
                 } else {
-                    for (unsigned j = 0; j < f; ++j)
-                        row[j] = bf16((g[j] / (1.f + std::exp(-g[j]))) * u[j]);
+                    const float* u = up.data() + size_t(i) * f;
+                    if (swiglu_limit > 0.f) {
+                        for (unsigned j = 0; j < f; ++j) {
+                            const float gc = std::min(bf16(g[j]), swiglu_limit);
+                            const float uc = std::clamp(bf16(u[j]), -swiglu_limit, swiglu_limit);
+                            row[j] = bf16(bf16(gc / (1.f + std::exp(-gc))) * uc);
+                        }
+                    } else {
+                        for (unsigned j = 0; j < f; ++j)
+                            row[j] = bf16((g[j] / (1.f + std::exp(-g[j]))) * u[j]);
+                    }
                 }
-                x_down[i].prepare(batches[bi].expert.down, row, swiglu_limit > 0.f);
+                x_down[i].prepare(batches[bi].expert.down, row, !two_matrix && swiglu_limit > 0.f);
                 activated[bi].fetch_add(1, std::memory_order_release);
             } else if (t < end_down) {
                 const unsigned j = t - end_swiglu, bi = j / hb;
@@ -527,7 +570,8 @@ Status Engine::run(const Expert& planes, unsigned expert_count, const Route* rou
     auto& w = *impl_;
     unsigned h = planes.gate.k, f = planes.gate.n;
     const auto valid = [](const Matrix& m) {
-        return m.tiles && m.suh && m.svh && (m.bits == 3 || m.bits == 4) && m.k && m.n && !(m.k % 128) &&
+        const unsigned r = effective_rate_x2(m);
+        return m.tiles && m.suh && m.svh && (r == 6 || r == 7 || r == 8) && m.k && m.n && !(m.k % 128) &&
                !(m.n % 128);
     };
     if (!valid(planes.gate) || !valid(planes.up) || !valid(planes.down) || !input || !output ||
@@ -590,6 +634,8 @@ Status Engine::run(const Expert& planes, unsigned expert_count, const Route* rou
     w.weighted_picks = weighted_picks;
     w.top_k = top_k;
     w.swiglu_limit = swiglu_limit;
+    w.two_matrix = false;
+    w.clamp_scale = 0.f;
     w.count = count;
     w.tokens = tokens;
     w.h = h;
@@ -604,6 +650,90 @@ Status Engine::run(const Expert& planes, unsigned expert_count, const Route* rou
     w.end_down = w.end_swiglu + batches * w.hb;
     w.end_reduce = w.end_down + std::min(w.reduce_units, 4 * w.active);
     // ワーカーの依存待ちに入る前に割り当てを完了し、確保失敗を呼び出し側へ返せるようにする。
+    size_t workspace = std::max(h, f);
+    for (const auto& batch : w.batches)
+        workspace = std::max(workspace, size_t(batch.count) * 128);
+    for (unsigned i = 0; i < w.active; ++i)
+        if (w.scratch[i].size() < workspace) w.scratch[i].resize(workspace);
+    w.dispatch();
+    return Status::make_ok();
+}
+
+Status Engine::run_two_matrix(const Matrix& w1, const Matrix& w2, unsigned expert_count, const Route* routes,
+                              unsigned count, const uint16_t* input, unsigned tokens, float* output,
+                              float clamp_scale, uint16_t* weighted_picks, unsigned top_k) {
+    auto& w = *impl_;
+    unsigned h = w1.k, f = w1.n;
+    const auto valid = [](const Matrix& m) {
+        const unsigned r = effective_rate_x2(m);
+        return m.tiles && m.suh && m.svh && (r == 6 || r == 7 || r == 8) && m.k && m.n && !(m.k % 128) &&
+               !(m.n % 128);
+    };
+    if (!valid(w1) || !valid(w2) || !input || !output || (count && !routes) || w2.k != f || w2.n != h ||
+        !(clamp_scale > 0.f))
+        return Status::invalid_argument("CPU MoE 2-matrix geometry or buffer", __FILE__, __LINE__);
+    for (unsigned i = 0; i < count; ++i)
+        if (routes[i].expert >= expert_count || routes[i].token >= tokens || (weighted_picks && routes[i].pick >= top_k) ||
+            (i && routes[i].expert < routes[i - 1].expert))
+            return Status::out_of_range("CPU MoE route", __FILE__, __LINE__);
+    if (!count) {
+        std::fill_n(output, size_t(tokens) * h, 0.f);
+        return Status::make_ok();
+    }
+    w.batches.clear();
+    w.route_batch.resize(count);
+    for (unsigned i = 0; i < count;) {
+        unsigned end = i + 1;
+        while (end < count && routes[end].expert == routes[i].expert)
+            ++end;
+        const auto e = routes[i].expert;
+        for (unsigned j = i; j < end; ++j)
+            w.route_batch[j] = w.batches.size();
+        w.batches.push_back({i, end - i, {select(w1, e), Matrix{}, select(w2, e)}});
+        i = end;
+    }
+    w.token_begin.assign(tokens + 1, 0);
+    for (unsigned i = 0; i < count; ++i)
+        ++w.token_begin[routes[i].token + 1];
+    for (unsigned t = 0; t < tokens; ++t)
+        w.token_begin[t + 1] += w.token_begin[t];
+    w.token_routes.resize(count);
+    w.cursor.assign(w.token_begin.begin(), w.token_begin.end() - 1);
+    for (unsigned i = 0; i < count; ++i)
+        w.token_routes[w.cursor[routes[i].token]++] = i;
+    if (w.x_gate.size() < count) w.x_gate.resize(count);
+    if (w.x_down.size() < count) w.x_down.resize(count);
+    for (unsigned i = 0; i < count; ++i) {
+        w.x_gate[i].resize(h);
+        w.x_down[i].resize(f);
+    }
+    if (w.gate.size() < size_t(count) * f) w.gate.resize(size_t(count) * f);
+    if (w.down.size() < size_t(count) * h) w.down.resize(size_t(count) * h);
+    const unsigned batches = w.batches.size();
+    w.prepared.reset(batches);
+    w.projected.reset(batches);
+    w.activated.reset(batches);
+    w.routes = routes;
+    w.input = input;
+    w.output = output;
+    w.weighted_picks = weighted_picks;
+    w.top_k = top_k;
+    w.swiglu_limit = 0.f;
+    w.two_matrix = true;
+    w.clamp_scale = clamp_scale;
+    w.count = count;
+    w.tokens = tokens;
+    w.h = h;
+    w.f = f;
+    w.hb = h / 128;
+    w.fb = f / 128;
+    w.active = count <= kDecodeRoutes ? std::min(w.threads, kDecodeThreads) : w.threads;
+    w.reduce_units = tokens * w.hb;
+    w.end_prep = count;
+    w.end_gate_up = w.end_prep + batches * w.fb;
+    w.end_swiglu = w.end_gate_up + count;
+    w.end_down = w.end_swiglu + batches * w.hb;
+    w.end_reduce = w.end_down + std::min(w.reduce_units, 4 * w.active);
     size_t workspace = std::max(h, f);
     for (const auto& batch : w.batches)
         workspace = std::max(workspace, size_t(batch.count) * 128);

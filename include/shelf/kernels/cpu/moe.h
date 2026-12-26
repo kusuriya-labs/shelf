@@ -13,6 +13,7 @@ struct Matrix {
     unsigned n;
     unsigned k;
     unsigned bits;
+    unsigned rate_x2 = 0;
 };
 
 struct Expert {
@@ -37,6 +38,9 @@ class Engine {
     Status run(const Expert& planes, unsigned expert_count, const Route* routes, unsigned count,
                const std::uint16_t* input, unsigned tokens, float* output, float swiglu_limit = 0.f,
                std::uint16_t* weighted_picks = nullptr, unsigned top_k = 0);
+    Status run_two_matrix(const Matrix& w1, const Matrix& w2, unsigned expert_count, const Route* routes,
+                          unsigned count, const std::uint16_t* input, unsigned tokens, float* output,
+                          float clamp_scale = 16.f, std::uint16_t* weighted_picks = nullptr, unsigned top_k = 0);
 
   private:
     struct Impl;

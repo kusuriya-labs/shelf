@@ -152,7 +152,23 @@ Result<unsigned> CpuMoe::job(const cpu_moe::Expert& planes, unsigned host_slots,
             return i;
     if (count == max_jobs)
         return Status::invalid_state("CPU MoE job table is full", __FILE__, __LINE__);
-    jobs_[count] = {planes, host_slots, swiglu_limit};
+    jobs_[count] = {planes, host_slots, swiglu_limit, false, 0.f};
+    job_count_.store(count + 1, std::memory_order_release);
+    return count;
+}
+
+Result<unsigned> CpuMoe::job_two_matrix(const cpu_moe::Matrix& w1, const cpu_moe::Matrix& w2,
+                                        unsigned host_slots, float clamp_scale) {
+    if (w1.k != hidden_ || !host_slots || host_slots > kernel::kMoeRouterMaxExperts ||
+        !w1.tiles || !w2.tiles || !(clamp_scale > 0.f))
+        return Status::invalid_argument("CPU MoE 2-matrix job geometry", __FILE__, __LINE__);
+    const unsigned count = job_count_.load(std::memory_order_acquire);
+    for (unsigned i = 0; i < count; ++i)
+        if (jobs_[i].two_matrix && jobs_[i].planes.gate.tiles == w1.tiles)
+            return i;
+    if (count == max_jobs)
+        return Status::invalid_state("CPU MoE job table is full", __FILE__, __LINE__);
+    jobs_[count] = {{w1, cpu_moe::Matrix{}, w2}, host_slots, 0.f, true, clamp_scale};
     job_count_.store(count + 1, std::memory_order_release);
     return count;
 }
@@ -316,8 +332,12 @@ Status CpuMoe::serve(uint32_t ticket) {
         routes = &cpu_routes_;
     }
     store(bell_->split, ticket);
-    auto st = engine_.run(j.planes, j.host_slots, routes->data(), routes->size(), input_, tokens, output_,
-                          j.swiglu_limit, weighted_picks_, top_k);
+    auto st = j.two_matrix
+                  ? engine_.run_two_matrix(j.planes.gate, j.planes.down, j.host_slots, routes->data(),
+                                           routes->size(), input_, tokens, output_, j.clamp_scale,
+                                           weighted_picks_, top_k)
+                  : engine_.run(j.planes, j.host_slots, routes->data(), routes->size(), input_, tokens,
+                                output_, j.swiglu_limit, weighted_picks_, top_k);
     if (profile_ && st.ok()) {
         ++calls_;
         cold_routes_ += routes->size();
