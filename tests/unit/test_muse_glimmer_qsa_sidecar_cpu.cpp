@@ -67,6 +67,21 @@ int main() {
     if (shelf::muse_glimmer::muse_qsa_effective_fallback_mass_th(1.0f, 130000u, 512u) != 1.0f) {
         return fail("th=1 must remain 1");
     }
+    if (shelf::muse_glimmer::kMuseQsaMinSparsePrefillTokens != 65536u) {
+        return fail("min sparse prefill tokens must be 65536");
+    }
+    if (shelf::muse_glimmer::muse_qsa_prefill_chunk_topk(512u) != 2048u ||
+        shelf::muse_glimmer::muse_qsa_prefill_tile_topk(512u) != 1024u) {
+        return fail("prefill chunk/tile topk default budget failed");
+    }
+    if (shelf::muse_glimmer::muse_qsa_prefill_chunk_topk(128u) != 1024u ||
+        shelf::muse_glimmer::muse_qsa_prefill_tile_topk(128u) != 512u) {
+        return fail("prefill chunk/tile topk floor clamp failed");
+    }
+    if (shelf::muse_glimmer::muse_qsa_prefill_chunk_topk(2048u) != 2048u ||
+        shelf::muse_glimmer::muse_qsa_prefill_tile_topk(2048u) != 1024u) {
+        return fail("prefill chunk/tile topk ceiling clamp failed");
+    }
 
     if (!rt.shutdown().ok()) return fail("shutdown on empty runtime failed");
     std::printf("test_muse_glimmer_qsa_sidecar_cpu: OK\n");

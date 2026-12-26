@@ -22,7 +22,20 @@ inline constexpr std::uint32_t kMuseQsaMaxSelPages = 2048u;
 inline constexpr std::uint32_t kMuseQsaMaxScoreBlocks = 524288u;
 inline constexpr std::uint32_t kMuseQsaMaxCtas = 16u;
 inline constexpr std::uint32_t kMuseQsaPrefillTileRows = 64u;
+inline constexpr std::uint32_t kMuseQsaMinSparsePrefillTokens = 65536u;
 inline constexpr float kMuseQsaFallbackRefRatio = 8.0f;
+
+inline std::uint32_t muse_qsa_prefill_chunk_topk(std::uint32_t budget_blocks) noexcept {
+    const std::uint32_t scaled = budget_blocks * 4u;
+    if (scaled < 1024u) return 1024u;
+    return scaled > 2048u ? 2048u : scaled;
+}
+
+inline std::uint32_t muse_qsa_prefill_tile_topk(std::uint32_t budget_blocks) noexcept {
+    const std::uint32_t scaled = budget_blocks * 2u;
+    if (scaled < 512u) return 512u;
+    return scaled > 1024u ? 1024u : scaled;
+}
 
 inline float muse_qsa_effective_fallback_mass_th(
     float base_th,
@@ -169,6 +182,7 @@ private:
         float* d_pf_chunk_scores = nullptr;
         std::uint32_t* d_pf_chunk_pages = nullptr;
         std::uint32_t* d_pf_active_k = nullptr;
+        std::uint32_t* h_pf_fallback = nullptr;
         std::uint32_t* d_pf_tile_bits = nullptr;
 
         std::int8_t* d_w_q = nullptr;

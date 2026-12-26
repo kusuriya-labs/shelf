@@ -494,6 +494,7 @@ void muse_qsa_prefill_select_chunk_kernel(
     std::uint32_t sink_pages,
     std::uint32_t local_begin_chunk,
     std::uint32_t chunk_topk_pages,
+    float fallback_mass_th,
     float* chunk_scores,
     std::uint32_t* chunk_selected_pages,
     std::uint32_t* d_chunk_active_k) {
@@ -502,11 +503,14 @@ void muse_qsa_prefill_select_chunk_kernel(
     __shared__ std::uint32_t s_cnt[256];
     __shared__ float s_thresh;
     __shared__ std::uint32_t s_strict_cnt;
+    __shared__ std::uint32_t s_fallback;
 
     const std::uint32_t tid = threadIdx.x;
     const std::uint32_t far_pages =
         (local_begin_chunk > sink_pages) ? (local_begin_chunk - sink_pages) : 0u;
     const bool keep_all = (far_pages <= chunk_topk_pages);
+    if (tid == 0u) s_fallback = 0u;
+    __syncthreads();
 
     float lmin = FLT_MAX;
     float lmax = -FLT_MAX;
@@ -530,8 +534,9 @@ void muse_qsa_prefill_select_chunk_kernel(
             }
             __syncthreads();
         }
+        const float max_sc = s_max[0];
         float lo = s_min[0];
-        float hi = s_max[0];
+        float hi = max_sc;
         for (std::uint32_t it = 0u; it < 16u; ++it) {
             const float mid = 0.5f * (lo + hi);
             std::uint32_t c = 0u;
@@ -562,9 +567,75 @@ void muse_qsa_prefill_select_chunk_kernel(
         }
         if (tid == 0u) s_strict_cnt = s_cnt[0];
         __syncthreads();
+
+        if (fallback_mass_th > 0.0f) {
+            if (max_sc <= 1e-6f) {
+                if (tid == 0u) s_fallback = 1u;
+                __syncthreads();
+            } else {
+                constexpr float kInvTauLog2E = 2.8853900817779268f;
+                const float th = s_thresh;
+                float l_tot = 0.0f;
+                float l_sel = 0.0f;
+                std::uint32_t l_eq = 0u;
+                for (std::uint32_t lp = sink_pages + tid; lp < local_begin_chunk; lp += 256u) {
+                    const float sc = chunk_scores[lp];
+                    if (sc > 0.0f) {
+                        const float wp = exp2f((sc - max_sc) * kInvTauLog2E);
+                        l_tot += wp;
+                        if (sc > th) {
+                            l_sel += wp;
+                        } else if (sc == th) {
+                            ++l_eq;
+                        }
+                    }
+                }
+                s_min[tid] = l_tot;
+                s_max[tid] = l_sel;
+                s_cnt[tid] = l_eq;
+                __syncthreads();
+                for (std::uint32_t step = 128u; step > 0u; step >>= 1u) {
+                    if (tid < step) {
+                        s_min[tid] += s_min[tid + step];
+                        s_max[tid] += s_max[tid + step];
+                        s_cnt[tid] += s_cnt[tid + step];
+                    }
+                    __syncthreads();
+                }
+                if (tid == 0u) {
+                    const float tot_prob = s_min[0];
+                    float sel_prob = s_max[0];
+                    if (th > 0.0f && s_cnt[0] > 0u && chunk_topk_pages > s_strict_cnt) {
+                        const std::uint32_t take_eq = min(s_cnt[0], chunk_topk_pages - s_strict_cnt);
+                        sel_prob += static_cast<float>(take_eq) * exp2f((th - max_sc) * kInvTauLog2E);
+                    }
+                    const float mass_ratio = sel_prob / fmaxf(tot_prob, 1e-8f);
+                    float eff_th = fallback_mass_th;
+                    if (eff_th < 1.0f && chunk_topk_pages > 0u) {
+                        const float ratio =
+                            static_cast<float>(far_pages) / static_cast<float>(chunk_topk_pages);
+                        if (ratio > kMuseQsaFallbackRefRatio) {
+                            const float noise_ratio =
+                                ((1.0f - eff_th) / eff_th) *
+                                ((ratio - 1.0f) / (kMuseQsaFallbackRefRatio - 1.0f));
+                            eff_th = 1.0f / (1.0f + noise_ratio);
+                        }
+                    }
+                    if (tot_prob <= 1e-6f || mass_ratio < eff_th) {
+                        s_fallback = 1u;
+                    }
+                }
+                __syncthreads();
+            }
+        }
     }
 
     if (tid == 0u) {
+        d_chunk_active_k[1] = s_fallback;
+        if (s_fallback != 0u) {
+            d_chunk_active_k[0] = 0u;
+            return;
+        }
         std::uint32_t out_k = 0u;
         for (std::uint32_t lp = 0u; lp < sink_pages && lp < total_vis_pages; ++lp) {
             chunk_selected_pages[out_k++] = lp;
@@ -589,7 +660,7 @@ void muse_qsa_prefill_select_chunk_kernel(
         for (std::uint32_t lp = local_begin_chunk; lp < total_vis_pages; ++lp) {
             chunk_selected_pages[out_k++] = lp;
         }
-        *d_chunk_active_k = out_k;
+        d_chunk_active_k[0] = out_k;
     }
 }
 
@@ -863,6 +934,10 @@ void MuseQsaSidecarRuntime::free_device_state_locked(int dev_id, DeviceState& ds
         fph(ds.d_prefill_norm, ds.prefill_norm_host_pinned);
         fp(ds.d_pf_tile_q); fp(ds.d_pf_tile_scores);
         fp(ds.d_pf_chunk_scores); fp(ds.d_pf_chunk_pages); fp(ds.d_pf_active_k); fp(ds.d_pf_tile_bits);
+        if (ds.h_pf_fallback) {
+            (void)hipHostFree(ds.h_pf_fallback);
+            ds.h_pf_fallback = nullptr;
+        }
     }
     ds.k_cache_host_pinned = false;
     ds.prefill_norm_host_pinned = false;
@@ -1047,6 +1122,10 @@ Status MuseQsaSidecarRuntime::ensure_device_ready(
         auto fp = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
         fp(ds.d_pf_tile_q); fp(ds.d_pf_tile_scores); fp(ds.d_pf_chunk_scores);
         fp(ds.d_pf_chunk_pages); fp(ds.d_pf_active_k); fp(ds.d_pf_tile_bits);
+        if (ds.h_pf_fallback) {
+            (void)hipHostFree(ds.h_pf_fallback);
+            ds.h_pf_fallback = nullptr;
+        }
         ds.alloc_pf_tiles = 0u;
         ds.alloc_pf_pages = 0u;
         const std::uint32_t max_words = (req_pages + 31u) / 32u;
@@ -1055,7 +1134,7 @@ Status MuseQsaSidecarRuntime::ensure_device_ready(
             static_cast<std::size_t>(req_tiles) * req_pages * sizeof(float) +
             static_cast<std::size_t>(req_pages) * sizeof(float) +
             static_cast<std::size_t>(req_pages) * sizeof(std::uint32_t) +
-            sizeof(std::uint32_t) +
+            2u * sizeof(std::uint32_t) +
             static_cast<std::size_t>(req_tiles) * max_words * sizeof(std::uint32_t);
         std::size_t free_vram = 0u;
         std::size_t total_vram = 0u;
@@ -1066,13 +1145,19 @@ Status MuseQsaSidecarRuntime::ensure_device_ready(
                 hipMalloc(&ds.d_pf_tile_scores, static_cast<std::size_t>(req_tiles) * req_pages * sizeof(float)) == hipSuccess &&
                 hipMalloc(&ds.d_pf_chunk_scores, static_cast<std::size_t>(req_pages) * sizeof(float)) == hipSuccess &&
                 hipMalloc(&ds.d_pf_chunk_pages, static_cast<std::size_t>(req_pages) * sizeof(std::uint32_t)) == hipSuccess &&
-                hipMalloc(&ds.d_pf_active_k, sizeof(std::uint32_t)) == hipSuccess &&
-                hipMalloc(&ds.d_pf_tile_bits, static_cast<std::size_t>(req_tiles) * max_words * sizeof(std::uint32_t)) == hipSuccess;
+                hipMalloc(&ds.d_pf_active_k, 2u * sizeof(std::uint32_t)) == hipSuccess &&
+                hipMalloc(&ds.d_pf_tile_bits, static_cast<std::size_t>(req_tiles) * max_words * sizeof(std::uint32_t)) == hipSuccess &&
+                hipHostMalloc(reinterpret_cast<void**>(&ds.h_pf_fallback), sizeof(std::uint32_t), hipHostMallocDefault) == hipSuccess;
             if (!aok) {
                 (void)hipGetLastError();
                 fp(ds.d_pf_tile_q); fp(ds.d_pf_tile_scores); fp(ds.d_pf_chunk_scores);
                 fp(ds.d_pf_chunk_pages); fp(ds.d_pf_active_k); fp(ds.d_pf_tile_bits);
+                if (ds.h_pf_fallback) {
+                    (void)hipHostFree(ds.h_pf_fallback);
+                    ds.h_pf_fallback = nullptr;
+                }
             } else {
+                *ds.h_pf_fallback = 0u;
                 ds.alloc_pf_tiles = req_tiles;
                 ds.alloc_pf_pages = req_pages;
             }
@@ -1296,7 +1381,7 @@ Status MuseQsaSidecarRuntime::try_sparse_prefill(
     const std::uint32_t visible_max = ctx.spec.max_visible_tokens;
     const std::uint32_t min_vis =
         (ctx.spec.min_visible_tokens > 0u) ? ctx.spec.min_visible_tokens : 1u;
-    if (visible_max <= std::max(cfg.min_sparse_tokens, 16384u)) return Status::make_ok();
+    if (visible_max <= std::max(cfg.min_sparse_tokens, kMuseQsaMinSparsePrefillTokens)) return Status::make_ok();
 
     const std::uint32_t dtype_raw = ctx.model_state.kv_dtype;
     const bool is_rotg4 = (dtype_raw == static_cast<std::uint32_t>(kernel::KVCacheDType::ROTG4));
@@ -1312,8 +1397,8 @@ Status MuseQsaSidecarRuntime::try_sparse_prefill(
         (chunk_first_page > local_pages) ? (chunk_first_page - local_pages) : 0u;
     const std::uint32_t far_pages =
         (local_begin_chunk > sink_pages) ? (local_begin_chunk - sink_pages) : 0u;
-    const std::uint32_t chunk_topk = std::max<std::uint32_t>(256u, std::min<std::uint32_t>(1024u, cfg.budget_blocks));
-    const std::uint32_t tile_topk = std::max<std::uint32_t>(128u, std::min<std::uint32_t>(512u, cfg.budget_blocks >> 1u));
+    const std::uint32_t chunk_topk = muse_qsa_prefill_chunk_topk(cfg.budget_blocks);
+    const std::uint32_t tile_topk = muse_qsa_prefill_tile_topk(cfg.budget_blocks);
     if (far_pages <= chunk_topk) return Status::make_ok();
 
     const std::uint32_t protected_pages =
@@ -1334,13 +1419,15 @@ Status MuseQsaSidecarRuntime::try_sparse_prefill(
     float* d_cs = nullptr;
     std::uint32_t* d_cp = nullptr;
     std::uint32_t* d_ak = nullptr;
+    std::uint32_t* h_fb = nullptr;
     std::uint32_t* d_tb = nullptr;
     std::uint32_t pf_pages_stride = 0u;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto& ds = devs_[static_cast<std::size_t>(dev_id)];
         if (ds.d_prefill_norm == nullptr || ds.alloc_prefill_rows < ctx.actual_rows ||
-            ds.d_pf_tile_q == nullptr || ds.alloc_pf_tiles < num_tiles ||
+            ds.d_pf_tile_q == nullptr || ds.h_pf_fallback == nullptr ||
+            ds.alloc_pf_tiles < num_tiles ||
             ds.alloc_pf_pages < total_vis_pages) {
             return Status::make_ok();
         }
@@ -1350,6 +1437,7 @@ Status MuseQsaSidecarRuntime::try_sparse_prefill(
         d_cs = ds.d_pf_chunk_scores;
         d_cp = ds.d_pf_chunk_pages;
         d_ak = ds.d_pf_active_k;
+        h_fb = ds.h_pf_fallback;
         d_tb = ds.d_pf_tile_bits;
         pf_pages_stride = ds.alloc_pf_pages;
     }
@@ -1372,7 +1460,23 @@ Status MuseQsaSidecarRuntime::try_sparse_prefill(
 
     muse_qsa_prefill_select_chunk_kernel<<<dim3(1u), dim3(256u), 0u, stream>>>(
         d_ts, pf_pages_stride, num_tiles, total_vis_pages,
-        sink_pages, local_begin_chunk, chunk_topk, d_cs, d_cp, d_ak);
+        sink_pages, local_begin_chunk, chunk_topk, cfg.fallback_mass_th, d_cs, d_cp, d_ak);
+
+    if (cfg.fallback_mass_th > 0.0f) {
+        const hipError_t fb_cp = hipMemcpyAsync(
+            h_fb, d_ak + 1u, sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream);
+        if (fb_cp != hipSuccess) {
+            return Status::hip_error("qsa_sidecar prefill fallback d2h", hipGetErrorString(fb_cp), __FILE__, __LINE__);
+        }
+        const hipError_t fb_sync = hipStreamSynchronize(stream);
+        if (fb_sync != hipSuccess) {
+            return Status::hip_error("qsa_sidecar prefill fallback sync", hipGetErrorString(fb_sync), __FILE__, __LINE__);
+        }
+        if (*h_fb != 0u) {
+            executed = false;
+            return Status::make_ok();
+        }
+    }
 
     muse_qsa_prefill_tile_bits_kernel<<<dim3(num_tiles), dim3(256u), 0u, stream>>>(
         d_ts, pf_pages_stride, ctx.row_positions, ctx.actual_rows,
