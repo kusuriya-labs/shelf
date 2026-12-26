@@ -40,6 +40,7 @@ from .compute_client import (
     ComputeError,
     ComputeInvalidArgument,
     ComputeUnavailableError,
+    new_random_seed,
 )
 from .openai_protocol import (
     DEFAULT_ANSWER_RESERVE_TOKENS,
@@ -1160,6 +1161,12 @@ class ChatService:
                 or request.ignore_eos or request.presence_penalty != 0.0
                 or request.min_p != 0.0):
             return False
+        if request.post_thinking is not None:
+            pt = request.post_thinking
+            if (pt.top_p != request.top_p or pt.top_k != request.top_k
+                    or pt.min_p != request.min_p
+                    or pt.presence_penalty != request.presence_penalty):
+                return False
         fork_step = int(getattr(self, "_kv_fork_step", 2400))
         avail = self._max_seq_len - len(prepared.prompt_ids) - 64
         effective_max_new = min(int(prepared.max_new_tokens), avail)
@@ -1170,7 +1177,12 @@ class ChatService:
     def _build_muse_kv_fork_payload(self, request: ChatRequest, prepared: PreparedChat) -> dict[str, Any]:
         judge_prompt_ids, judge_yes_ids, judge_no_ids = self._get_muse_kv_fork_judge_ids()
         fork_step = int(getattr(self, "_kv_fork_step", 2400))
-        seed = int(request.seed) if request.seed is not None else 42
+        seed = (int(request.seed) if request.seed is not None else new_random_seed()) & 0xFFFFFFFFFFFFFFFF
+        post_thinking_temp = (
+            float(request.post_thinking.temperature)
+            if request.post_thinking is not None
+            else -1.0
+        )
         avail = max(1, self._max_seq_len - len(prepared.prompt_ids) - 64)
         max_new = min(int(prepared.max_new_tokens), avail)
         payload: dict[str, Any] = {
@@ -1188,7 +1200,7 @@ class ChatService:
             "temperature": float(request.temperature),
             "top_p": float(request.top_p),
             "top_k": int(request.top_k),
-            "post_thinking_temperature": 0.0 if float(request.temperature) > 0.0 else -1.0,
+            "post_thinking_temperature": post_thinking_temp,
             "crystal_same_seed": False,
             "seed": seed,
             "repeat_ngram": 32,

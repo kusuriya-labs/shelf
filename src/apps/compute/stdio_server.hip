@@ -1470,7 +1470,18 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 fk.config.post_thinking_temperature =
                     request.value("post_thinking_temperature", -1.0f);
                 fk.config.crystal_same_seed = request.value("crystal_same_seed", false);
-                fk.config.seed = request.value("seed", static_cast<uint64_t>(42u));
+                if (request.contains("seed")) {
+                    const auto& sv = request["seed"];
+                    if (sv.is_number_unsigned()) {
+                        fk.config.seed = sv.get<uint64_t>();
+                    } else if (sv.is_number_integer()) {
+                        fk.config.seed = static_cast<uint64_t>(sv.get<int64_t>());
+                    } else {
+                        fk.config.seed = 42u;
+                    }
+                } else {
+                    fk.config.seed = 42u;
+                }
                 fk.dflash2 = serve->borrow_dflash2_for_kv_fork();
                 auto fk_res = runtime.run_muse_kv_fork(fk);
                 if (!fk_res.ok()) {

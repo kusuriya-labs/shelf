@@ -533,8 +533,9 @@ def test_chat_service_muse_kv_fork_default_and_fallbacks():
         assert res1.reasoning_content == "plan"
         assert len(c1.fork_calls) == 1 and c1.gen_calls == 0
         assert c1.fork_calls[0]["temperature"] == 0.3
-        assert c1.fork_calls[0]["post_thinking_temperature"] == 0.0
+        assert c1.fork_calls[0]["post_thinking_temperature"] == -1.0
         assert c1.fork_calls[0]["top_k"] == 40
+        assert c1.fork_calls[0]["seed"] == 123
         assert c1.fork_calls[0]["judge_yes_ids"] == [5001]
         assert c1.fork_calls[0]["judge_no_ids"] == [5002]
 
@@ -605,5 +606,36 @@ def test_chat_service_muse_kv_fork_default_and_fallbacks():
         res5 = await svc5.complete(req_tools)
         assert res5.content == "42"
         assert len(c5.fork_calls) == 1 and c5.gen_calls == 0
+
+        req_neg = parse_chat_request({
+            "model": "shelf",
+            "messages": [{"role": "user", "content": "Negative seed test"}],
+            "max_tokens": 4096,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 64,
+            "seed": -7,
+        }, inference_budget_tokens=8192)
+        c6 = StubCompute(kv_mounted=False, fork_busy=False)
+        svc6 = ChatService(
+            proc, c6, "shelf", 16384, vocab_size=202048,
+            muse_glimmer=True, kv_fork_enabled=True, kv_fork_step=2400,
+        )
+        res6 = await svc6.complete(req_neg)
+        assert res6.content == "42"
+        assert len(c6.fork_calls) == 1 and c6.gen_calls == 0
+        assert c6.fork_calls[0]["post_thinking_temperature"] == -1.0
+        assert c6.fork_calls[0]["seed"] == ((-7) & 0xFFFFFFFFFFFFFFFF)
+
+        req_noseed = parse_chat_request({
+            "model": "shelf",
+            "messages": [{"role": "user", "content": "No seed"}],
+            "max_tokens": 4096,
+            "temperature": 1.0,
+        }, inference_budget_tokens=8192)
+        object.__setattr__(req_noseed, "seed", None)
+        p_a = svc6._build_muse_kv_fork_payload(req_noseed, svc6.prepare(req_noseed))
+        p_b = svc6._build_muse_kv_fork_payload(req_noseed, svc6.prepare(req_noseed))
+        assert p_a["seed"] != p_b["seed"] or p_a["seed"] != 42
 
     asyncio.run(run_cases())
