@@ -20,9 +20,18 @@ target_include_directories(
 )
 target_link_libraries(shelf_kernels_device INTERFACE shelf_core)
 
-add_library(shelf_cpu_moe STATIC src/shelf/kernels/cpu/moe.cpp)
+add_library(shelf_cpu_moe STATIC
+    src/shelf/kernels/cpu/moe.cpp
+    src/shelf/kernels/cpu/moe_avx2.cpp
+    src/shelf/kernels/cpu/moe_avx512.cpp
+)
 target_link_libraries(shelf_cpu_moe PUBLIC shelf_core)
-target_compile_options(shelf_cpu_moe PRIVATE -mavx2 -mfma -mf16c)
+set_source_files_properties(src/shelf/kernels/cpu/moe_avx2.cpp PROPERTIES
+    COMPILE_OPTIONS "-mavx2;-mfma;-mf16c"
+)
+set_source_files_properties(src/shelf/kernels/cpu/moe_avx512.cpp PROPERTIES
+    COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512bw;-mavx512vl;-mavx512vnni;-mavx512vbmi;-mfma;-mf16c"
+)
 
 # Reference quantizers (pure CPU math; independent of model_format).
 add_library(shelf_quant_reference STATIC
@@ -786,6 +795,7 @@ target_link_libraries(shelf_mistral5_model PUBLIC
     shelf_tp_host
     shelf_hip_graph_util
     shelf_quant_io
+    shelf_cpu_moe_runtime
 )
 target_compile_options(shelf_mistral5_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type)
 shelf_set_hip_archs(shelf_mistral5_model)

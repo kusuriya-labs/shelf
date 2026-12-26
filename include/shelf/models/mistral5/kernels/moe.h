@@ -52,6 +52,24 @@ hipError_t launch_moe_routed_mxfp4_forward(
     float clamp_scale,
     hipStream_t stream);
 
+hipError_t launch_add_f32_to_bf16(
+    bf16_t* dst,
+    const float* src,
+    std::size_t count,
+    hipStream_t stream);
+
+hipError_t launch_moe_record_routing_stats(
+    const std::int32_t* topk_ids,
+    const float* topk_weights,
+    const std::int32_t* slot_map,
+    std::uint64_t* profile_counts_dev,
+    MoeRuntimeStats* stats_dev,
+    std::uint32_t moe_layer_ordinal,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t num_experts,
+    hipStream_t stream);
+
 hipError_t launch_moe_routed_exl3_forward(
     const Exl3DeviceExpertPlane& w1,
     const Exl3DeviceExpertPlane& w2,
@@ -65,7 +83,12 @@ hipError_t launch_moe_routed_exl3_forward(
     std::uint32_t latent_dim,
     std::uint32_t local_expert_hidden,
     float clamp_scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    std::uint32_t expert_offset = 0u,
+    const std::int32_t* split_slots = nullptr,
+    bool accumulate = false,
+    const std::int32_t* slot_map = nullptr,
+    bool select_cold = false);
 
 hipError_t launch_moe_routed_exl3_mk_forward(
     const Exl3DeviceExpertPlane& w1,
@@ -81,6 +104,25 @@ hipError_t launch_moe_routed_exl3_mk_forward(
     std::uint32_t local_expert_hidden,
     float clamp_scale,
     bool skip_combine,
+    hipStream_t stream);
+
+hipError_t launch_moe_routed_exl3_mk_offload_forward(
+    const Exl3DeviceExpertPlane& w1,
+    const Exl3DeviceExpertPlane& w2,
+    const bf16_t* latent_in,
+    const std::int32_t* topk_ids,
+    const float* topk_weights,
+    bf16_t* latent_acc,
+    RankWorkspace& ws,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t latent_dim,
+    std::uint32_t local_expert_hidden,
+    float clamp_scale,
+    std::uint32_t expert_offset,
+    const std::int32_t* slot_map,
+    bool select_cold,
+    bool accumulate,
     hipStream_t stream);
 
 hipError_t launch_moe_routed_mxfp4_mk_forward(

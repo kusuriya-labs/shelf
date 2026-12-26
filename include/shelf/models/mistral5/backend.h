@@ -10,6 +10,7 @@
 #include <shelf/models/mistral5/state/tp_team.h>
 #include <shelf/components/sampling/logit_processor.h>
 #include <shelf/components/spec/speculative_budget.h>
+#include <shelf/runtime/spec/online_ngram.h>
 
 #include <cstdint>
 #include <memory>
@@ -88,6 +89,15 @@ struct SpeculativeRoundResult {
     std::uint32_t accepted = 0u;
     bool early_stopped = false;
     std::vector<MtpRoundSummaryRecord> round_summaries;
+    std::uint32_t mtp_src_drafted = 0u;
+    std::uint32_t mtp_src_accepted = 0u;
+    std::uint32_t ngram_src_drafted = 0u;
+    std::uint32_t ngram_src_accepted = 0u;
+    bool ngram_consulted = false;
+    bool ngram_hit = false;
+    bool ngram_skip_mtp = false;
+    bool ngram_tail_ext = false;
+    bool ngram_replace = false;
 };
 
 struct SamplingContext {
@@ -142,6 +152,7 @@ public:
     }
     bool mtp_enabled() const noexcept;
     std::uint32_t max_mtp_drafts() const noexcept { return resolved_mtp_drafts_; }
+    bool ngram_enabled() const noexcept { return ngram_enabled_; }
     bool dyn_k_configured() const noexcept { return dyn_k_policy_.enabled; }
     bool dyn_k_enabled() const noexcept { return mtp_enabled() && dyn_k_configured(); }
     bool p2p_aborted() const noexcept;
@@ -333,6 +344,8 @@ private:
     std::vector<std::uint32_t> logit_scratch_words_;
     std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_keep_counts_{};
     std::array<std::uint32_t, kMistral5MaxConcurrentRequests> host_gather_rows_{};
+    bool ngram_enabled_ = false;
+    runtime::OnlineNgramMatcher ngram_matcher_{};
     bool mtp_synced_ = false;
     bool shut_down_ = false;
 };
