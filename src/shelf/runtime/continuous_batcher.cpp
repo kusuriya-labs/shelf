@@ -702,7 +702,9 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
                 request.input_tokens.begin() + static_cast<std::ptrdiff_t>(captured));
             const Status cap_st = prefix_cache_->save_captured_boundary(
                 request.prefix_capture, request.sequence, tail_tokens, captured,
-                stream_, ring_ptr);
+                stream_, ring_ptr,
+                static_cast<std::size_t>(captured) + config_.page_tokens >=
+                    request.input_tokens.size());
             if (cap_st.ok()) {
                 request.prefix_last_save_position =
                     std::max(request.prefix_last_save_position, captured);
@@ -765,8 +767,10 @@ void ContinuousBatcher::prefix_save_prefill(RuntimeRequest& request) {
     const Status save_st = slot_mode
         ? prefix_cache_->save_slot_boundary(request.id, request.sequence, tokens,
                                             position, stream_, ring_ptr)
-        : prefix_cache_->save_input_boundary(request.sequence, tokens, position,
-                                             stream_, ring_ptr);
+        : prefix_cache_->save_input_boundary(
+              request.sequence, tokens, position, stream_, ring_ptr,
+              static_cast<std::size_t>(position) + config_.page_tokens >=
+                  request.input_tokens.size());
     if (save_st.ok()) request.prefix_last_save_position = position;
     if (false) {
         if (!save_st.ok()) {
@@ -3306,7 +3310,9 @@ Status ContinuousBatcher::open_dflash2_session(RuntimeRequest& request) {
                             }
                             Status cap_st = prefix_cache_->save_captured_boundary(
                                 request.prefix_capture, request.sequence, tail_tokens,
-                                captured_pos, stream_, ring_ptr);
+                                captured_pos, stream_, ring_ptr,
+                                static_cast<std::size_t>(captured_pos) + page_tokens >=
+                                    request.input_tokens.size());
                             if (cap_st.ok()) {
                                 request.prefix_last_save_position =
                                     std::max(request.prefix_last_save_position,

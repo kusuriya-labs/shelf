@@ -251,7 +251,8 @@ class PrefixCache {
         const std::vector<uint32_t>& tokens,
         uint32_t input_len,
         hipStream_t stream,
-        const SpecRingRef* ring = nullptr);
+        const SpecRingRef* ring = nullptr,
+        bool prompt_end = false);
 
     Result<CaptureId> begin_capture(const PagedSequenceState& seq, hipStream_t stream = nullptr);
 
@@ -274,7 +275,8 @@ class PrefixCache {
         const std::vector<uint32_t>& tokens,
         uint32_t boundary,
         hipStream_t stream,
-        const SpecRingRef* ring = nullptr);
+        const SpecRingRef* ring = nullptr,
+        bool prompt_end = false);
 
     Status save_output_tail(
         CaptureId capture,
@@ -343,12 +345,14 @@ class PrefixCache {
         uint32_t boundary,
         hipStream_t stream,
         const SpecRingRef* ring,
-        bool ignore_short_prefix);
+        bool ignore_short_prefix,
+        bool prompt_end);
 
     Result<uint32_t> acquire_state_slot(hipStream_t stream);
     Result<uint32_t> acquire_state_slot_for_save(std::span<const uint32_t> tokens,
                                                  uint32_t position,
-                                                 hipStream_t stream);
+                                                 hipStream_t stream,
+                                                 bool prompt_end);
 
     Status offload_to_tier(
         const PagedSequenceState& seq,

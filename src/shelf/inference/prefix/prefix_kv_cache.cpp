@@ -93,6 +93,7 @@ PrefixKVStore::PrefixKVStore(PrefixKVStore&& other) noexcept
       next_entry_id_(other.next_entry_id_),
       clock_(other.clock_),
       pinned_entry_id_(other.pinned_entry_id_),
+      replaced_prompt_end_node_(std::exchange(other.replaced_prompt_end_node_, kInvalidNode)),
       evict_callback_(std::move(other.evict_callback_)),
       stats_(other.stats_) {
     if (std::exchange(other.pools_bound_, false)) bind_pools();
@@ -118,6 +119,7 @@ PrefixKVStore& PrefixKVStore::operator=(PrefixKVStore&& other) noexcept {
     next_entry_id_ = other.next_entry_id_;
     clock_ = other.clock_;
     pinned_entry_id_ = other.pinned_entry_id_;
+    replaced_prompt_end_node_ = std::exchange(other.replaced_prompt_end_node_, kInvalidNode);
     if (std::exchange(other.pools_bound_, false)) bind_pools();
     evict_callback_ = std::move(other.evict_callback_);
     stats_ = other.stats_;
@@ -175,6 +177,7 @@ Status PrefixKVStore::shutdown() noexcept {
     page_refcount_.clear();
     page_free_.clear();
     pinned_entry_id_ = 0;
+    replaced_prompt_end_node_ = kInvalidNode;
     return Status::make_ok();
 }
 
@@ -259,6 +262,7 @@ uint32_t PrefixKVStore::alloc_node() {
 
 void PrefixKVStore::remove_node(uint32_t node) {
     if (node == 0) return;
+    if (replaced_prompt_end_node_ == node) replaced_prompt_end_node_ = kInvalidNode;
     const uint32_t parent = nodes_[node].parent;
     std::vector<uint32_t>& siblings = nodes_[parent].children;
     siblings.erase(std::remove(siblings.begin(), siblings.end(), node), siblings.end());
@@ -282,6 +286,7 @@ void PrefixKVStore::split_node(uint32_t child, uint32_t split_pages) {
     }
     tail.entry_id = head.entry_id;
     head.entry_id = 0;
+    if (replaced_prompt_end_node_ == child) replaced_prompt_end_node_ = split;
     if (tail.entry_id != 0) {
         Entry* entry = find_entry(tail.entry_id);
         if (entry != nullptr) entry->node = split;
@@ -397,9 +402,9 @@ PrefixKVStore::Entry* PrefixKVStore::find_victim_entry(uint32_t prospective_pare
         if (!is_pinned(entry.id)) {
             const uint32_t children =
                 entry.node < child_counts.size() ? child_counts[entry.node] : 0u;
-            if (children == 1u) {
+            if (children == 1u && !entry.prompt_end) {
                 tier = 0u;
-            } else if (children == 0u) {
+            } else if (children <= 1u) {
                 tier = 1u;
             } else {
                 tier = 2u;
@@ -479,6 +484,8 @@ void PrefixKVStore::prune_chain(uint64_t tip_entry_id) {
             continue;
         }
         if (is_pinned(chain_ids[i])) continue;
+        const Entry* e = find_entry(chain_ids[i]);
+        if (e != nullptr && e->prompt_end) continue;
         remove_entry(chain_ids[i]);
         ++stats_.entries_pruned;
     }
@@ -691,10 +698,22 @@ Status PrefixKVStore::fill_pages(SavePlan& plan, PrefixSequenceSet& seqs) {
 }
 
 void PrefixKVStore::register_entry(SavePlan& plan, std::span<const uint32_t> tokens,
-                                   uint64_t payload) {
+                                   uint64_t payload, bool prompt_end) {
     const uint32_t endpoint = insert_path(tokens, plan.page_count, plan.pages);
+    if (replaced_prompt_end_node_ == endpoint) {
+        prompt_end = true;
+    }
+    replaced_prompt_end_node_ = kInvalidNode;
     if (nodes_[endpoint].entry_id != 0) {
+        const Entry* old = find_entry(nodes_[endpoint].entry_id);
+        prompt_end = prompt_end || (old != nullptr && old->prompt_end);
         remove_entry(nodes_[endpoint].entry_id);
+    }
+    if (prompt_end) {
+        for (uint32_t cur = nodes_[endpoint].parent; cur != 0u; cur = nodes_[cur].parent) {
+            Entry* e = find_entry(nodes_[cur].entry_id);
+            if (e != nullptr) e->prompt_end = false;
+        }
     }
     Entry entry;
     entry.id = next_entry_id_++;
@@ -702,6 +721,7 @@ void PrefixKVStore::register_entry(SavePlan& plan, std::span<const uint32_t> tok
     entry.node = endpoint;
     entry.payload = payload;
     entry.last_used = ++clock_;
+    entry.prompt_end = prompt_end;
     entry.pages = plan.pages;
     for (PageId page : entry.pages) {
         if (page < page_refcount_.size()) ++page_refcount_[page];
@@ -718,7 +738,8 @@ Result<uint64_t> PrefixKVStore::save(
     std::span<const uint32_t> tokens,
     uint32_t position,
     uint64_t payload,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool prompt_end) {
     bind_pools();
     if ((!pools_.empty() && seqs.rank_count() != pools_.size()) ||
         (pools_.empty() && seqs.rank_count() != 1u)) {
@@ -736,7 +757,7 @@ Result<uint64_t> PrefixKVStore::save(
     st = fill_pages(plan, seqs);
     if (!st.ok()) return st;
     const uint64_t saved_id = next_entry_id_;
-    register_entry(plan, tokens, payload);
+    register_entry(plan, tokens, payload, prompt_end);
     return saved_id;
 }
 
@@ -853,7 +874,9 @@ Result<uint64_t> PrefixKVStore::evict_capacity_entry(uint32_t prospective_parent
 }
 
 Result<uint64_t> PrefixKVStore::evict_for_save(std::span<const uint32_t> tokens,
-                                               uint32_t position) {
+                                               uint32_t position,
+                                               bool prompt_end) {
+    replaced_prompt_end_node_ = kInvalidNode;
     if (config_.policy != PrefixCachePolicy::KeepAll &&
         position >= config_.min_prefix_tokens &&
         tokens.size() >= position &&
@@ -885,7 +908,9 @@ Result<uint64_t> PrefixKVStore::evict_for_save(std::span<const uint32_t> tokens,
                 if (e != nullptr) {
                     if (e->position == query_pages * page_tokens_) {
                         const uint64_t id = e->id;
+                        const bool was_prompt_end = e->prompt_end;
                         remove_entry(id);
+                        if (was_prompt_end) replaced_prompt_end_node_ = child;
                         return id;
                     }
                     ancestor_ids.push_back(e->id);
@@ -912,6 +937,7 @@ Result<uint64_t> PrefixKVStore::evict_for_save(std::span<const uint32_t> tokens,
                 if (is_pinned(ancestor_ids[i])) continue;
                 const Entry* e = find_entry(ancestor_ids[i]);
                 if (e == nullptr) continue;
+                if (e->prompt_end && !prompt_end) continue;
                 if (victim_id == 0u || e->last_used < victim_last_used) {
                     victim_id = e->id;
                     victim_last_used = e->last_used;

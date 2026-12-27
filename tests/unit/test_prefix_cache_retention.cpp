@@ -128,16 +128,19 @@ struct SimCache {
         });
     }
 
-    bool save(DetachedSequenceSet& seqs, const std::vector<uint32_t>& tokens, uint32_t pos) {
+    bool save(DetachedSequenceSet& seqs, const std::vector<uint32_t>& tokens, uint32_t pos,
+              bool prompt_end = false) {
         seqs.set_length(pos);
         if (used_slots >= capacity) {
-            auto ev = store.evict_for_save(std::span<const uint32_t>(tokens.data(), pos), pos);
+            auto ev = store.evict_for_save(std::span<const uint32_t>(tokens.data(), pos), pos,
+                                           prompt_end);
             if (!ev.ok()) return false;
         }
         const uint64_t payload = next_payload++;
         live_payloads.emplace(payload, pos);
         ++used_slots;
-        auto saved = store.save(seqs, std::span<const uint32_t>(tokens.data(), pos), pos, payload, nullptr);
+        auto saved = store.save(seqs, std::span<const uint32_t>(tokens.data(), pos), pos, payload,
+                                nullptr, prompt_end);
         if (!saved.ok()) {
             live_payloads.erase(payload);
             --used_slots;
@@ -298,6 +301,81 @@ void test_branch_and_tip_protection() {
           "tight global eviction protects s2 tip");
     check(tight.lookup(s0, 1024u).position == 1024u,
           "tight global eviction protects s0 tip");
+}
+
+void test_prompt_end_survives_the_answer() {
+    constexpr uint32_t kPage = 16u;
+    constexpr uint32_t kInterval = 4096u;
+    constexpr uint32_t kChunk = 8192u;
+    constexpr uint32_t kAnswer = 304u;
+    for (const uint32_t others : {0u, 20u}) {
+        SimCache sim = SimCache::create(kPage, 16u, PrefixCachePolicy::Geometric, kInterval, 64u);
+        sim.bind_callback();
+        DetachedSequenceSet seqs(kPage);
+        const auto turn = [&](const std::vector<uint32_t>& prompt, uint32_t from, uint32_t seed) {
+            const uint32_t n = static_cast<uint32_t>(prompt.size());
+            const uint32_t end = (n - 1u) / kPage * kPage;
+            for (uint32_t p = from + kChunk; p < end; p += kChunk) (void)sim.save(seqs, prompt, p);
+            (void)sim.save(seqs, prompt, end, true);
+            std::vector<uint32_t> all = prompt;
+            for (uint32_t i = 0; i < kAnswer; ++i) all.push_back(seed + i);
+            (void)sim.save(seqs, all, (n + kAnswer - 1u) / kPage * kPage);
+            return end;
+        };
+        for (uint32_t c = 0; c < others; ++c) {
+            (void)turn(std::vector<uint32_t>(20000u + kPage * c, 7000000u + c), 0u, 1u);
+        }
+        std::vector<uint32_t> prompt(107908u);
+        for (uint32_t i = 0; i < prompt.size(); ++i) prompt[i] = 100u + i;
+        uint32_t from = 0u;
+        bool found = true;
+        for (uint32_t t = 0; t < 4u; ++t) {
+            const uint32_t end = turn(prompt, from, 5000000u + 1000u * t);
+            for (uint32_t i = 0; i < 160u; ++i) prompt.push_back(6000000u + 1000u * t + i);
+            const uint32_t n = static_cast<uint32_t>(prompt.size());
+            from = sim.lookup(prompt, n, n - 1u).position;
+            found = found && from == end;
+        }
+        check(found, others == 0u ? "next turn without the reasoning resumes at the prompt end"
+                                  : "prompt end survives with every checkpoint in use");
+        check(sim.store.stats().entries <= 16u, "prompt ends stay within the capacity");
+    }
+
+    SimCache full = SimCache::create(kPage, 4u, PrefixCachePolicy::Geometric, kInterval, 64u);
+    full.bind_callback();
+    DetachedSequenceSet seqs(kPage);
+    std::vector<uint32_t> target(16384u);
+    for (uint32_t i = 0; i < target.size(); ++i) target[i] = 1000u + i;
+    check(full.save(seqs, target, 16384u, true), "save prompt_end on full cache");
+    for (uint32_t c = 0; c < 3u; ++c) {
+        std::vector<uint32_t> other(1024u, 900000u + c);
+        check(full.save(seqs, other, 1024u, false), "fill remaining capacity");
+    }
+    check(full.used_slots == 4u, "cache is at full capacity");
+    check(full.save(seqs, target, 16384u, false),
+          "same-position overwrite at full capacity preserves prompt_end");
+    std::vector<uint32_t> with_answer = target;
+    for (uint32_t i = 0; i < kAnswer; ++i) with_answer.push_back(800000u + i);
+    check(full.save(seqs, with_answer, 16384u + 288u, false),
+          "save longer answer after same-position overwrite");
+    std::vector<uint32_t> next_turn = target;
+    for (uint32_t i = 0; i < 64u; ++i) next_turn.push_back(700000u + i);
+    const PrefixKVHit hit = full.lookup(next_turn, static_cast<uint32_t>(next_turn.size()),
+                                        static_cast<uint32_t>(next_turn.size()) - 1u);
+    check(hit.hit() && hit.position == 16384u,
+          "prompt_end survives same-position full-capacity overwrite and subsequent answer");
+
+    SimCache replace = SimCache::create(kPage, 4u, PrefixCachePolicy::Geometric, kInterval, 64u);
+    replace.bind_callback();
+    std::vector<uint32_t> chain(24576u);
+    for (uint32_t i = 0; i < chain.size(); ++i) chain[i] = 2000u + i;
+    check(replace.save(seqs, chain, 16384u, true), "save first prompt_end");
+    check(replace.save(seqs, chain, 16384u + 160u, false), "save first answer");
+    check(replace.save(seqs, chain, 16384u + 320u, true), "save newer prompt_end on same chain");
+    check(replace.save(seqs, chain, 16384u + 480u, false), "save newer answer on same chain");
+    const PrefixKVHit newer = replace.lookup(chain, 16384u + 336u, 16384u + 335u);
+    check(newer.hit() && newer.position == 16384u + 320u,
+          "newer prompt_end replaces older prompt_end protection on same chain");
 }
 
 struct SimSummary {
@@ -590,6 +668,7 @@ int main() {
     test_policy_parsing();
     test_geometric_backoff_math();
     test_branch_and_tip_protection();
+    test_prompt_end_survives_the_answer();
     test_4x1mi_simulation();
     test_auto_sizing();
     CheckpointAutoRequest boundary;

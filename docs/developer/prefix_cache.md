@@ -111,13 +111,13 @@ arena の予約に入るのは capture slot 分だけであり、checkpoint 本�
 - `geometric`（既定・`GeometricBackoff`）:
   - 同一枝の先端（`tip`）が伸びて新しい checkpoint が保存された際、各スケール $S = \text{interval} \times 2^k$ の先端バケットおよび直前バケットの最も浅い checkpoint と `tip` だけを保持し、それ以外の過去の中間 checkpoint を即座に間引く（`entries_pruned` に計上）。
   - 等間隔で保存し、容量追い出しがない単一枝の保持数はコンテキスト長の対数で増える。既定の `interval=4096` で `512Ki / 1Mi / 2Mi` に達した時点の自動算定の目安はそれぞれ 9 / 10 / 11 枠。実際の再 prefill 長は、保存に成功した境界と復元可能な先祖の位置で決まる。
-  - **先端・共通分岐点保護**: 誘導 checkpoint 木上で複数の生きた枝が分岐するノード（子 checkpoint 数 $\ge 2$）、最頻 hit で pin されたノード、および各セッションの最新先端（子 checkpoint 数 $0$）は幾何間引きから保護する。枝を伸ばしたときの間引きは最も近い共通分岐点で止め、兄弟枝も利用する祖先を保持する。
+  - **先端・最新プロンプト末尾・共通分岐点保護**: 誘導 checkpoint 木上で複数の生きた枝が分岐するノード（子 checkpoint 数 $\ge 2$）、最頻 hit で pin されたノード、各セッションの最新先端（子 checkpoint 数 $0$）、および各枝の最新プロンプト末尾（`prompt_end`）は幾何間引きから保護する。同一枝で新しいプロンプト末尾が保存されると祖先の `prompt_end` 保護は新しい末尾へ引き継がれ、枝を伸ばしたときの間引きは最も近い共通分岐点で止めて兄弟枝も利用する祖先を保持する。
 - `tip-only`: 共有分岐点・pin されたノード以外の過去 checkpoint を間引き、各枝の最新先端だけを保持する。
 - `keep-all`: 幾何間引きを行わず、従来の単純 LRU + 単一 pin 追い出しを行う（比較・切り分け用）。
 
 グローバル枠満杯時の eviction 優先順位:
 
-- `geometric` / `tip-only` では、checkpoint slot 不足時にまず保存対象の同一枝上で間引き予定の過去中間 checkpoint を回収し、該当がなければ **Tier 0（過去の中間 checkpoint）→ Tier 1（非 pin 先端）→ Tier 2（非 pin 共通分岐点）→ Tier 3（pin 済み）** の順に LRU 追い出しを行う。長文 prefill の途中保存が他セッションの最新先端や共有システムプロンプトを追い出すスラッシングを防ぐ。
+- `geometric` / `tip-only` では、checkpoint slot 不足時にまず保存対象の同一枝上で間引き予定の過去中間 checkpoint を回収し（ただし `prompt_end` は新しい `prompt_end` 保存時のみ置換回収対象とする）、該当がなければ **Tier 0（`prompt_end` 以外の過去の中間 checkpoint）→ Tier 1（非 pin 先端および `prompt_end`）→ Tier 2（非 pin 共通分岐点）→ Tier 3（pin 済み）** の順に LRU 追い出しを行う。長文 prefill の途中保存が他セッションの最新先端や共有システムプロンプトを追い出すスラッシングを防ぐ。
 - prefix cache は page quota を持たない。KV pool の page を active request と共有し、
   物理 page が不足したら `PagedKVPool` の reclaimer が
   `PrefixKVStore::reclaim_pages` を呼ぶ。
