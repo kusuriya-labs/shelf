@@ -528,16 +528,19 @@ Status maybe_dump_muse_qsa_teacher_layer(
 
     const std::uint32_t stride = read_env_u32("SHELF_MUSE_QSA_TEACHER_STRIDE", 32u);
     const std::uint32_t tail_pos = read_env_u32("SHELF_MUSE_QSA_TEACHER_TAIL_POS", 15600u);
+    const std::uint32_t tail_step = read_env_u32("SHELF_MUSE_QSA_TEACHER_TAIL_STEP", 4u);
     const std::uint32_t sink_blocks = read_env_u32("SHELF_MUSE_QSA_TEACHER_SINK_BLOCKS", 16u);
     const std::uint32_t local_blocks = read_env_u32("SHELF_MUSE_QSA_TEACHER_LOCAL_BLOCKS", 128u);
-    const std::uint32_t min_pos = (sink_blocks + local_blocks + 4u) * kMicroBlock;
+    const std::uint32_t env_min_pos = read_env_u32("SHELF_MUSE_QSA_TEACHER_MIN_POS", 0u);
+    const bool use_id32 = read_env_u32("SHELF_MUSE_QSA_TEACHER_ID32", 0u) != 0u;
+    const std::uint32_t min_pos = std::max((sink_blocks + local_blocks + 4u) * kMicroBlock, env_min_pos);
 
     std::vector<std::uint32_t> sel_rows;
     std::vector<std::uint32_t> sel_pos;
     for (std::uint32_t r = 0u; r < rows; ++r) {
         const std::uint32_t p = h_pos[r];
         if (p < min_pos) continue;
-        const std::uint32_t step = (p >= tail_pos) ? 4u : stride;
+        const std::uint32_t step = (p >= tail_pos) ? tail_step : stride;
         if ((p % step) == 0u) {
             sel_rows.push_back(r);
             sel_pos.push_back(p);
@@ -603,14 +606,26 @@ Status maybe_dump_muse_qsa_teacher_layer(
     err = hipStreamSynchronize(stream);
     if (err != hipSuccess) return Status::hip_error("qsa dump sync2", hipGetErrorString(err), __FILE__, __LINE__);
 
-    struct TeacherRec {
+    struct TeacherRec16 {
         std::uint32_t pos;
         float far_mass;
         std::uint16_t top_ids[kTopM];
         float top_scores[kTopM];
     };
-    std::vector<TeacherRec> recs(num_sel);
-    std::vector<std::pair<float, std::uint16_t>> cand;
+    struct TeacherRec32 {
+        std::uint32_t pos;
+        float far_mass;
+        std::uint32_t top_ids[kTopM];
+        float top_scores[kTopM];
+    };
+    std::vector<TeacherRec16> recs16;
+    std::vector<TeacherRec32> recs32;
+    if (use_id32) {
+        recs32.resize(num_sel);
+    } else {
+        recs16.resize(num_sel);
+    }
+    std::vector<std::pair<float, std::uint32_t>> cand;
     for (std::uint32_t qi = 0u; qi < num_sel; ++qi) {
         const std::uint32_t p = sel_pos[qi];
         const std::uint32_t cur_blocks = (p + 1u) / kMicroBlock;
@@ -622,11 +637,8 @@ Status maybe_dump_muse_qsa_teacher_layer(
         for (std::uint32_t b = sink_blocks; b < far_end; ++b) {
             const float sc = row_s[b];
             far_mass += sc;
-            cand.emplace_back(sc, static_cast<std::uint16_t>(b));
+            cand.emplace_back(sc, b);
         }
-        TeacherRec rec{};
-        rec.pos = p;
-        rec.far_mass = far_mass;
         const std::size_t take = std::min<std::size_t>(kTopM, cand.size());
         if (take > 0u) {
             std::nth_element(
@@ -635,21 +647,39 @@ Status maybe_dump_muse_qsa_teacher_layer(
             std::sort(
                 cand.begin(), cand.begin() + static_cast<std::ptrdiff_t>(take),
                 [](const auto& a, const auto& b) { return a.first > b.first; });
+        }
+        if (use_id32) {
+            TeacherRec32 rec{};
+            rec.pos = p;
+            rec.far_mass = far_mass;
             for (std::size_t k = 0u; k < take; ++k) {
                 rec.top_ids[k] = cand[k].second;
                 rec.top_scores[k] = cand[k].first;
             }
+            recs32[qi] = rec;
+        } else {
+            TeacherRec16 rec{};
+            rec.pos = p;
+            rec.far_mass = far_mass;
+            for (std::size_t k = 0u; k < take; ++k) {
+                rec.top_ids[k] = static_cast<std::uint16_t>(cand[k].second);
+                rec.top_scores[k] = cand[k].first;
+            }
+            recs16[qi] = rec;
         }
-        recs[qi] = rec;
     }
 
     char fq1[64], fq2[64], ft[64];
     std::snprintf(fq1, sizeof(fq1), "hq_g%02u.i8", global_layer_idx);
     std::snprintf(fq2, sizeof(fq2), "hq_g%02u.sc", global_layer_idx);
-    std::snprintf(ft, sizeof(ft), "teacher_g%02u.bin", global_layer_idx);
+    std::snprintf(ft, sizeof(ft), use_id32 ? "teacher32_g%02u.bin" : "teacher_g%02u.bin", global_layer_idx);
     append_bytes(seq_dir / fq1, h_hq_i8.data(), h_hq_i8.size());
     append_bytes(seq_dir / fq2, h_hq_sc.data(), h_hq_sc.size() * sizeof(float));
-    append_bytes(seq_dir / ft, recs.data(), recs.size() * sizeof(TeacherRec));
+    if (use_id32) {
+        append_bytes(seq_dir / ft, recs32.data(), recs32.size() * sizeof(TeacherRec32));
+    } else {
+        append_bytes(seq_dir / ft, recs16.data(), recs16.size() * sizeof(TeacherRec16));
+    }
     return Status::make_ok();
 }
 

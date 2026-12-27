@@ -35,7 +35,7 @@ MODEL_DIR="models/kusuriya-labs/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw"
 mkdir -p "${MODEL_DIR}/sidecar"
 
 curl -L -o "${MODEL_DIR}/sidecar/muse_glimmer_qsa_v7_scaled_i8.sfqsa" \
-  https://github.com/CopenDeCamp/shelf-sidecar-assets/releases/download/muse-glimmer-qsa-v7-20261226/muse_glimmer_qsa_v7_scaled_i8.sfqsa
+  https://github.com/CopenDeCamp/shelf-sidecar-assets/releases/download/muse-glimmer-qsa-v7-20261227/muse_glimmer_qsa_v7_scaled_i8.sfqsa
 ```
 
 ### `gh` CLI で取得する場合
@@ -44,7 +44,7 @@ curl -L -o "${MODEL_DIR}/sidecar/muse_glimmer_qsa_v7_scaled_i8.sfqsa" \
 MODEL_DIR="models/kusuriya-labs/Muse-Glimmer-1.5-30B-EXL3-INT8-4bpw"
 mkdir -p "${MODEL_DIR}/sidecar"
 
-gh release download muse-glimmer-qsa-v7-20261226 \
+gh release download muse-glimmer-qsa-v7-20261227 \
   -R CopenDeCamp/shelf-sidecar-assets \
   -p "muse_glimmer_qsa_v7_scaled_i8.sfqsa" \
   -D "${MODEL_DIR}/sidecar"
@@ -53,7 +53,7 @@ gh release download muse-glimmer-qsa-v7-20261226 \
 ### チェックサム確認
 
 ```bash
-echo "41b3647bab8275c203230b99003bff2e5a487201436b73e208b581b1bacc28fd  ${MODEL_DIR}/sidecar/muse_glimmer_qsa_v7_scaled_i8.sfqsa" | sha256sum -c -
+echo "752ae8cb3f3fea1fd0b551138c86a549f9ce71dd665acb11186b88688d37700d  ${MODEL_DIR}/sidecar/muse_glimmer_qsa_v7_scaled_i8.sfqsa" | sha256sum -c -
 ```
 
 - チェックポイントの自動探索順は各モジュール共通で `<data_dir>/work/` → `<model_dir>/sidecar/` → `<model_dir>/` である。
