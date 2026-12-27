@@ -200,6 +200,26 @@ def _parse_value(value: str) -> Any:
         return value
 
 
+def _declared_types(schema: Any, depth: int = 0) -> set[str]:
+    if depth >= 16 or not isinstance(schema, dict):
+        return set()
+    kind = schema.get("type")
+    if kind is not None:
+        kinds = {item for item in (kind if isinstance(kind, list) else [kind]) if isinstance(item, str)}
+    else:
+        options = schema.get("anyOf") or schema.get("oneOf")
+        found = [_declared_types(option, depth + 1) for option in options] if isinstance(options, list) else []
+        kinds = set().union(*found) if found and all(found) else set()
+    return kinds | {"null"} if kinds and schema.get("nullable") is True else kinds
+
+
+def _parse_argument(text: str, schema: Any) -> Any:
+    kinds = _declared_types(schema)
+    if kinds - {"null"} != {"string"}:
+        return _parse_value(text)
+    return None if text == "null" and "null" in kinds else text
+
+
 def _validate_value(value: Any, schema: dict, path: str) -> None:
     kind = schema.get("type")
     if kind == "object":
@@ -233,7 +253,7 @@ def _validate_value(value: Any, schema: dict, path: str) -> None:
         raise ToolParseError(f"{path} is outside the enum")
 
 
-def parse_atem(text: str, recipient: str = "") -> list[dict]:
+def parse_atem(text: str, recipient: str = "", functions: dict[str, dict] | None = None) -> list[dict]:
     outer_re = re.compile(r"<atem:function_calls>(?P<body>.*?)</atem:function_calls>", re.DOTALL)
     invoke_re = re.compile(r"<atem:invoke\b[^>]*?\bname=\"(?P<name>[^\"]+)\"[^>]*>(?P<body>.*?)</atem:invoke>", re.DOTALL)
     parameter_re = re.compile(r"<atem:parameter\b[^>]*?\bname=\"(?P<key>[^\"]+)\"[^>]*?>(?P<value>.*?)</atem:parameter>", re.DOTALL)
@@ -261,6 +281,10 @@ def parse_atem(text: str, recipient: str = "") -> list[dict]:
             name = html.unescape(invoke.group("name"))
             if recipient and name != recipient:
                 raise ToolParseError("tool recipient and invoke name disagree")
+            fn_spec = (functions or {}).get(name)
+            params = fn_spec.get("parameters") if isinstance(fn_spec, dict) else None
+            raw_props = params.get("properties") if isinstance(params, dict) else None
+            properties = raw_props if isinstance(raw_props, dict) else {}
             arguments = {}
             parameter_position = 0
             invoke_body = invoke.group("body")
@@ -271,7 +295,7 @@ def parse_atem(text: str, recipient: str = "") -> list[dict]:
                 key = html.unescape(parameter.group("key"))
                 if key in arguments:
                     raise ToolParseError("duplicate ATEM parameter")
-                arguments[key] = _parse_value(parameter.group("value"))
+                arguments[key] = _parse_argument(parameter.group("value"), properties.get(key))
             if invoke_body[parameter_position:].strip():
                 raise ToolParseError("unexpected text after ATEM parameters")
             calls.append({"type": "function", "function": {"name": name, "arguments": arguments}})
@@ -449,7 +473,7 @@ class MuseGlimmerParser:
     def _close_tool(self, events: list, emit: bool) -> None:
         text = self.tool_body
         self.tool_body = ""
-        calls = parse_atem(text, self.recipient)
+        calls = parse_atem(text, self.recipient, self.functions)
         for call in calls:
             self._validate_call(call)
         for call in calls:
