@@ -1,5 +1,6 @@
 #pragma once
 
+#include <shelf/components/gpu_mcu/active_slot_table.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/arch/ple/ple_gather.h>
 #include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
@@ -280,7 +281,7 @@ struct alignas(16) McuBatchMtpHeadArgs {
     uint32_t max_unique = 0u;
     float* full_logits = nullptr;
     uint32_t full_vocab = 0u;
-    uint32_t reserved0 = 0u;
+    uint32_t layout_rows = 0u;
 };
 
 struct alignas(64) McuBatchMtpSlotSamplingState {
@@ -290,6 +291,8 @@ struct alignas(64) McuBatchMtpSlotSamplingState {
     float presence_penalty[kBatchMtpMaxSlots]{};
     uint64_t seed[kBatchMtpMaxSlots]{};
     uint64_t sample_index[kBatchMtpMaxSlots]{};
+    uint32_t orig_slot[kBatchMtpMaxSlots]{};
+    uint32_t has_orig_slot = 0u;
     uint32_t* presence_bitsets = nullptr;
     uint32_t presence_bitset_words = 0u;
     uint32_t top_k = 0u;
@@ -316,7 +319,7 @@ struct alignas(16) McuBatchMtpSampleArgs {
     uint32_t is_draft = 0u;
     uint32_t draft_step_idx = 0u;
     uint32_t parts = kBatchMtpSampleParts;
-    uint32_t reserved0 = 0u;
+    uint32_t layout_rows = 0u;
 };
 
 struct alignas(16) McuBatchMtpDraftStepArgs {
@@ -413,6 +416,7 @@ struct alignas(16) McuBatchMtpGdnFlushArgs {
     uint32_t bank = 0u;
     uint32_t bank_row_stride = kBatchMtpGdnBankRows;
     uint32_t count = 0u;
+    uint32_t clear_anchor = 1u;
     uint32_t slots[kBatchMtpMaxSlots]{};
     uint32_t row_begin[kBatchMtpMaxSlots]{};
     uint32_t committed[kBatchMtpMaxSlots]{};
@@ -432,6 +436,8 @@ struct alignas(64) McuBatchMtpAcceptOutput {
     uint32_t total_verify_rows = 0u;
     uint32_t error_code = 0u;
     uint32_t stop_reason = 0u;
+    uint32_t repack_events = 0u;
+    uint32_t partial_exits = 0u;
     uint32_t slot_emitted_count[kBatchMtpMaxSlots]{};
     uint32_t slot_proposed_drafts[kBatchMtpMaxSlots]{};
     uint32_t slot_accepted_drafts[kBatchMtpMaxSlots]{};
@@ -474,6 +480,25 @@ struct alignas(16) McuBatchMtpAcceptArgs {
     McuShadowNgramState* shadow_ngram = nullptr;
     McuBatchMtpAcceptOutput* output = nullptr;
     uint32_t* loop_continue_flag = nullptr;
+    uint32_t* skip_flush_and_continue_flag = nullptr;
+    McuActiveSlotTable<kBatchMtpMaxSlots>* slot_table = nullptr;
+    const uint32_t* host_yield_requested = nullptr;
+    uint32_t* verify_slots = nullptr;
+    McuBatchMtpDraftArgs* draft1_args = nullptr;
+    McuBatchMtpDraftArgs* draft2_args = nullptr;
+    McuBatchMtpHeadArgs* draft0_head_args = nullptr;
+    McuBatchMtpHeadArgs* draft1_head_args = nullptr;
+    McuBatchMtpHeadArgs* draft2_head_args = nullptr;
+    McuBatchMtpHeadArgs* verify_head_args = nullptr;
+    McuBatchMtpDraftStepArgs* ngram_prep_args = nullptr;
+    McuBatchMtpDraftStepArgs* draft0_step_args = nullptr;
+    McuBatchMtpDraftStepArgs* draft1_step_args = nullptr;
+    McuBatchMtpDraftStepArgs* draft2_step_args = nullptr;
+    McuBatchMtpSampleArgs* draft0_sample_args = nullptr;
+    McuBatchMtpSampleArgs* draft1_sample_args = nullptr;
+    McuBatchMtpSampleArgs* draft2_sample_args = nullptr;
+    McuBatchMtpSampleArgs* verify_sample_args = nullptr;
+    McuBatchMtpVerifyArgs* verify_args = nullptr;
     const ::shelf::bf16_t* verify_wide_hidden = nullptr;
     uint8_t* slot_hidden_cache_dst[kBatchMtpMaxSlots]{};
     uint32_t* cur_target_pos = nullptr;

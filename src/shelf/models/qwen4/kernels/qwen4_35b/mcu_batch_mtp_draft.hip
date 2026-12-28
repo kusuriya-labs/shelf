@@ -4896,13 +4896,14 @@ __device__ __forceinline__ void bm_hs_fwd_wmma_body(const mcu::McuBatchMtpHeadAr
     const uint32_t col = lane & 15u;
     const uint32_t half = lane >> 4u;
     const uint32_t rows = a->rows;
+    const uint32_t layout_rows = a->layout_rows != 0u ? a->layout_rows : rows;
     const uint32_t vocab = a->vocab;
     const uint32_t hidden = a->hidden_size;
     const uint32_t groups = hidden >> 7u;
     const uint32_t nb = vocab >> 7u;
     const uint32_t j = blockIdx.x * 128u + wave * 16u + col;
 
-    const BmHsOffsets off = bm_hs_offsets(rows, vocab, hidden, a->hot);
+    const BmHsOffsets off = bm_hs_offsets(layout_rows, vocab, hidden, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
     const float* gbias = reinterpret_cast<const float*>(sb + off.gbias);
     float* bmax = reinterpret_cast<float*>(sb + off.bmax);
@@ -5319,7 +5320,8 @@ void shelf_gpu_mcu_batch_hs_rotate_prep(const mcu::McuBatchMtpHeadArgs* a) {
     const uint32_t wave = tid >> 5u;
     const uint32_t groups = a->hidden_size >> 7u;
     if (r < a->rows && g < groups) {
-        const BmHsOffsets off = bm_hs_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
+        const uint32_t layout_rows = a->layout_rows != 0u ? a->layout_rows : a->rows;
+        const BmHsOffsets off = bm_hs_offsets(layout_rows, a->vocab, a->hidden_size, a->hot);
         auto* sb = static_cast<uint8_t*>(a->scratch);
         __shared__ int8_t s_q[128];
         __shared__ float s_scale;
@@ -5358,7 +5360,7 @@ void shelf_gpu_mcu_batch_hs_rotate_prep(const mcu::McuBatchMtpHeadArgs* a) {
                 s_scale = sc;
                 a->x_scales[static_cast<size_t>(r) * a->scale_stride + g] = sc;
             }
-            if (a->rows > 4u) {
+            if (layout_rows > 4u) {
                 int32_t isum = static_cast<int32_t>(c0) + static_cast<int32_t>(c1) +
                                static_cast<int32_t>(c2) + static_cast<int32_t>(c3);
 #pragma unroll
@@ -5369,7 +5371,7 @@ void shelf_gpu_mcu_batch_hs_rotate_prep(const mcu::McuBatchMtpHeadArgs* a) {
                 }
             }
         }
-        if (a->rows <= 4u) {
+        if (layout_rows <= 4u) {
             lds_barrier();
             auto* xh = reinterpret_cast<_Float16*>(sb + off.xh);
             auto* gscale = reinterpret_cast<float*>(sb + off.gscale);
@@ -5399,13 +5401,14 @@ void shelf_gpu_mcu_batch_hs_fwd_r4(const mcu::McuBatchMtpHeadArgs* a) {
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5u;
     const uint32_t rows = a->rows;
+    const uint32_t layout_rows = a->layout_rows != 0u ? a->layout_rows : rows;
     const uint32_t vocab = a->vocab;
     const uint32_t hidden = a->hidden_size;
     const uint32_t groups = hidden >> 7u;
     const uint32_t nb = vocab >> 7u;
     const uint32_t j = blockIdx.x * 128u + tid;
 
-    const BmHsOffsets off = bm_hs_offsets(rows, vocab, hidden, a->hot);
+    const BmHsOffsets off = bm_hs_offsets(layout_rows, vocab, hidden, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
     const auto* xh = reinterpret_cast<const _Float16*>(sb + off.xh);
     const auto* gscale = reinterpret_cast<const float*>(sb + off.gscale);
@@ -5517,7 +5520,8 @@ void shelf_gpu_mcu_batch_hs_pick(const mcu::McuBatchMtpHeadArgs* a) {
     __shared__ int cand_i[128];
     __shared__ uint32_t sh_meta[8];
 
-    const BmHsOffsets off = bm_hs_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
+    const uint32_t layout_rows = a->layout_rows != 0u ? a->layout_rows : a->rows;
+    const BmHsOffsets off = bm_hs_offsets(layout_rows, a->vocab, a->hidden_size, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
     const float* bmax = reinterpret_cast<const float*>(sb + off.bmax);
     int32_t* list = reinterpret_cast<int32_t*>(sb + off.list);
@@ -5526,7 +5530,7 @@ void shelf_gpu_mcu_batch_hs_pick(const mcu::McuBatchMtpHeadArgs* a) {
     uint32_t* unique_count = reinterpret_cast<uint32_t*>(sb + off.unique_count);
     const int nb = static_cast<int>(a->vocab >> 7u);
     const int hot = static_cast<int>(a->hot);
-    const bool single_row = (a->rows == 1u);
+    const bool single_row = (layout_rows == 1u);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
@@ -5769,12 +5773,13 @@ void shelf_gpu_mcu_batch_hs_pick(const mcu::McuBatchMtpHeadArgs* a) {
 extern "C" __global__ __launch_bounds__(256)
 void shelf_gpu_mcu_batch_hs_dedup(const mcu::McuBatchMtpHeadArgs* a) {
     mcu::mcu_chain_wait_1d<true>();
-    if (a->rows > 1u) {
+    const uint32_t layout_rows = a->layout_rows != 0u ? a->layout_rows : a->rows;
+    if (layout_rows > 1u) {
         __shared__ uint32_t seen_lo[kHeadScreenMaxBlocks];
         __shared__ uint32_t seen_hi[kHeadScreenMaxBlocks];
         __shared__ uint32_t wave_totals[8];
         __shared__ uint32_t wave_bases[8];
-        const BmHsOffsets off = bm_hs_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
+        const BmHsOffsets off = bm_hs_offsets(layout_rows, a->vocab, a->hidden_size, a->hot);
         auto* sb = static_cast<uint8_t*>(a->scratch);
         const int32_t* list = reinterpret_cast<const int32_t*>(sb + off.list);
         int32_t* unique_blocks = reinterpret_cast<int32_t*>(sb + off.unique_blocks);
@@ -5850,11 +5855,12 @@ extern "C" __global__ __launch_bounds__(256)
 void shelf_gpu_mcu_batch_hs_refine_argmax(const mcu::McuBatchMtpHeadArgs* a) {
     mcu::mcu_chain_wait_1d<true>();
     const uint32_t rows = a->rows;
+    const uint32_t layout_rows = a->layout_rows != 0u ? a->layout_rows : rows;
     const uint32_t max_unique = a->max_unique;
     const bool write_full = (a->full_logits != nullptr);
     const bool full_vocab = write_full && (a->full_vocab != 0u);
     const uint32_t nb = a->vocab >> 7u;
-    const BmHsOffsets off = bm_hs_offsets(rows, a->vocab, a->hidden_size, a->hot);
+    const BmHsOffsets off = bm_hs_offsets(layout_rows, a->vocab, a->hidden_size, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
     const int32_t* unique_blocks = reinterpret_cast<const int32_t*>(sb + off.unique_blocks);
     const uint64_t* row_masks = reinterpret_cast<const uint64_t*>(sb + off.row_masks);
@@ -6298,8 +6304,13 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
     __shared__ int32_t pending_arr[mcu::kBatchMtpMaxSlots];
     __shared__ uint32_t last_pos_arr[mcu::kBatchMtpMaxSlots];
     __shared__ int32_t sh_comm_toks[mcu::kBatchMtpMaxSlots][mcu::kBatchMtpMaxDrafts + 1u];
+    __shared__ uint32_t sh_orig_slot[mcu::kBatchMtpMaxSlots];
+    __shared__ uint32_t sh_compacted_from[mcu::kBatchMtpMaxSlots];
     __shared__ uint32_t sh_err;
     __shared__ uint32_t sh_can_continue;
+    __shared__ uint32_t sh_old_active;
+    __shared__ uint32_t sh_new_active;
+    __shared__ uint32_t sh_alive_mask;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
@@ -6361,20 +6372,47 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
         }
         sh_err = err;
         sh_can_continue = 0u;
+        sh_old_active = active;
+        sh_new_active = 0u;
+        sh_alive_mask = 0u;
+        mcu::McuActiveSlotTable<mcu::kBatchMtpMaxSlots>* st_tbl = a->slot_table;
+        for (uint32_t s = 0u; s < active; ++s) {
+            sh_orig_slot[s] = (st_tbl != nullptr) ? st_tbl->orig_slot[s] : s;
+            sh_compacted_from[s] = s;
+        }
         if (err != 0u) {
             out->error_code = err;
             if (a->rollback_args) a->rollback_args->count = 0u;
-            if (a->gdn_flush_args) a->gdn_flush_args->count = 0u;
+            if (a->gdn_flush_args) {
+                a->gdn_flush_args->count = 0u;
+                a->gdn_flush_args->clear_anchor = 1u;
+            }
             if (a->copy_hidden_args) a->copy_hidden_args->count = 0u;
-            *a->loop_continue_flag = 0u;
+            if (a->skip_flush_and_continue_flag != nullptr) {
+                __scoped_atomic_store_n(a->skip_flush_and_continue_flag, 0u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            }
+            __scoped_atomic_store_n(a->loop_continue_flag, 0u,
+                                    __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
         } else {
             uint32_t rb_cnt = 0u;
-            bool can_continue = (round_idx + 1u) < a->max_rounds;
+            const bool host_yield =
+                (a->host_yield_requested != nullptr &&
+                 __scoped_atomic_load_n(a->host_yield_requested, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM) != 0u) ||
+                (st_tbl != nullptr &&
+                 __scoped_atomic_load_n(&st_tbl->host_yield_requested, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM) != 0u);
+            const bool want_more_rounds = ((round_idx + 1u) < a->max_rounds) && !host_yield;
+            const bool can_repack =
+                (st_tbl != nullptr && a->skip_flush_and_continue_flag != nullptr &&
+                 a->verify_slots != nullptr && a->verify_args != nullptr);
+            uint32_t alive_mask = 0u;
+            uint32_t alive_cnt = 0u;
 
             for (uint32_t s = 0u; s < active; ++s) {
+                const uint32_t orig_s = sh_orig_slot[s];
                 const uint32_t rb = s * vstride;
                 const uint32_t old_pos = a->cur_target_pos[s];
-                uint32_t emitted_tot = out->slot_emitted_count[s];
+                uint32_t emitted_tot = out->slot_emitted_count[orig_s];
                 const uint32_t rem = a->slot_remaining_tokens[s];
                 const bool ign_eos = (a->slot_ignore_eos[s] != 0u);
 
@@ -6386,13 +6424,15 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                     const int32_t st = sh_sampled[rb + i];
                     last_tok = st;
                     if (emitted_tot < mcu::kBatchMtpEmittedCap) {
-                        out->slot_emitted[s][emitted_tot] = st;
+                        out->slot_emitted[orig_s][emitted_tot] = st;
                     }
                     if (a->sampling != nullptr && a->sampling->any_presence_penalty != 0u &&
                         a->sampling->presence_bitsets != nullptr) {
+                        const uint32_t bs_slot =
+                            (a->sampling->has_orig_slot != 0u) ? a->sampling->orig_slot[s] : s;
                         mcu::sampling::presence_bitset_set(
                             a->sampling->presence_bitsets +
-                                static_cast<size_t>(s) * a->sampling->presence_bitset_words,
+                                static_cast<size_t>(bs_slot) * a->sampling->presence_bitset_words,
                             a->sampling->presence_bitset_words,
                             a->sampling->vocab_size, st);
                     }
@@ -6419,23 +6459,23 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                 pending_arr[s] = last_tok;
                 last_pos_arr[s] = old_pos;
 
-                out->slot_emitted_count[s] = emitted_tot;
-                out->slot_proposed_drafts[s] += drafts;
-                out->slot_accepted_drafts[s] += accepted;
-                out->slot_verify_rows[s] += vstride;
-                if (accepted == drafts) out->slot_full_accepts[s] += 1u;
-                else out->slot_partial_accepts[s] += 1u;
-                out->slot_pending_token[s] = last_tok;
-                out->slot_finished[s] = finished ? 1u : 0u;
+                out->slot_emitted_count[orig_s] = emitted_tot;
+                out->slot_proposed_drafts[orig_s] += drafts;
+                out->slot_accepted_drafts[orig_s] += accepted;
+                out->slot_verify_rows[orig_s] += vstride;
+                if (accepted == drafts) out->slot_full_accepts[orig_s] += 1u;
+                else out->slot_partial_accepts[orig_s] += 1u;
+                out->slot_pending_token[orig_s] = last_tok;
+                out->slot_finished[orig_s] = finished ? 1u : 0u;
 
                 const uint32_t new_pos = old_pos + committed;
                 a->cur_target_pos[s] = new_pos;
-                out->slot_final_target_pos[s] = new_pos;
-                out->slot_final_last_pos[s] = old_pos;
-                out->slot_final_last_len[s] = committed;
+                out->slot_final_target_pos[orig_s] = new_pos;
+                out->slot_final_last_pos[orig_s] = old_pos;
+                out->slot_final_last_len[orig_s] = committed;
                 for (uint32_t k = 0u; k < committed; ++k) {
                     const int32_t tv = a->verify_tokens[rb + k];
-                    out->slot_final_last_tokens[s][k] = tv;
+                    out->slot_final_last_tokens[orig_s][k] = tv;
                     sh_comm_toks[s][k] = tv;
                 }
 
@@ -6462,27 +6502,46 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                     ++rb_cnt;
                 }
 
-                if (a->anchor != nullptr) {
-                    a->anchor->prev_slot_id[s] = a->slot_seq_id[s];
-                    a->anchor->prev_row_begin[s] = rb;
-                    a->anchor->prev_committed[s] = committed;
-                }
-
-                if (finished ||
-                    (emitted_tot + drafts >= rem) ||
-                    (emitted_tot + vstride > mcu::kBatchMtpEmittedCap) ||
-                    (new_pos + vstride > a->slot_max_target_pos[s]) ||
-                    (new_pos + vstride > a->slot_max_draft_pos[s])) {
-                    can_continue = false;
+                const bool rem_allows_next = can_repack ? true : (emitted_tot + drafts < rem);
+                const bool slot_can_continue =
+                    !finished &&
+                    rem_allows_next &&
+                    (emitted_tot + vstride <= mcu::kBatchMtpEmittedCap) &&
+                    (new_pos + vstride <= a->slot_max_target_pos[s]) &&
+                    (new_pos + vstride <= a->slot_max_draft_pos[s]);
+                if (slot_can_continue) {
+                    alive_mask |= (1u << s);
+                    ++alive_cnt;
                 }
             }
 
             if (a->rollback_args != nullptr) a->rollback_args->count = rb_cnt;
-            if (a->anchor != nullptr) a->anchor->prev_slot_count = active;
-            sh_can_continue = can_continue ? 1u : 0u;
 
-            if (can_continue) {
-                if (a->anchor != nullptr) a->anchor->cur_bank ^= 1u;
+            const bool do_continue = want_more_rounds &&
+                (can_repack ? (alive_cnt > 0u) : (alive_cnt == active));
+            const bool need_partial_flush = do_continue && (alive_cnt < active);
+
+            sh_can_continue = do_continue ? 1u : 0u;
+            sh_alive_mask = alive_mask;
+            sh_new_active = do_continue ? alive_cnt : 0u;
+
+            if (do_continue && !need_partial_flush) {
+                if (a->anchor != nullptr) {
+                    for (uint32_t s = 0u; s < active; ++s) {
+                        a->anchor->prev_slot_id[s] = a->slot_seq_id[s];
+                        a->anchor->prev_row_begin[s] = s * vstride;
+                        a->anchor->prev_committed[s] = committed_arr[s];
+                    }
+                    a->anchor->prev_slot_count = active;
+                    a->anchor->cur_bank ^= 1u;
+                }
+                if (a->gdn_flush_args != nullptr) {
+                    a->gdn_flush_args->count = 0u;
+                    a->gdn_flush_args->clear_anchor = 0u;
+                }
+                if (a->copy_hidden_args != nullptr) {
+                    a->copy_hidden_args->count = 0u;
+                }
                 uint32_t d0_row = 0u;
                 for (uint32_t s = 0u; s < active; ++s) {
                     const uint32_t rb = s * vstride;
@@ -6491,7 +6550,7 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                         a->verify_wide_hidden + static_cast<size_t>(rb) * kW;
                     for (uint32_t k = 0u; k < comm; ++k) {
                         a->draft0_tokens[d0_row] =
-                            (k + 1u < comm) ? a->verify_tokens[rb + k + 1u] : pending_arr[s];
+                            (k + 1u < comm) ? sh_comm_toks[s][k + 1u] : pending_arr[s];
                         a->draft0_positions[d0_row] = last_pos_arr[s] + k;
                         a->draft0_row_slot[d0_row] = static_cast<uint8_t>(s);
                         a->draft0_row_hidden_off[d0_row] = static_cast<uint8_t>(k);
@@ -6505,11 +6564,176 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                     }
                 }
                 a->draft0_args->total_rows = d0_row;
-                *a->loop_continue_flag = 1u;
+                if (a->skip_flush_and_continue_flag != nullptr) {
+                    __scoped_atomic_store_n(a->skip_flush_and_continue_flag, 1u,
+                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+                __scoped_atomic_store_n(a->loop_continue_flag, 1u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            } else if (do_continue && need_partial_flush) {
+                const uint32_t pre_flip_bank = (a->anchor != nullptr) ? a->anchor->cur_bank : 0u;
+                uint32_t flush_cnt = 0u;
+                uint32_t anchor_cnt = 0u;
+                for (uint32_t s = 0u; s < active; ++s) {
+                    if ((alive_mask & (1u << s)) != 0u) {
+                        if (a->anchor != nullptr) {
+                            a->anchor->prev_slot_id[anchor_cnt] = a->slot_seq_id[s];
+                            a->anchor->prev_row_begin[anchor_cnt] = s * vstride;
+                            a->anchor->prev_committed[anchor_cnt] = committed_arr[s];
+                            ++anchor_cnt;
+                        }
+                    } else {
+                        if (a->gdn_flush_args != nullptr) {
+                            a->gdn_flush_args->slots[flush_cnt] = a->slot_seq_id[s];
+                            a->gdn_flush_args->row_begin[flush_cnt] = s * vstride;
+                            a->gdn_flush_args->committed[flush_cnt] = committed_arr[s];
+                        }
+                        if (a->copy_hidden_args != nullptr) {
+                            a->copy_hidden_args->dst_ptrs[flush_cnt] = a->slot_hidden_cache_dst[s];
+                            a->copy_hidden_args->src_row_begin[flush_cnt] = s * vstride;
+                            a->copy_hidden_args->row_counts[flush_cnt] = committed_arr[s];
+                        }
+                        ++flush_cnt;
+                    }
+                }
+                if (a->gdn_flush_args != nullptr) {
+                    a->gdn_flush_args->bank = pre_flip_bank;
+                    a->gdn_flush_args->count = flush_cnt;
+                    a->gdn_flush_args->clear_anchor = 0u;
+                }
+                if (a->copy_hidden_args != nullptr) {
+                    a->copy_hidden_args->count = flush_cnt;
+                }
+                if (a->anchor != nullptr) {
+                    a->anchor->prev_slot_count = anchor_cnt;
+                    a->anchor->cur_bank ^= 1u;
+                }
+
+                uint32_t compacted_from[mcu::kBatchMtpMaxSlots]{};
+                const uint32_t new_active = mcu::mcu_repack_active_slots(
+                    *st_tbl, alive_mask, compacted_from);
+                const uint32_t new_verify_rows = new_active * vstride;
+                for (uint32_t d = 0u; d < new_active; ++d) {
+                    sh_compacted_from[d] = compacted_from[d];
+                }
+
+                uint32_t d0_row = 0u;
+                for (uint32_t d = 0u; d < new_active; ++d) {
+                    const uint32_t src = compacted_from[d];
+                    const uint32_t old_rb = src * vstride;
+                    const uint32_t new_rb = d * vstride;
+                    const uint32_t comm = committed_arr[src];
+                    a->draft0_args->slot_hidden_in_ptrs[d] =
+                        a->verify_wide_hidden + static_cast<size_t>(old_rb) * kW;
+                    for (uint32_t k = 0u; k < comm; ++k) {
+                        a->draft0_tokens[d0_row] =
+                            (k + 1u < comm) ? sh_comm_toks[src][k + 1u] : pending_arr[src];
+                        a->draft0_positions[d0_row] = last_pos_arr[src] + k;
+                        a->draft0_row_slot[d0_row] = static_cast<uint8_t>(d);
+                        a->draft0_row_hidden_off[d0_row] = static_cast<uint8_t>(k);
+                        ++d0_row;
+                    }
+                    a->draft0_args->slot_last_row[d] = d0_row - 1u;
+
+                    const uint32_t seq_id = a->slot_seq_id[src];
+                    const uint32_t np = a->cur_target_pos[src];
+                    a->verify_tokens[new_rb] = pending_arr[src];
+                    for (uint32_t k = 0u; k <= drafts; ++k) {
+                        a->verify_positions[new_rb + k] = np + k;
+                        a->verify_slots[new_rb + k] = seq_id;
+                    }
+
+                    a->cur_target_pos[d] = np;
+                    a->slot_seq_id[d] = seq_id;
+                    a->slot_hidden_cache_dst[d] = a->slot_hidden_cache_dst[src];
+                    a->slot_max_target_pos[d] = a->slot_max_target_pos[src];
+                    a->slot_max_draft_pos[d] = a->slot_max_draft_pos[src];
+                    a->slot_remaining_tokens[d] = a->slot_remaining_tokens[src];
+                    a->slot_ignore_eos[d] = a->slot_ignore_eos[src];
+
+                    a->draft0_args->slot_block_tables[d] = a->draft0_args->slot_block_tables[src];
+                    a->draft0_args->slot_kv_valid_from[d] = a->draft0_args->slot_kv_valid_from[src];
+                    a->draft0_args->slot_sink_valid[d] = a->draft0_args->slot_sink_valid[src];
+                    if (a->draft1_args != nullptr) {
+                        a->draft1_args->slot_block_tables[d] = a->draft1_args->slot_block_tables[src];
+                        a->draft1_args->slot_kv_valid_from[d] = a->draft1_args->slot_kv_valid_from[src];
+                        a->draft1_args->slot_sink_valid[d] = a->draft1_args->slot_sink_valid[src];
+                    }
+                    if (a->draft2_args != nullptr) {
+                        a->draft2_args->slot_block_tables[d] = a->draft2_args->slot_block_tables[src];
+                        a->draft2_args->slot_kv_valid_from[d] = a->draft2_args->slot_kv_valid_from[src];
+                        a->draft2_args->slot_sink_valid[d] = a->draft2_args->slot_sink_valid[src];
+                    }
+                    if (a->ple_args != nullptr) {
+                        a->ple_args->slot_prefix_tail_len[d] = a->ple_args->slot_prefix_tail_len[src];
+                        for (uint32_t j = 0u; j < 8u; ++j) {
+                            a->ple_args->slot_prefix_tail[d][j] = a->ple_args->slot_prefix_tail[src][j];
+                        }
+                    }
+                    if (a->sampling != nullptr) {
+                        a->sampling->temperature[d] = a->sampling->temperature[src];
+                        a->sampling->top_p[d] = a->sampling->top_p[src];
+                        a->sampling->min_p[d] = a->sampling->min_p[src];
+                        a->sampling->presence_penalty[d] = a->sampling->presence_penalty[src];
+                        a->sampling->seed[d] = a->sampling->seed[src];
+                        a->sampling->sample_index[d] = a->sampling->sample_index[src];
+                        a->sampling->orig_slot[d] = a->sampling->orig_slot[src];
+                    }
+                }
+
+                a->active_slots = new_active;
+                a->draft0_args->active_slots = new_active;
+                a->draft0_args->total_rows = d0_row;
+                if (a->draft1_args != nullptr) {
+                    a->draft1_args->active_slots = new_active;
+                    a->draft1_args->total_rows = new_active;
+                }
+                if (a->draft2_args != nullptr) {
+                    a->draft2_args->active_slots = new_active;
+                    a->draft2_args->total_rows = new_active;
+                }
+                if (a->draft0_head_args != nullptr) a->draft0_head_args->rows = new_active;
+                if (a->draft1_head_args != nullptr) a->draft1_head_args->rows = new_active;
+                if (a->draft2_head_args != nullptr) a->draft2_head_args->rows = new_active;
+                if (a->verify_head_args != nullptr) a->verify_head_args->rows = new_verify_rows;
+                if (a->ngram_prep_args != nullptr) a->ngram_prep_args->active_slots = new_active;
+                if (a->draft0_step_args != nullptr) a->draft0_step_args->active_slots = new_active;
+                if (a->draft1_step_args != nullptr) a->draft1_step_args->active_slots = new_active;
+                if (a->draft2_step_args != nullptr) a->draft2_step_args->active_slots = new_active;
+                if (a->draft0_sample_args != nullptr) {
+                    a->draft0_sample_args->rows = new_active;
+                    a->draft0_sample_args->active_slots = new_active;
+                }
+                if (a->draft1_sample_args != nullptr) {
+                    a->draft1_sample_args->rows = new_active;
+                    a->draft1_sample_args->active_slots = new_active;
+                }
+                if (a->draft2_sample_args != nullptr) {
+                    a->draft2_sample_args->rows = new_active;
+                    a->draft2_sample_args->active_slots = new_active;
+                }
+                if (a->verify_sample_args != nullptr) {
+                    a->verify_sample_args->rows = new_verify_rows;
+                    a->verify_sample_args->active_slots = new_active;
+                }
+                if (a->ple_args != nullptr) a->ple_args->active_slots = new_active;
+                a->verify_args->base.rows = new_verify_rows;
+
+                out->repack_events += 1u;
+                out->partial_exits += flush_cnt;
+
+                __scoped_atomic_store_n(a->skip_flush_and_continue_flag, 0u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                __scoped_atomic_store_n(a->loop_continue_flag, 1u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             } else {
+                if (a->anchor != nullptr) {
+                    a->anchor->prev_slot_count = active;
+                }
                 if (a->gdn_flush_args != nullptr && a->anchor != nullptr) {
                     a->gdn_flush_args->bank = a->anchor->cur_bank;
                     a->gdn_flush_args->count = active;
+                    a->gdn_flush_args->clear_anchor = 1u;
                     for (uint32_t s = 0u; s < active; ++s) {
                         a->gdn_flush_args->slots[s] = a->slot_seq_id[s];
                         a->gdn_flush_args->row_begin[s] = s * vstride;
@@ -6524,16 +6748,22 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                         a->copy_hidden_args->row_counts[s] = committed_arr[s];
                     }
                 }
-                *a->loop_continue_flag = 0u;
+                if (a->skip_flush_and_continue_flag != nullptr) {
+                    __scoped_atomic_store_n(a->skip_flush_and_continue_flag, 0u,
+                                            __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+                }
+                __scoped_atomic_store_n(a->loop_continue_flag, 0u,
+                                        __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
             }
         }
     }
     lds_barrier();
     if (sh_err == 0u && a->shadow_ngram != nullptr) {
-        const uint32_t active = a->active_slots;
+        const uint32_t old_active = sh_old_active;
+        const uint32_t new_active = sh_new_active;
         const uint32_t drafts = a->drafts;
         mcu::McuBatchMtpAcceptOutput* out = a->output;
-        for (uint32_t s = warp; s < active; s += 8u) {
+        for (uint32_t s = warp; s < old_active; s += 8u) {
             if (lane == 0u) {
                 mcu::McuShadowNgramState* ng = &a->shadow_ngram[s];
                 if (ng->enabled != 0u) {
@@ -6545,15 +6775,27 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_accept_step(mcu::McuBatchMtpAcceptArgs* a
                             ng->ring, ng->buckets3, ng->buckets4, ng->total_tokens,
                             sh_comm_toks[s][k]);
                     }
-                    if (sh_can_continue == 0u && out != nullptr) {
-                        out->slot_ngram_total_tokens[s] = ng->total_tokens;
-                        out->slot_ngram_copy_mode[s] = ng->copy_mode;
-                        out->slot_ngram_copy_streak[s] = ng->copy_streak;
-                        out->slot_ngram_fail_streak[s] = ng->fail_streak;
-                        out->slot_ngram_replace_hits[s] = ng->hits_replace;
-                        out->slot_ngram_extend_hits[s] = ng->hits_extend;
-                        out->slot_ngram_full_skip_hits[s] = ng->hits_full_skip;
+                    const bool slot_exited =
+                        (sh_can_continue == 0u) || ((sh_alive_mask & (1u << s)) == 0u);
+                    if (slot_exited && out != nullptr) {
+                        const uint32_t orig_s = sh_orig_slot[s];
+                        out->slot_ngram_total_tokens[orig_s] = ng->total_tokens;
+                        out->slot_ngram_copy_mode[orig_s] = ng->copy_mode;
+                        out->slot_ngram_copy_streak[orig_s] = ng->copy_streak;
+                        out->slot_ngram_fail_streak[orig_s] = ng->fail_streak;
+                        out->slot_ngram_replace_hits[orig_s] = ng->hits_replace;
+                        out->slot_ngram_extend_hits[orig_s] = ng->hits_extend;
+                        out->slot_ngram_full_skip_hits[orig_s] = ng->hits_full_skip;
                     }
+                }
+            }
+        }
+        lds_barrier();
+        if (tid == 0u && sh_can_continue != 0u && new_active < old_active) {
+            for (uint32_t d = 0u; d < new_active; ++d) {
+                const uint32_t src = sh_compacted_from[d];
+                if (d != src) {
+                    a->shadow_ngram[d] = a->shadow_ngram[src];
                 }
             }
         }
@@ -6721,7 +6963,8 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_gdn_flush(const mcu::McuBatchMtpGdnFlushA
             }
         }
     }
-    if (g_cta == 0u && entry == 0u && layer == 0u && tid == 0u && a->anchor != nullptr) {
+    if (g_cta == 0u && entry == 0u && layer == 0u && tid == 0u &&
+        a->anchor != nullptr && a->clear_anchor != 0u) {
         a->anchor->prev_slot_count = 0u;
     }
     mcu::mcu_chain_done();
@@ -6750,21 +6993,23 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_sample_screened(const mcu::McuBatchMtpSam
         const uint32_t slot = a->is_draft != 0u ? row : (row / a->verify_stride);
         const uint32_t step = a->is_draft != 0u ? a->draft_step_idx : (row - slot * a->verify_stride);
         if (slot < a->active_slots && slot < mcu::kBatchMtpMaxSlots) {
-            const BmHsOffsets off = bm_hs_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
+            const uint32_t layout_rows = a->layout_rows != 0u ? a->layout_rows : a->rows;
+            const BmHsOffsets off = bm_hs_offsets(layout_rows, a->vocab, a->hidden_size, a->hot);
             const auto* sb = static_cast<const uint8_t*>(a->hs_scratch);
             const uint32_t nb = a->vocab >> 7u;
             const uint32_t eff_hot = nb < a->hot ? nb : a->hot;
-            const int32_t* block_ids = (a->rows == 1u)
+            const int32_t* block_ids = (layout_rows == 1u)
                 ? reinterpret_cast<const int32_t*>(sb + off.unique_blocks)
                 : (reinterpret_cast<const int32_t*>(sb + off.list) +
                    static_cast<size_t>(row) * a->hot);
-            const uint32_t uc = (a->rows == 1u)
+            const uint32_t uc = (layout_rows == 1u)
                 ? *reinterpret_cast<const uint32_t*>(sb + off.unique_count)
                 : eff_hot;
             const uint32_t n_blocks = uc < eff_hot ? uc : eff_hot;
+            const uint32_t bs_slot = (s->has_orig_slot != 0u) ? s->orig_slot[slot] : slot;
             const uint32_t* bitset =
                 (s->presence_bitsets != nullptr && s->presence_bitset_words != 0u)
-                    ? (s->presence_bitsets + static_cast<size_t>(slot) * s->presence_bitset_words)
+                    ? (s->presence_bitsets + static_cast<size_t>(bs_slot) * s->presence_bitset_words)
                     : nullptr;
             const int32_t* spec_toks = (a->verify_tokens != nullptr)
                 ? (a->verify_tokens + static_cast<size_t>(slot) * a->verify_stride + 1u)
@@ -6808,9 +7053,10 @@ void shelf_gpu_mcu_qwen4_35b_batch_mtp_sample_full_s1(const mcu::McuBatchMtpSamp
                 (static_cast<uint64_t>(a->vocab) * part) / parts);
             const uint32_t end = static_cast<uint32_t>(
                 (static_cast<uint64_t>(a->vocab) * (part + 1u)) / parts);
+            const uint32_t bs_slot = (s->has_orig_slot != 0u) ? s->orig_slot[slot] : slot;
             const uint32_t* bitset =
                 (s->presence_bitsets != nullptr && s->presence_bitset_words != 0u)
-                    ? (s->presence_bitsets + static_cast<size_t>(slot) * s->presence_bitset_words)
+                    ? (s->presence_bitsets + static_cast<size_t>(bs_slot) * s->presence_bitset_words)
                     : nullptr;
             const int32_t* spec_toks = (a->verify_tokens != nullptr)
                 ? (a->verify_tokens + static_cast<size_t>(slot) * a->verify_stride + 1u)

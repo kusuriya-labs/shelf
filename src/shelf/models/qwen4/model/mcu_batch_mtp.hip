@@ -53,9 +53,9 @@ using rt_ns::KernelId;
 using rt_ns::StaticParameterSlot;
 using rt_ns::WeightSlot;
 
-constexpr uint32_t kPlanNodes = 47u;
+constexpr uint32_t kPlanNodes = 48u;
 constexpr uint32_t kVariants = 20u;
-constexpr uint32_t kPtrSlots = 24u;
+constexpr uint32_t kPtrSlots = 25u;
 constexpr uint32_t kMaxHsBlocks = 2048u;
 constexpr uint32_t kMaxGdnStates = 32u;
 constexpr uint16_t kPcPleGather = 30u;
@@ -519,6 +519,7 @@ struct alignas(64) McuBatchMtpPayload {
     mcu::McuBatchMtpGdnFlushArgs gdn_flush_args{};
     mcu::McuBatchMtpCopyHiddenArgs copy_hidden_args{};
     mcu::McuBatchMtpGdnAnchorState anchor{};
+    mcu::McuActiveSlotTable<mcu::kBatchMtpMaxSlots> slot_table{};
     mcu::McuShadowNgramState shadow_ngram[mcu::kBatchMtpMaxSlots]{};
     mcu::McuBatchMtpSlotSamplingState sampling_state{};
     mcu::McuBatchMtpSampleArgs draft0_sample_args{};
@@ -545,6 +546,7 @@ struct alignas(64) McuBatchMtpPayload {
     uint32_t branch_skip_draft_flag = 0u;
     uint32_t branch_d0_skip_flag = 0u;
     uint32_t loop_continue_flag = 0u;
+    uint32_t skip_flush_and_continue_flag = 0u;
     uint32_t error_word = 0u;
 
     WeightSlot draft_weights[32]{};
@@ -808,6 +810,7 @@ struct McuBatchMtpRuntime {
         h_ptrs[21].ptr = reinterpret_cast<uint64_t>(&dev_payload->draft1_sample_args);
         h_ptrs[22].ptr = reinterpret_cast<uint64_t>(&dev_payload->draft2_sample_args);
         h_ptrs[23].ptr = reinterpret_cast<uint64_t>(&dev_payload->verify_sample_args);
+        h_ptrs[24].ptr = reinterpret_cast<uint64_t>(&dev_payload->skip_flush_and_continue_flag);
 
         std::array<mcu::McuPlanNode, kPlanNodes> h_plan{};
         std::array<mcu::McuKernargSourceDesc, kPlanNodes> h_srcs{};
@@ -883,12 +886,13 @@ struct McuBatchMtpRuntime {
         def(39u, 13u, kHwBar, 12);
         def(40u, 14u, kHwBarSig, 13);
         def(41u, 0u, mcu::kMcuNodeWaitChain, -1);
-        def(42u, 0u, mcu::kMcuNodeMtpLoopBranch, 14, 43u);
+        def(42u, 0u, mcu::kMcuNodeMtpLoopBranch, 24, 43u);
         def(43u, 15u, kHwBar, 15);
         def(44u, 16u, kHwBarSig, 16);
         def(45u, 0u, mcu::kMcuNodeWaitChain, -1);
-        h_plan[46u].flags = mcu::kMcuNodeEnd;
-        h_bind[46u].enabled = 1u;
+        def(46u, 0u, mcu::kMcuNodeMtpLoopBranch, 14, 47u);
+        h_plan[47u].flags = mcu::kMcuNodeEnd;
+        h_bind[47u].enabled = 1u;
 
         const mcu::AqlMemoryPolicy wp = mcu::kMcuAgentAqlPolicy;
         std::array<mcu::McuKernelVariantDesc, kVariants> h_vars{
@@ -2134,6 +2138,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             ha.max_unique = max_u;
             ha.full_logits = full_logits_ptr;
             ha.full_vocab = full_vocab_mode ? 1u : 0u;
+            ha.layout_rows = rows;
         };
         float* draft_logits_ptr = batch_draft_gumbel_coupling ? rt->dev_sampling_logits : nullptr;
         float* verify_logits_ptr = is_stochastic_batch ? rt->dev_sampling_logits : nullptr;
@@ -2150,6 +2155,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
             p.sampling_state.top_k = samp_decision.uniform_top_k;
             p.sampling_state.vocab_size = local_vocab;
             p.sampling_state.any_presence_penalty = any_presence_penalty ? 1u : 0u;
+            p.sampling_state.has_orig_slot = 1u;
             p.sampling_state.presence_bitsets =
                 any_presence_penalty ? rt->dev_presence_bitsets : nullptr;
             p.sampling_state.presence_bitset_words =
@@ -2162,6 +2168,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 p.sampling_state.presence_penalty[s] = dr.sampling.presence_penalty;
                 p.sampling_state.seed[s] = dr.sampling.seed;
                 p.sampling_state.sample_index[s] = dr.sample_index;
+                p.sampling_state.orig_slot[s] = s;
             }
             auto fill_sample = [&](mcu::McuBatchMtpSampleArgs& sa, uint32_t rows, uint32_t s_hot,
                                    uint32_t is_dr, uint32_t dr_idx) {
@@ -2183,6 +2190,7 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
                 sa.is_draft = is_dr;
                 sa.draft_step_idx = dr_idx;
                 sa.parts = mcu::kBatchMtpSampleParts;
+                sa.layout_rows = rows;
             };
             fill_sample(p.draft0_sample_args, active_slots, draft_hot, 1u, 0u);
             fill_sample(p.draft1_sample_args, active_slots, draft_hot, 1u, 1u);
@@ -2479,8 +2487,28 @@ Result<mtp_ns::MtpBatchStepResult> try_qwen4_35b_mcu_batch_mtp(
         p.accept_args.gdn_flush_args = &rt->dev_payload->gdn_flush_args;
         p.accept_args.copy_hidden_args = &rt->dev_payload->copy_hidden_args;
         p.accept_args.shadow_ngram = shadow_ngram_active ? rt->dev_payload->shadow_ngram : nullptr;
+        p.slot_table.init(active_slots);
         p.accept_args.output = rt->dev_accept_out;
         p.accept_args.loop_continue_flag = &rt->dev_payload->loop_continue_flag;
+        p.accept_args.skip_flush_and_continue_flag = &rt->dev_payload->skip_flush_and_continue_flag;
+        p.accept_args.slot_table = &rt->dev_payload->slot_table;
+        p.accept_args.host_yield_requested = nullptr;
+        p.accept_args.verify_slots = rt->dev_payload->verify_slots;
+        p.accept_args.draft1_args = &rt->dev_payload->draft1_args;
+        p.accept_args.draft2_args = &rt->dev_payload->draft2_args;
+        p.accept_args.draft0_head_args = &rt->dev_payload->draft0_head_args;
+        p.accept_args.draft1_head_args = &rt->dev_payload->draft1_head_args;
+        p.accept_args.draft2_head_args = &rt->dev_payload->draft2_head_args;
+        p.accept_args.verify_head_args = &rt->dev_payload->verify_head_args;
+        p.accept_args.ngram_prep_args = &rt->dev_payload->ngram_prep_args;
+        p.accept_args.draft0_step_args = &rt->dev_payload->draft0_step_args;
+        p.accept_args.draft1_step_args = &rt->dev_payload->draft1_step_args;
+        p.accept_args.draft2_step_args = &rt->dev_payload->draft2_step_args;
+        p.accept_args.draft0_sample_args = is_stochastic_batch ? &rt->dev_payload->draft0_sample_args : nullptr;
+        p.accept_args.draft1_sample_args = is_stochastic_batch ? &rt->dev_payload->draft1_sample_args : nullptr;
+        p.accept_args.draft2_sample_args = is_stochastic_batch ? &rt->dev_payload->draft2_sample_args : nullptr;
+        p.accept_args.verify_sample_args = is_stochastic_batch ? &rt->dev_payload->verify_sample_args : nullptr;
+        p.accept_args.verify_args = &rt->dev_payload->verify_args;
         p.accept_args.verify_wide_hidden = rt->dev_verify_wide_out;
         p.accept_args.cur_target_pos = rt->dev_payload->cur_target_pos;
         p.accept_args.active_slots = active_slots;
