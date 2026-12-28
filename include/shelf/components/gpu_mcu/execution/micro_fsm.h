@@ -174,6 +174,12 @@ struct alignas(64) GpuMcuFsmState {
     uint64_t stop_barrier_target = 0;
     uint32_t stop_barrier_submitted = 0;
     uint32_t stop_barrier_reserved = 0;
+    uint64_t startup_probe_target = 0;
+    uint32_t startup_probe_enabled = 0;
+    uint32_t startup_probe_submitted = 0;
+    uint32_t startup_probe_dispatch_enabled = 0;
+    uint32_t startup_probe_reserved = 0;
+    GpuMcuRetainedPacket startup_probe_packet{};
 };
 
 static_assert(offsetof(GpuMcuFsmState, reserved_ctrl) == 12u);
@@ -232,6 +238,9 @@ struct GpuMcuFsmConfig {
     const uint32_t* external_layer_count = nullptr;
     GpuMcuFsmRunContext* device_run_ctx = nullptr;
     uint32_t external_signal_agent_scope = 0;
+    uint32_t startup_probe_enabled = 0;
+    uint32_t startup_probe_dispatch_enabled = 0;
+    GpuMcuRetainedPacket startup_probe_packet{};
     uint64_t log_base = 0;
 };
 
@@ -343,6 +352,8 @@ public:
     uint64_t max_ahead() const noexcept;
     uint64_t wrap_count() const noexcept;
     uint32_t external_epoch_seen() const noexcept;
+    bool startup_probe_submitted() const noexcept;
+    uint64_t startup_probe_target() const noexcept;
     uint64_t region_start_ts() const noexcept;
     uint64_t region_end_ts() const noexcept;
     uint64_t sync_wait_ticks() const noexcept;

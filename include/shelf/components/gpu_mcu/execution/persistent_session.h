@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/infrastructure/completion.h>
 #include <shelf/components/gpu_mcu/infrastructure/worker_runtime.h>
 #include <shelf/components/gpu_mcu/workers/moe_worker_abi.h>
 
@@ -51,6 +52,27 @@ Status gpu_mcu_wait_epoch_done_with_ops(
     uint32_t timeout_ms,
     const GpuMcuEpochWaitOps& ops,
     uint32_t* out_kicks = nullptr) noexcept;
+
+struct GpuMcuStartupProbeOps {
+    Status (*start_resident)(void* user_data) noexcept = nullptr;
+    Status (*stop_resident)(void* user_data) noexcept = nullptr;
+    bool (*probe_submitted)(void* user_data) noexcept = nullptr;
+    uint64_t (*probe_target)(void* user_data) noexcept = nullptr;
+    bool (*probe_completed)(void* user_data) noexcept = nullptr;
+    uint64_t (*load_read_index)(void* user_data) noexcept = nullptr;
+    uint64_t (*load_write_index)(void* user_data) noexcept = nullptr;
+    bool (*ring_doorbell)(void* user_data, uint64_t doorbell_value) noexcept = nullptr;
+    void* user_data = nullptr;
+    uint32_t max_attempts = 4u;
+    uint32_t probe_timeout_ms = 250u;
+    uint32_t kick_delay_us = 50000u;
+    uint32_t retry_backoff_us = 2000u;
+};
+
+Status gpu_mcu_ensure_started_with_probe_ops(
+    const GpuMcuStartupProbeOps& ops,
+    uint32_t* out_kicks = nullptr,
+    uint32_t* out_retries = nullptr) noexcept;
 
 class GpuMcuPersistentSession {
 public:
@@ -110,6 +132,7 @@ public:
         uint32_t timeout_ms,
         uint32_t* out_kicks = nullptr) noexcept;
     uint64_t host_doorbell_kicks() const noexcept { return host_doorbell_kicks_; }
+    uint64_t startup_probe_retries() const noexcept { return startup_probe_retries_; }
 
     Status stop_and_drain_for_shutdown() noexcept;
     bool safe_to_free() const noexcept {
@@ -139,10 +162,20 @@ public:
     uint32_t* signals_dev() const noexcept { return signals_dev_; }
 
 private:
+    Status init_startup_probe_dispatch();
+
     int device_ = -1;
     uint32_t host_epoch_ = 0u;
     bool needs_post_start_kick_ = false;
     uint64_t host_doorbell_kicks_ = 0u;
+    uint64_t startup_probe_retries_ = 0u;
+    uint32_t startup_probe_gen_ = 0u;
+    bool startup_probe_dispatch_ready_ = false;
+    GpuMcuAqlCodeObject* startup_probe_code_ = nullptr;
+    GpuMcuKernargRegion startup_probe_kernarg_{};
+    GpuMcuCompletion* startup_probe_completion_host_ = nullptr;
+    GpuMcuCompletion* startup_probe_completion_dev_ = nullptr;
+    GpuMcuRetainedPacket startup_probe_packet_{};
     hipStream_t copy_stream_ = nullptr;
     GpuMcuStreamWait stream_wait_{};
     bool stream_failed_ = false;

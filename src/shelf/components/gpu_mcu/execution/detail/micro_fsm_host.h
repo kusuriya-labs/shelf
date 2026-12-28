@@ -105,7 +105,7 @@ Result<GpuMcuFsm> GpuMcuFsm::create_aql(int device, AqlCuMaskView control_cu_mas
         return Status::invalid_argument("device must be >= 0", __FILE__, __LINE__);
     }
     auto q_res = GpuMcuAqlQueue::create_with_mask(
-        device, AqlQueueOwner::Host, 64u, control_cu_mask, AqlQueuePriority::High);
+        device, AqlQueueOwner::Host, 64u, control_cu_mask, AqlQueuePriority::Normal);
     if (!q_res.ok()) return q_res.status();
     auto q = q_res.release();
 
@@ -379,6 +379,13 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
         }
         shared_mem_per_block = prop.sharedMemPerBlock;
     }
+    if (config.startup_probe_dispatch_enabled != 0u &&
+        (config.startup_probe_enabled == 0u ||
+         (config.startup_probe_packet.at32.x == 0u &&
+          config.startup_probe_packet.at32.y == 0u))) {
+        return Status::invalid_argument("invalid startup probe dispatch packet",
+                                        __FILE__, __LINE__);
+    }
     if (config.lds_budget_bytes > shared_mem_per_block) {
         return Status::invalid_argument("LDS budget exceeds device limit",
                                         __FILE__, __LINE__);
@@ -442,6 +449,9 @@ Status GpuMcuFsm::configure(const GpuMcuFsmConfig& config) {
     s->issue_wait_running = config.issue_wait_running;
     s->debug_records = config.debug_records;
     s->debug_record_count = config.debug_record_count;
+    s->startup_probe_enabled = config.startup_probe_enabled;
+    s->startup_probe_dispatch_enabled = config.startup_probe_dispatch_enabled;
+    s->startup_probe_packet = config.startup_probe_packet;
     lds_bytes_ = config.template_source != 0u ? config.lds_budget_bytes : 0u;
     return Status::make_ok();
 }
@@ -489,6 +499,8 @@ Status GpuMcuFsm::start() {
     host_state_->stop_barrier_signal_handle = 0u;
     host_state_->stop_barrier_target = 0u;
     host_state_->stop_barrier_submitted = 0u;
+    host_state_->startup_probe_target = 0u;
+    host_state_->startup_probe_submitted = 0u;
     requested_runs_ = 0u;
     std::atomic_thread_fence(std::memory_order_release);
     if (has_host_ops_) {
@@ -695,6 +707,16 @@ uint32_t GpuMcuFsm::external_epoch_seen() const noexcept {
     if (host_state_ == nullptr) return 0;
     return std::atomic_ref<uint32_t>(host_state_->external_epoch_seen)
         .load(std::memory_order_acquire);
+}
+
+bool GpuMcuFsm::startup_probe_submitted() const noexcept {
+    if (host_state_ == nullptr) return false;
+    return load_u32(&host_state_->startup_probe_submitted) != 0u;
+}
+
+uint64_t GpuMcuFsm::startup_probe_target() const noexcept {
+    if (host_state_ == nullptr) return 0u;
+    return load_u64(&host_state_->startup_probe_target);
 }
 
 uint64_t GpuMcuFsm::wrap_count() const noexcept {

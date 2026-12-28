@@ -1093,6 +1093,12 @@ Status try_muse_glimmer_mcu(
     dyn.tp_peer_inbox = is_tp2 ? ctx.tp_fg_peer_inbox : nullptr;
     dyn.tp_aborted = is_tp2 ? ctx.tp_fg4_aborted : nullptr;
 
+    if (const Status sst = rt->session.ensure_started(stream); !sst.ok()) {
+        rt->initialized = false;
+        if (has_tp_barrier) tp_barrier->abort(sst);
+        return sst;
+    }
+
     if (has_tp_barrier) {
         auto ag = tp_barrier->agree_on_megakernel(true);
         if (!ag.ok()) return ag.status();
@@ -1112,6 +1118,7 @@ Status try_muse_glimmer_mcu(
         if (hipStreamQuery(stream) != hipSuccess) {
             if (const Status wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) {
                 rt->initialized = false;
+                if (has_tp_barrier) tp_barrier->abort(wst);
                 (void)rt->session.stop_resident();
                 return wst;
             }
@@ -1202,8 +1209,10 @@ Status try_muse_glimmer_mcu(
         if (hipMemcpyAsync(rt->session.bindings(), h_bind.data(),
                            h_bind.size() * sizeof(mcu::McuRuntimeNodeBinding),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
-            return Status::hip_error("hipMemcpyAsync(muse_glimmer mcu bindings)", "upload failed",
-                                     __FILE__, __LINE__);
+            const Status err = Status::hip_error("hipMemcpyAsync(muse_glimmer mcu bindings)",
+                                                 "upload failed", __FILE__, __LINE__);
+            if (has_tp_barrier) tp_barrier->abort(err);
+            return err;
         }
         rt->last_rows = rows;
         rt->last_kv_kind = kv_kind;
@@ -1222,16 +1231,13 @@ Status try_muse_glimmer_mcu(
     if (bindings_reloaded || hipStreamQuery(stream) != hipSuccess) {
         if (const Status wst = rt->session.wait_stream(stream, 10000u); !wst.ok()) {
             rt->initialized = false;
+            if (has_tp_barrier) tp_barrier->abort(wst);
             (void)rt->session.stop_resident();
             return wst;
         }
     }
     *rt->host_dyn = dyn;
     std::atomic_thread_fence(std::memory_order_release);
-    if (const Status sst = rt->session.ensure_started(stream); !sst.ok()) {
-        rt->initialized = false;
-        return sst;
-    }
 
     const std::uint32_t epoch = rt->session.next_epoch();
     std::uint32_t* sig = rt->session.signals_host();

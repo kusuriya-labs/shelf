@@ -1,11 +1,14 @@
 #include <shelf/components/gpu_mcu/execution/persistent_session.h>
 
 #include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 namespace shelf::runtime::gpu_mcu {
 
@@ -78,6 +81,90 @@ Status gpu_mcu_wait_epoch_done_with_ops(
     }
 }
 
+Status gpu_mcu_ensure_started_with_probe_ops(
+    const GpuMcuStartupProbeOps& ops,
+    uint32_t* out_kicks,
+    uint32_t* out_retries) noexcept {
+    if (out_kicks != nullptr) *out_kicks = 0u;
+    if (out_retries != nullptr) *out_retries = 0u;
+    if (ops.start_resident == nullptr || ops.stop_resident == nullptr ||
+        ops.probe_submitted == nullptr || ops.probe_target == nullptr ||
+        ops.load_read_index == nullptr || ops.load_write_index == nullptr ||
+        ops.max_attempts == 0u || ops.probe_timeout_ms == 0u) {
+        return Status::invalid_argument("invalid GPU-MCU startup probe ops", __FILE__, __LINE__);
+    }
+    using Clock = std::chrono::steady_clock;
+    uint32_t total_kicks = 0u;
+    uint32_t total_retries = 0u;
+    const auto kick_delay = std::chrono::microseconds(
+        ops.kick_delay_us != 0u ? ops.kick_delay_us : 50000u);
+    const auto backoff = std::chrono::microseconds(ops.retry_backoff_us);
+
+    for (uint32_t attempt = 0u; attempt < ops.max_attempts; ++attempt) {
+        const Status start_st = ops.start_resident(ops.user_data);
+        if (!start_st.ok()) {
+            if (out_kicks != nullptr) *out_kicks = total_kicks;
+            if (out_retries != nullptr) *out_retries = total_retries;
+            return start_st;
+        }
+        if (!ops.probe_submitted(ops.user_data)) {
+            const Status stop_st = ops.stop_resident(ops.user_data);
+            if (out_kicks != nullptr) *out_kicks = total_kicks;
+            if (out_retries != nullptr) *out_retries = total_retries;
+            return stop_st.ok()
+                ? Status::invalid_state("GPU-MCU startup probe packet was not submitted", __FILE__, __LINE__)
+                : stop_st;
+        }
+        const uint64_t target = ops.probe_target(ops.user_data);
+        const auto t0 = Clock::now();
+        const auto spin_end = t0 + std::chrono::microseconds(50);
+        const auto deadline = t0 + std::chrono::milliseconds(ops.probe_timeout_ms);
+        auto next_kick_at = t0 + kick_delay;
+        bool retired = false;
+        for (;;) {
+            const uint64_t read = ops.load_read_index(ops.user_data);
+            if (aql_index_reached(read, target) &&
+                (ops.probe_completed == nullptr || ops.probe_completed(ops.user_data))) {
+                retired = true;
+                break;
+            }
+            const auto now = Clock::now();
+            if (now >= deadline) break;
+            if (ops.ring_doorbell != nullptr && now >= next_kick_at) {
+                const uint64_t write = ops.load_write_index(ops.user_data);
+                uint64_t db = 0u;
+                if (aql_pending_doorbell_value(read, write, &db) &&
+                    ops.ring_doorbell(ops.user_data, db)) {
+                    ++total_kicks;
+                }
+                next_kick_at = now + kick_delay;
+            }
+            if (now >= spin_end) {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+        if (retired) {
+            if (out_kicks != nullptr) *out_kicks = total_kicks;
+            if (out_retries != nullptr) *out_retries = total_retries;
+            return Status::make_ok();
+        }
+        const Status stop_st = ops.stop_resident(ops.user_data);
+        if (!stop_st.ok()) {
+            if (out_kicks != nullptr) *out_kicks = total_kicks;
+            if (out_retries != nullptr) *out_retries = total_retries;
+            return stop_st;
+        }
+        ++total_retries;
+        if (attempt + 1u < ops.max_attempts && backoff.count() > 0) {
+            std::this_thread::sleep_for(backoff);
+        }
+    }
+    if (out_kicks != nullptr) *out_kicks = total_kicks;
+    if (out_retries != nullptr) *out_retries = total_retries;
+    return Status::invalid_state("GPU-MCU worker queue failed post-start co-residency probe",
+                                 __FILE__, __LINE__);
+}
+
 Status GpuMcuPersistentSession::init_substrate(
     int device,
     std::span<const GpuMcuCoopImageRequirement> coop_images,
@@ -100,6 +187,10 @@ Status GpuMcuPersistentSession::init_substrate(
         return sub.status();
     }
     substrate_ = std::move(sub.value());
+    if (const Status pst = init_startup_probe_dispatch(); !pst.ok()) {
+        (void)shutdown();
+        return pst;
+    }
     return Status::make_ok();
 }
 
@@ -123,6 +214,74 @@ Status GpuMcuPersistentSession::init_noncoop_substrate(
         return sub.status();
     }
     substrate_ = std::move(sub.value());
+    if (const Status pst = init_startup_probe_dispatch(); !pst.ok()) {
+        (void)shutdown();
+        return pst;
+    }
+    return Status::make_ok();
+}
+
+Status GpuMcuPersistentSession::init_startup_probe_dispatch() {
+    const GpuMcuWorkerImage img = gpu_mcu_worker_image();
+    auto code_res = GpuMcuAqlCodeObject::load_memory(
+        substrate_.queue, img.data, img.bytes, kGpuMcuProbeWorkerSymbol);
+    if (!code_res.ok()) return code_res.status();
+    startup_probe_code_ = new GpuMcuAqlCodeObject(code_res.release());
+
+    const GpuAqlKernelMetadata& meta = startup_probe_code_->metadata();
+    const std::size_t ka_bytes = std::max<std::size_t>(
+        aql_kernarg_slot_stride(meta.kernarg_segment_size), 64u);
+    auto ka_res = substrate_.queue.allocate_kernarg(ka_bytes, 1u);
+    if (!ka_res.ok()) return ka_res.status();
+    startup_probe_kernarg_ = ka_res.release();
+
+    void* host = nullptr;
+    if (hipHostMalloc(&host, sizeof(GpuMcuCompletion),
+                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+        return Status::hip_error("hipHostMalloc(mcu startup probe completion)",
+                                 "allocation failed", __FILE__, __LINE__);
+    }
+    void* dev = nullptr;
+    if (hipHostGetDevicePointer(&dev, host, 0u) != hipSuccess) {
+        (void)hipFreeHost(host);
+        return Status::hip_error("hipHostGetDevicePointer(mcu startup probe completion)",
+                                 "mapping failed", __FILE__, __LINE__);
+    }
+    startup_probe_completion_host_ = static_cast<GpuMcuCompletion*>(host);
+    startup_probe_completion_dev_ = static_cast<GpuMcuCompletion*>(dev);
+    *startup_probe_completion_host_ = GpuMcuCompletion{};
+
+    constexpr uint32_t kProbeBlockX = 32u;
+    const uint32_t probe_grid_x =
+        substrate_.selection.active_grid != 0u ? substrate_.selection.active_grid : 32u;
+    unsigned char* ka_slot = startup_probe_kernarg_.slot(0u);
+    std::memset(ka_slot, 0, startup_probe_kernarg_.slot_stride);
+    GpuMcuWorkerArgs pargs{};
+    pargs.completion = reinterpret_cast<uint64_t>(startup_probe_completion_dev_);
+    pargs.element_count = 0u;
+    pargs.generation = 0u;
+    std::memcpy(ka_slot, &pargs, sizeof(pargs));
+    build_aql_launch_metadata(
+        ka_slot, meta.kernarg_segment_size, probe_grid_x, 1u, 1u, kProbeBlockX);
+
+    GpuAqlDispatchDesc desc{};
+    desc.kernel_object = meta.kernel_object;
+    desc.global_work_items_x = probe_grid_x * kProbeBlockX;
+    desc.global_work_items_y = 1u;
+    desc.global_work_items_z = 1u;
+    desc.workgroup_size_x = static_cast<uint16_t>(kProbeBlockX);
+    desc.workgroup_size_y = 1u;
+    desc.workgroup_size_z = 1u;
+    desc.private_segment_size = meta.private_segment_size;
+    desc.group_segment_size = meta.static_group_segment_size;
+    desc.kernarg_address = ka_slot;
+    desc.completion_signal = 0ull;
+    auto pkt_res = prepare_and_build_aql_packet(
+        meta, desc, kMcuSystemAqlPolicy, startup_probe_kernarg_.slot_stride,
+        sizeof(GpuMcuWorkerArgs), AqlHiddenArgsPolicy::IfFits, false);
+    if (!pkt_res.ok()) return pkt_res.status();
+    startup_probe_packet_ = make_retained_packet(pkt_res.value());
+    startup_probe_dispatch_ready_ = true;
     return Status::make_ok();
 }
 
@@ -331,6 +490,9 @@ Status GpuMcuPersistentSession::create_and_configure_fsm(const GpuMcuSessionFsmS
     cfg.external_pc_range = signals_dev_ + 4;
     cfg.device_run_ctx = device_run_ctx_;
     cfg.external_signal_agent_scope = 0u;
+    cfg.startup_probe_enabled = 1u;
+    cfg.startup_probe_dispatch_enabled = startup_probe_dispatch_ready_ ? 1u : 0u;
+    cfg.startup_probe_packet = startup_probe_packet_;
 
     GpuMcuFsm created = f.release();
     if (const Status st = created.configure(cfg); !st.ok()) {
@@ -386,16 +548,88 @@ Status GpuMcuPersistentSession::ensure_started(hipStream_t reset_stream, bool* s
     if (const Status wait_st = wait_stream(st_stream, 10000u); !wait_st.ok()) {
         return wait_st;
     }
-    // 停止したワーカーキューを再利用する前に、制御 CTA が常駐していない
-    // 状態でシステムバリアの完了と退役を確認する。未完了のまま世代を進めない。
-    if (host_epoch_ != 0u || needs_post_start_kick_) {
-        if (const Status ready = substrate_.queue.drain_after_producer_stop(1000u); !ready.ok()) {
-            substrate_.worker_stop_failed = true;
-            return ready;
+    struct ProbeCtx {
+        GpuMcuFsmResidentController* controller;
+        GpuMcuAqlQueue* queue;
+        bool has_dispatch_probe;
+        GpuMcuKernargRegion kernarg;
+        GpuMcuCompletion* completion_host;
+        uint32_t* probe_gen;
+    } pctx{
+        &controller_,
+        &substrate_.queue,
+        startup_probe_dispatch_ready_,
+        startup_probe_kernarg_,
+        startup_probe_completion_host_,
+        &startup_probe_gen_,
+    };
+    GpuMcuStartupProbeOps pops{};
+    pops.start_resident = [](void* p) noexcept -> Status {
+        auto* c = static_cast<ProbeCtx*>(p);
+        if (c->has_dispatch_probe && c->completion_host != nullptr && c->kernarg.base != nullptr) {
+            const uint32_t gen = gpu_mcu_next_nonzero_generation(*c->probe_gen);
+            *c->probe_gen = gen;
+            c->completion_host->sequence = 0u;
+            c->completion_host->detail = 0u;
+            c->completion_host->aux = 0u;
+            std::atomic_ref<uint32_t>(c->completion_host->state)
+                .store(static_cast<uint32_t>(GpuMcuCompletionState::idle),
+                       std::memory_order_release);
+            unsigned char* ka_slot = c->kernarg.slot(0u);
+            std::memcpy(ka_slot + offsetof(GpuMcuWorkerArgs, generation), &gen, sizeof(gen));
+            std::atomic_thread_fence(std::memory_order_release);
         }
+        return c->controller->start_resident(c->queue);
+    };
+    pops.stop_resident = [](void* p) noexcept -> Status {
+        auto* c = static_cast<ProbeCtx*>(p);
+        return c->controller->stop_resident(c->queue);
+    };
+    pops.probe_submitted = [](void* p) noexcept -> bool {
+        return static_cast<ProbeCtx*>(p)->controller->fsm().startup_probe_submitted();
+    };
+    pops.probe_target = [](void* p) noexcept -> uint64_t {
+        return static_cast<ProbeCtx*>(p)->controller->fsm().startup_probe_target();
+    };
+    pops.probe_completed = [](void* p) noexcept -> bool {
+        auto* c = static_cast<ProbeCtx*>(p);
+        if (!c->has_dispatch_probe || c->completion_host == nullptr) return true;
+        const uint32_t st = std::atomic_ref<uint32_t>(c->completion_host->state)
+            .load(std::memory_order_acquire);
+        const uint64_t seq = std::atomic_ref<uint64_t>(c->completion_host->sequence)
+            .load(std::memory_order_acquire);
+        return st == static_cast<uint32_t>(GpuMcuCompletionState::complete) &&
+               seq == static_cast<uint64_t>(*c->probe_gen);
+    };
+    pops.load_read_index = [](void* p) noexcept -> uint64_t {
+        return static_cast<ProbeCtx*>(p)->queue->host_consumed_index();
+    };
+    pops.load_write_index = [](void* p) noexcept -> uint64_t {
+        return static_cast<ProbeCtx*>(p)->queue->host_queued_index();
+    };
+    pops.ring_doorbell = [](void* p, uint64_t expected) noexcept -> bool {
+        return static_cast<ProbeCtx*>(p)->queue->ring_host_doorbell_if_pending(expected);
+    };
+    pops.user_data = &pctx;
+    uint32_t probe_kicks = 0u;
+    uint32_t probe_retries = 0u;
+    const Status st = gpu_mcu_ensure_started_with_probe_ops(pops, &probe_kicks, &probe_retries);
+    host_doorbell_kicks_ += probe_kicks;
+    startup_probe_retries_ += probe_retries;
+    if (probe_retries != 0u || !st.ok()) {
+        std::fprintf(stderr,
+                     "MCU_STARTUP_PROBE_%s retries=%u kicks=%u read=%llu write=%llu\n",
+                     st.ok() ? "RECOVERED" : "FAILED",
+                     probe_retries, probe_kicks,
+                     static_cast<unsigned long long>(substrate_.queue.host_consumed_index()),
+                     static_cast<unsigned long long>(substrate_.queue.host_queued_index()));
     }
-    const Status st = controller_.start_resident(&substrate_.queue);
-    if (!st.ok()) return st;
+    if (!st.ok()) {
+        if (controller_.fsm().stop_failed() || controller_.fsm().poisoned()) {
+            substrate_.worker_stop_failed = true;
+        }
+        return st;
+    }
     needs_post_start_kick_ = true;
     if (started_now != nullptr) *started_now = true;
     return Status::make_ok();
@@ -510,6 +744,23 @@ Status GpuMcuPersistentSession::release_resources() noexcept {
     free_dev(bindings_);
     free_dev(ptr_args_);
     free_dev(device_run_ctx_);
+    if (startup_probe_code_ != nullptr) {
+        note(startup_probe_code_->shutdown());
+        delete startup_probe_code_;
+        startup_probe_code_ = nullptr;
+    }
+    startup_probe_kernarg_ = GpuMcuKernargRegion{};
+    startup_probe_packet_ = GpuMcuRetainedPacket{};
+    startup_probe_dispatch_ready_ = false;
+    startup_probe_gen_ = 0u;
+    if (startup_probe_completion_host_ != nullptr) {
+        if (hipHostFree(startup_probe_completion_host_) != hipSuccess) {
+            note(Status::hip_error("hipHostFree(mcu startup probe completion)",
+                                   "free failed", __FILE__, __LINE__));
+        }
+        startup_probe_completion_host_ = nullptr;
+        startup_probe_completion_dev_ = nullptr;
+    }
     if (signals_host_ != nullptr) {
         if (hipHostFree(signals_host_) != hipSuccess) {
             note(Status::hip_error("hipHostFree(mcu session signals)", "free failed",
@@ -523,6 +774,7 @@ Status GpuMcuPersistentSession::release_resources() noexcept {
     host_epoch_ = 0u;
     needs_post_start_kick_ = false;
     host_doorbell_kicks_ = 0u;
+    startup_probe_retries_ = 0u;
     device_ = -1;
     return first;
 }

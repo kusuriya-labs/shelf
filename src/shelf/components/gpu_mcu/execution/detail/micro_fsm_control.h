@@ -122,6 +122,53 @@ __device__ __forceinline__ void gpu_mcu_fsm_kernel_body(
         if (cfg->variants != nullptr && cfg->variant_count <= kLdsMaxVariants) {
             cfg->variants = lds_vars;
         }
+        if (cfg->startup_probe_enabled != 0u && cfg->queue.ring_base != nullptr &&
+            cfg->queue.write_index != nullptr && cfg->queue.read_index != nullptr &&
+            cfg->queue.size != 0u && (cfg->queue.size & (cfg->queue.size - 1u)) == 0u) {
+            const uint64_t slot = mcu_write_index(cfg->queue);
+            const uint64_t cur_read = mcu_read_index(cfg->queue);
+            const bool emit_dispatch = (cfg->startup_probe_dispatch_enabled != 0u);
+            const uint32_t probe_packets = emit_dispatch ? 2u : 1u;
+            if (verified::aqlHasPacketSpace(slot, cur_read, probe_packets, cfg->queue.size)) {
+                uint64_t barrier_slot = slot;
+                if (emit_dispatch) {
+                    const GpuMcuStagedPacket staged = gpu_mcu_aql_stage_retained_packet(
+                        cfg->queue, slot, cfg->startup_probe_packet, 0ull, 0u, 0u, 0u, 0u);
+                    barrier_slot = verified::aqlNextWriteIndex(slot);
+                    verified::sync::aql_commit_dw0_widx_doorbell_ex(
+                        staged.packet,
+                        staged.publish_dw0,
+                        cfg->queue.write_index,
+                        barrier_slot,
+                        cfg->queue.hw_doorbell_addr,
+                        true,
+                        false,
+                        [&](uint64_t pkt_idx) noexcept {
+                            ring_aql_doorbell_fallback(cfg->queue.doorbell_handle, pkt_idx);
+                        });
+                }
+                unsigned char* pkt = aql_packet_at(cfg->queue, barrier_slot);
+                const uint64_t next_widx = verified::aqlNextWriteIndex(barrier_slot);
+                verified::sync::aql_stage_stop_barrier_body(pkt, 0ull);
+                verified::sync::aql_commit_dw0_widx_doorbell_ex(
+                    pkt,
+                    make_barrier_and_dw0(AqlFenceScope::System, AqlFenceScope::System),
+                    cfg->queue.write_index,
+                    next_widx,
+                    cfg->queue.hw_doorbell_addr,
+                    true,
+                    true,
+                    [&](uint64_t pkt_idx) noexcept {
+                        ring_aql_doorbell_fallback(cfg->queue.doorbell_handle, pkt_idx);
+                    });
+                lds_ctx->write_base = next_widx;
+                lds_ctx->write_base_valid = true;
+                lds_ctx->dispatch_seq = 0u;
+                lds_ctx->cached_read = cur_read;
+                mcu_publish_counter(&host_state->startup_probe_target, next_widx);
+                verified::sync::publish_u32_release_system(&host_state->startup_probe_submitted, 1u);
+            }
+        }
         verified::sync::publish_u32_release_system(&host_state->started, 1u);
     }
     __syncthreads();

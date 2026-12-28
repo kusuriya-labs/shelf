@@ -1143,6 +1143,527 @@ void test_pending_doorbell_and_epoch_wait_rescue(shelf_test::TestContext& ctx) {
     }
 }
 
+void test_startup_coresidency_probe_and_retry(shelf_test::TestContext& ctx) {
+    {
+        mcu::GpuMcuStartupProbeOps bad{};
+        ctx.check(!mcu::gpu_mcu_ensure_started_with_probe_ops(bad).ok(),
+                  "startup_probe: rejects null ops");
+    }
+
+    {
+        struct FastProbe {
+            uint32_t starts = 0u;
+            uint32_t stops = 0u;
+            uint32_t kicks = 0u;
+            uint64_t read = 11134u;
+            uint64_t write = 11134u;
+            uint64_t target = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 4u;
+        ops.probe_timeout_ms = 50u;
+        ops.kick_delay_us = 10000u;
+        ops.retry_backoff_us = 100u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<FastProbe*>(p);
+            ++s->starts;
+            s->target = ++s->write;
+            s->read = s->target;
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void* p) noexcept -> shelf::Status {
+            ++static_cast<FastProbe*>(p)->stops;
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void* p) noexcept { return static_cast<FastProbe*>(p)->target; };
+        ops.load_read_index = [](void* p) noexcept { return static_cast<FastProbe*>(p)->read; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<FastProbe*>(p)->write; };
+        ops.ring_doorbell = [](void* p, uint64_t) noexcept {
+            ++static_cast<FastProbe*>(p)->kicks;
+            return true;
+        };
+        uint32_t kicks = 99u;
+        uint32_t retries = 99u;
+        ctx.check(mcu::gpu_mcu_ensure_started_with_probe_ops(ops, &kicks, &retries).ok(),
+                  "startup_probe: fast path succeeds");
+        ctx.check(st.starts == 1u && st.stops == 0u && kicks == 0u && retries == 0u,
+                  "startup_probe: fast path zero stops zero kicks zero retries");
+    }
+
+    {
+        struct KickRecovery {
+            uint32_t starts = 0u;
+            uint32_t stops = 0u;
+            uint32_t kicks = 0u;
+            uint64_t read = 11134u;
+            uint64_t write = 11134u;
+            uint64_t target = 0u;
+            uint64_t last_db = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 4u;
+        ops.probe_timeout_ms = 200u;
+        ops.kick_delay_us = 1000u;
+        ops.retry_backoff_us = 100u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<KickRecovery*>(p);
+            ++s->starts;
+            s->target = ++s->write;
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void* p) noexcept -> shelf::Status {
+            ++static_cast<KickRecovery*>(p)->stops;
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void* p) noexcept { return static_cast<KickRecovery*>(p)->target; };
+        ops.load_read_index = [](void* p) noexcept { return static_cast<KickRecovery*>(p)->read; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<KickRecovery*>(p)->write; };
+        ops.ring_doorbell = [](void* p, uint64_t db) noexcept {
+            auto* s = static_cast<KickRecovery*>(p);
+            ++s->kicks;
+            s->last_db = db;
+            s->read = s->target;
+            return true;
+        };
+        uint32_t kicks = 0u;
+        uint32_t retries = 0u;
+        ctx.check(mcu::gpu_mcu_ensure_started_with_probe_ops(ops, &kicks, &retries).ok(),
+                  "startup_probe: doorbell kick rescues stalled probe");
+        ctx.check(st.starts == 1u && st.stops == 0u && kicks == 1u && retries == 0u &&
+                      st.last_db == 11134u,
+                  "startup_probe: doorbell kick uses exact probe slot without restart");
+    }
+
+    {
+        struct MesWedgeRecovery {
+            uint32_t starts = 0u;
+            uint32_t stops = 0u;
+            uint32_t kicks = 0u;
+            uint64_t read = 11134u;
+            uint64_t write = 11134u;
+            uint64_t target = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 4u;
+        ops.probe_timeout_ms = 12u;
+        ops.kick_delay_us = 3000u;
+        ops.retry_backoff_us = 500u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<MesWedgeRecovery*>(p);
+            ++s->starts;
+            s->target = ++s->write;
+            if (s->starts >= 2u) {
+                s->read = s->target;
+            }
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<MesWedgeRecovery*>(p);
+            ++s->stops;
+            ++s->write;
+            s->read = s->write;
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void* p) noexcept { return static_cast<MesWedgeRecovery*>(p)->target; };
+        ops.load_read_index = [](void* p) noexcept { return static_cast<MesWedgeRecovery*>(p)->read; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<MesWedgeRecovery*>(p)->write; };
+        ops.ring_doorbell = [](void* p, uint64_t) noexcept {
+            ++static_cast<MesWedgeRecovery*>(p)->kicks;
+            return true;
+        };
+        uint32_t kicks = 0u;
+        uint32_t retries = 0u;
+        ctx.check(mcu::gpu_mcu_ensure_started_with_probe_ops(ops, &kicks, &retries).ok(),
+                  "startup_probe: MES 0-consumption wedge recovered via stop and retry");
+        ctx.check(st.starts == 2u && st.stops == 1u && retries == 1u && kicks >= 1u &&
+                      st.read == st.write,
+                  "startup_probe: wedge recovery stopped wedged CTA once and retried cleanly");
+    }
+
+    {
+        struct UnsubmittedProbe {
+            uint32_t starts = 0u;
+            uint32_t stops = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            ++static_cast<UnsubmittedProbe*>(p)->starts;
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void* p) noexcept -> shelf::Status {
+            ++static_cast<UnsubmittedProbe*>(p)->stops;
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return false; };
+        ops.probe_target = [](void*) noexcept { return uint64_t{0u}; };
+        ops.load_read_index = [](void*) noexcept { return uint64_t{0u}; };
+        ops.load_write_index = [](void*) noexcept { return uint64_t{0u}; };
+        ctx.check(!mcu::gpu_mcu_ensure_started_with_probe_ops(ops).ok(),
+                  "startup_probe: missing probe submission fails");
+        ctx.check(st.starts == 1u && st.stops == 1u,
+                  "startup_probe: missing probe submission stops resident immediately");
+    }
+
+    {
+        struct StopFailProbe {
+            uint32_t starts = 0u;
+            uint32_t stops = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 4u;
+        ops.probe_timeout_ms = 5u;
+        ops.kick_delay_us = 2000u;
+        ops.retry_backoff_us = 100u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            ++static_cast<StopFailProbe*>(p)->starts;
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void* p) noexcept -> shelf::Status {
+            ++static_cast<StopFailProbe*>(p)->stops;
+            return shelf::Status::invalid_state("simulated stop timeout", __FILE__, __LINE__);
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void*) noexcept { return uint64_t{1u}; };
+        ops.load_read_index = [](void*) noexcept { return uint64_t{0u}; };
+        ops.load_write_index = [](void*) noexcept { return uint64_t{1u}; };
+        uint32_t retries = 99u;
+        ctx.check(!mcu::gpu_mcu_ensure_started_with_probe_ops(ops, nullptr, &retries).ok(),
+                  "startup_probe: stop failure aborts retry loop");
+        ctx.check(st.starts == 1u && st.stops == 1u && retries == 0u,
+                  "startup_probe: stop failure does not retry poisoned FSM");
+    }
+
+    {
+        struct ExhaustedProbe {
+            uint32_t starts = 0u;
+            uint32_t stops = 0u;
+            uint64_t write = UINT64_MAX;
+            uint64_t target = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 3u;
+        ops.probe_timeout_ms = 5u;
+        ops.kick_delay_us = 2000u;
+        ops.retry_backoff_us = 100u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<ExhaustedProbe*>(p);
+            ++s->starts;
+            s->target = ++s->write;
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void* p) noexcept -> shelf::Status {
+            ++static_cast<ExhaustedProbe*>(p)->stops;
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void* p) noexcept { return static_cast<ExhaustedProbe*>(p)->target; };
+        ops.load_read_index = [](void*) noexcept { return UINT64_MAX; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<ExhaustedProbe*>(p)->write; };
+        uint32_t retries = 0u;
+        ctx.check(!mcu::gpu_mcu_ensure_started_with_probe_ops(ops, nullptr, &retries).ok(),
+                  "startup_probe: exhausted retries return error");
+        ctx.check(st.starts == 3u && st.stops == 3u && retries == 3u,
+                  "startup_probe: exhausted retries leave FSM stopped cleanly");
+    }
+
+    {
+        struct WrapProbe {
+            uint64_t read = UINT64_MAX;
+            uint64_t write = UINT64_MAX;
+            uint64_t target = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 2u;
+        ops.probe_timeout_ms = 20u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<WrapProbe*>(p);
+            s->target = ++s->write;
+            s->read = s->target;
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void*) noexcept -> shelf::Status {
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void* p) noexcept { return static_cast<WrapProbe*>(p)->target; };
+        ops.load_read_index = [](void* p) noexcept { return static_cast<WrapProbe*>(p)->read; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<WrapProbe*>(p)->write; };
+        ctx.check(mcu::gpu_mcu_ensure_started_with_probe_ops(ops).ok() && st.target == 0u,
+                  "startup_probe: handles 64-bit write_index wraparound to 0");
+    }
+
+    {
+        struct WrapKickPastZero {
+            uint32_t starts = 0u;
+            uint32_t kicks = 0u;
+            uint64_t last_db = 0u;
+            uint64_t read = UINT64_MAX;
+            uint64_t write = UINT64_MAX;
+            uint64_t target = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 2u;
+        ops.probe_timeout_ms = 50u;
+        ops.kick_delay_us = 1000u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<WrapKickPastZero*>(p);
+            ++s->starts;
+            s->target = ++s->write;  // wraps UINT64_MAX -> 0
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void*) noexcept -> shelf::Status {
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void* p) noexcept { return static_cast<WrapKickPastZero*>(p)->target; };
+        ops.load_read_index = [](void* p) noexcept { return static_cast<WrapKickPastZero*>(p)->read; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<WrapKickPastZero*>(p)->write; };
+        ops.ring_doorbell = [](void* p, uint64_t db) noexcept {
+            auto* s = static_cast<WrapKickPastZero*>(p);
+            ++s->kicks;
+            s->last_db = db;
+            s->read = 1u;  // advances past wrapped target 0
+            return true;
+        };
+        uint32_t kicks = 0u;
+        uint32_t retries = 0u;
+        ctx.check(mcu::gpu_mcu_ensure_started_with_probe_ops(ops, &kicks, &retries).ok(),
+                  "startup_probe: wraparound kick rescues probe past 0");
+        ctx.check(st.starts == 1u && kicks == 1u && retries == 0u &&
+                      st.last_db == UINT64_MAX && st.target == 0u,
+                  "startup_probe: wraparound doorbell value is UINT64_MAX for slot UINT64_MAX");
+    }
+
+    {
+        struct RetryStartFail {
+            uint32_t starts = 0u;
+            uint32_t stops = 0u;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 4u;
+        ops.probe_timeout_ms = 5u;
+        ops.kick_delay_us = 2000u;
+        ops.retry_backoff_us = 100u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<RetryStartFail*>(p);
+            ++s->starts;
+            if (s->starts >= 2u) {
+                return shelf::Status::invalid_state("simulated retry launch failure", __FILE__, __LINE__);
+            }
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void* p) noexcept -> shelf::Status {
+            ++static_cast<RetryStartFail*>(p)->stops;
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void*) noexcept { return uint64_t{1u}; };
+        ops.load_read_index = [](void*) noexcept { return uint64_t{0u}; };
+        ops.load_write_index = [](void*) noexcept { return uint64_t{1u}; };
+        uint32_t retries = 0u;
+        ctx.check(!mcu::gpu_mcu_ensure_started_with_probe_ops(ops, nullptr, &retries).ok(),
+                  "startup_probe: start_resident failure on retry aborts loop");
+        ctx.check(st.starts == 2u && st.stops == 1u && retries == 1u,
+                  "startup_probe: start_resident failure stops without extra retries");
+    }
+
+    {
+        // Full GpuMcuFsm + GpuMcuFsmResidentController reset & poison fail-closed test
+        struct ControllerProbeFixture {
+            FakeAqlRuntime rt{};
+            std::atomic<uint32_t> active{0u};
+            mcu::GpuMcuFsmResidentController ctrl{};
+            uint32_t start_count = 0u;
+            bool saw_clean_probe_reset_on_retry = false;
+            bool saw_epoch_preserved_on_retry = false;
+            bool fail_worker_drain = false;
+        } fx;
+
+        fx.rt.ring_read_idx = 400u;
+        fx.rt.ring_write_idx = 400u;
+        mcu::GpuMcuFsmHostOps fops = fx.rt.make_ops();
+        fops.user_data = &fx;
+        fops.alloc_state = [](void* ud, mcu::GpuMcuFsmState** dev_out) {
+            return FakeAqlRuntime::op_alloc_state(&static_cast<ControllerProbeFixture*>(ud)->rt, dev_out);
+        };
+        fops.free_state = [](void* ud, mcu::GpuMcuFsmState* hs) noexcept {
+            return FakeAqlRuntime::op_free_state(&static_cast<ControllerProbeFixture*>(ud)->rt, hs);
+        };
+        fops.read_device_table = &FakeAqlRuntime::op_read_device_table;
+        fops.query_shared_mem_per_block = &FakeAqlRuntime::op_query_shared_mem;
+        fops.launch_control = [](void* ud, mcu::GpuMcuFsmState* hs, mcu::GpuMcuFsmState*,
+                                 uint32_t, bool) -> shelf::Status {
+            auto* f = static_cast<ControllerProbeFixture*>(ud);
+            ++f->start_count;
+            if (f->start_count == 2u) {
+                f->saw_clean_probe_reset_on_retry =
+                    (hs->startup_probe_submitted == 0u && hs->startup_probe_target == 0u &&
+                     hs->stop_requested == 0u && hs->fault_code == 0u);
+                f->saw_epoch_preserved_on_retry = (hs->external_epoch_seen == 42u);
+            }
+            f->rt.tracker.control_cta_alive.store(true, std::memory_order_release);
+            f->rt.tracker.control_barrier_completed.store(false, std::memory_order_release);
+            f->rt.tracker.worker_barrier_completed.store(false, std::memory_order_release);
+            const uint64_t target = f->rt.ring_write_idx + 1u;
+            f->rt.ring_write_idx = target;
+            if (f->start_count >= 2u) {
+                f->rt.ring_read_idx = target;
+            }
+            std::atomic_ref<uint64_t>(hs->startup_probe_target).store(target, std::memory_order_release);
+            std::atomic_ref<uint32_t>(hs->startup_probe_submitted).store(1u, std::memory_order_release);
+            std::atomic_ref<uint32_t>(hs->started).store(1u, std::memory_order_release);
+            return shelf::Status::make_ok();
+        };
+        fops.drain_control = [](void* ud, uint32_t, bool) noexcept -> shelf::Status {
+            auto* f = static_cast<ControllerProbeFixture*>(ud);
+            f->rt.tracker.control_cta_alive.store(false, std::memory_order_release);
+            f->rt.tracker.control_barrier_completed.store(true, std::memory_order_release);
+            return shelf::Status::make_ok();
+        };
+        fops.drain_workers = [](void* ud, mcu::GpuMcuAqlQueue*, uint32_t) noexcept -> shelf::Status {
+            auto* f = static_cast<ControllerProbeFixture*>(ud);
+            if (f->fail_worker_drain) {
+                return shelf::Status::invalid_state("injected worker drain timeout", __FILE__, __LINE__);
+            }
+            f->rt.ring_write_idx = f->rt.ring_write_idx + 1u;
+            f->rt.ring_read_idx = f->rt.ring_write_idx;
+            f->rt.tracker.worker_barrier_completed.store(true, std::memory_order_release);
+            return shelf::Status::make_ok();
+        };
+        fops.shutdown_control = [](void* ud, bool use_aql) noexcept {
+            return FakeAqlRuntime::op_shutdown_control(&static_cast<ControllerProbeFixture*>(ud)->rt, use_aql);
+        };
+        fops.start_timeout_ms = 50u;
+        fops.stop_timeout_ms = 50u;
+        fops.drain_timeout_ms = 50u;
+
+        auto created = mcu::GpuMcuFsm::create_with_ops(0, true, fops);
+        ctx.check(created.ok(), "startup_probe_ctrl: create fake fsm");
+        if (created.ok()) {
+            auto fsm = created.release();
+            auto cfg = fx.rt.make_valid_config();
+            cfg.startup_probe_enabled = 1u;
+            ctx.check(fsm.configure(cfg).ok(), "startup_probe_ctrl: configure fake fsm");
+            fsm.host_state()->external_epoch_seen = 42u;
+            ctx.check(fx.ctrl.attach(std::move(fsm), &fx.active, 1u, fx.rt.fake_workers()).ok(),
+                      "startup_probe_ctrl: attach controller");
+            mcu::GpuMcuStartupProbeOps pops{};
+            pops.user_data = &fx;
+            pops.max_attempts = 4u;
+            pops.probe_timeout_ms = 10u;
+            pops.kick_delay_us = 3000u;
+            pops.retry_backoff_us = 200u;
+            pops.start_resident = [](void* p) noexcept -> shelf::Status {
+                auto* f = static_cast<ControllerProbeFixture*>(p);
+                return f->ctrl.start_resident(f->rt.fake_workers());
+            };
+            pops.stop_resident = [](void* p) noexcept -> shelf::Status {
+                auto* f = static_cast<ControllerProbeFixture*>(p);
+                // Simulate CTA observing stop_requested and acknowledging started=0
+                auto* hs = f->ctrl.fsm().host_state();
+                if (hs != nullptr) {
+                    std::atomic_ref<uint32_t>(hs->started).store(0u, std::memory_order_release);
+                }
+                return f->ctrl.stop_resident(f->rt.fake_workers());
+            };
+            pops.probe_submitted = [](void* p) noexcept {
+                return static_cast<ControllerProbeFixture*>(p)->ctrl.fsm().startup_probe_submitted();
+            };
+            pops.probe_target = [](void* p) noexcept {
+                return static_cast<ControllerProbeFixture*>(p)->ctrl.fsm().startup_probe_target();
+            };
+            pops.load_read_index = [](void* p) noexcept {
+                return static_cast<uint64_t>(static_cast<ControllerProbeFixture*>(p)->rt.ring_read_idx);
+            };
+            pops.load_write_index = [](void* p) noexcept {
+                return static_cast<uint64_t>(static_cast<ControllerProbeFixture*>(p)->rt.ring_write_idx);
+            };
+            uint32_t retries = 0u;
+            ctx.check(mcu::gpu_mcu_ensure_started_with_probe_ops(pops, nullptr, &retries).ok(),
+                      "startup_probe_ctrl: retry succeeds end-to-end via GpuMcuFsm");
+            ctx.check(retries == 1u && fx.start_count == 2u && fx.active.load() == 1u &&
+                          fx.saw_clean_probe_reset_on_retry && fx.saw_epoch_preserved_on_retry,
+                      "startup_probe_ctrl: retry resets probe state cleanly and preserves epoch");
+
+            // Now stop cleanly, then inject a worker drain timeout on next probe failure to verify poisoning
+            if (auto* hs = fx.ctrl.fsm().host_state(); hs != nullptr) {
+                std::atomic_ref<uint32_t>(hs->started).store(0u, std::memory_order_release);
+            }
+            ctx.check(fx.ctrl.stop_resident(fx.rt.fake_workers()).ok() && fx.active.load() == 0u,
+                      "startup_probe_ctrl: clean stop before poison check");
+            fx.start_count = 0u;
+            fx.fail_worker_drain = true;
+            ctx.check(!mcu::gpu_mcu_ensure_started_with_probe_ops(pops, nullptr, &retries).ok(),
+                      "startup_probe_ctrl: worker drain failure on probe timeout aborts");
+            ctx.check(fx.ctrl.fsm().poisoned() && fx.ctrl.fsm().stop_failed() &&
+                          fx.rt.tracker.free_state_calls.load() == 0u,
+                      "startup_probe_ctrl: poisoned FSM retains GPU resources");
+            ctx.check(!fx.ctrl.start_resident(fx.rt.fake_workers()).ok(),
+                      "startup_probe_ctrl: subsequent start_resident fails closed after poison");
+            ctx.check(!fx.ctrl.shutdown(fx.rt.fake_workers()).ok() &&
+                          fx.rt.tracker.free_state_calls.load() == 0u &&
+                          fx.rt.tracker.premature_free_violations.load() == 0u,
+                      "startup_probe_ctrl: shutdown refuses to free poisoned FSM state");
+        }
+    }
+
+    {
+        // Verify probe_completed gating: read_index reaching target without shader completion retries
+        struct DispatchCompletionGate {
+            uint32_t starts = 0u;
+            uint32_t stops = 0u;
+            uint64_t read = 13132u;
+            uint64_t write = 13132u;
+            uint64_t target = 0u;
+            bool completed = false;
+        } st;
+        mcu::GpuMcuStartupProbeOps ops{};
+        ops.user_data = &st;
+        ops.max_attempts = 4u;
+        ops.probe_timeout_ms = 10u;
+        ops.kick_delay_us = 3000u;
+        ops.retry_backoff_us = 200u;
+        ops.start_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<DispatchCompletionGate*>(p);
+            ++s->starts;
+            s->write += 2u;  // KERNEL_DISPATCH + BARRIER_AND
+            s->target = s->write;
+            s->read = s->target;
+            s->completed = (s->starts >= 2u);
+            return shelf::Status::make_ok();
+        };
+        ops.stop_resident = [](void* p) noexcept -> shelf::Status {
+            auto* s = static_cast<DispatchCompletionGate*>(p);
+            ++s->stops;
+            ++s->write;
+            s->read = s->write;
+            return shelf::Status::make_ok();
+        };
+        ops.probe_submitted = [](void*) noexcept { return true; };
+        ops.probe_target = [](void* p) noexcept { return static_cast<DispatchCompletionGate*>(p)->target; };
+        ops.probe_completed = [](void* p) noexcept { return static_cast<DispatchCompletionGate*>(p)->completed; };
+        ops.load_read_index = [](void* p) noexcept { return static_cast<DispatchCompletionGate*>(p)->read; };
+        ops.load_write_index = [](void* p) noexcept { return static_cast<DispatchCompletionGate*>(p)->write; };
+        uint32_t retries = 0u;
+        ctx.check(mcu::gpu_mcu_ensure_started_with_probe_ops(ops, nullptr, &retries).ok(),
+                  "startup_probe: requires shader completion in addition to read_index");
+        ctx.check(st.starts == 2u && st.stops == 1u && retries == 1u,
+                  "startup_probe: retries when read_index advances without shader completion");
+    }
+}
+
 }
 
 int main() {
@@ -1156,5 +1677,6 @@ int main() {
     test_bounded_stream_wait_fault_injection(ctx);
     test_pause_restart_ring_wrap_and_wait_pc_telemetry(ctx);
     test_pending_doorbell_and_epoch_wait_rescue(ctx);
+    test_startup_coresidency_probe_and_retry(ctx);
     return ctx.finish("test_gpu_mcu_fsm_fault_injection_cpu");
 }

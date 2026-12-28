@@ -902,6 +902,12 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         }
     }
 
+    if (const Status start_st = rt->session.ensure_started(stream); !start_st.ok()) {
+        rt->initialized = false;
+        if (group != nullptr) group->abort(start_st);
+        return start_st;
+    }
+
     if (group != nullptr) {
         auto agreed = group->agree_on_megakernel(
             true, {decode_grid, eff_steps, full_mcu_tail, use_ple_gather});
@@ -1150,8 +1156,10 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         }
         if (hipMemcpyAsync(rt->session.bindings(), h_bind.data(), sizeof(h_bind),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
-            return Status::hip_error("hipMemcpyAsync(mcu batch bindings)", "upload failed",
-                                     __FILE__, __LINE__);
+            const Status err = Status::hip_error("hipMemcpyAsync(mcu batch bindings)",
+                                                 "upload failed", __FILE__, __LINE__);
+            if (group != nullptr) group->abort(err);
+            return err;
         }
         rt->last_bind_rows = rows;
         rt->last_bind_var = decode_var;
@@ -1174,20 +1182,19 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     }
     if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess) {
         rt->initialized = false;
+        const Status err = Status::hip_error("hipMemcpyAsync(mcu batch decode)", "upload failed",
+                                             __FILE__, __LINE__);
+        if (group != nullptr) group->abort(err);
         if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) return st;
-        return Status::hip_error("hipMemcpyAsync(mcu batch decode)", "upload failed",
-                                 __FILE__, __LINE__);
+        return err;
     }
     if (const Status wait_st = rt->session.wait_stream(stream, 10000u); !wait_st.ok()) {
         rt->initialized = false;
+        if (group != nullptr) group->abort(wait_st);
         if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
             return stop_st;
         }
         return wait_st;
-    }
-    if (const Status start_st = rt->session.ensure_started(stream); !start_st.ok()) {
-        rt->initialized = false;
-        return start_st;
     }
 
     uint32_t start_pc = kBatchBackboneStartPc;
