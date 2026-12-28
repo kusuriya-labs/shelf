@@ -60,7 +60,11 @@ SpecDynKPlan plan_session_dyn_k(
         std::uint32_t desired = cap;
         if (s.spec_rounds >= policy.min_rounds_for_k0_fallback &&
             s.acc_ema < static_cast<double>(policy.min_acc_ema_for_any_k)) {
-            desired = 0u;
+            if (policy.k0_probe_interval > 0u && s.idle_streak >= policy.k0_probe_interval) {
+                desired = std::min(cap, 1u);
+            } else {
+                desired = 0u;
+            }
         } else if (s.spec_rounds >= policy.min_rounds_for_k_scale) {
             const double low_k1 = std::max(
                 static_cast<double>(policy.min_acc_ema_for_any_k),

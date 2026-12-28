@@ -21,6 +21,64 @@
 namespace shelf::mistral5 {
 namespace {
 
+inline constexpr std::uint32_t kMistral5NgramVerifyMaxRows = kGdpSnapshotSlots + 1u;
+
+std::uint32_t q108_ngram_min_match_len() noexcept {
+    static const std::uint32_t ml = []() -> std::uint32_t {
+        const char* v = std::getenv("SHELF_MISTRAL5_NGRAM_MIN_ML");
+        if (!v || !*v) return 5u;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        return (end == v || parsed <= 0L) ? 0u : static_cast<std::uint32_t>(parsed);
+    }();
+    return ml;
+}
+
+std::uint32_t q105_ngram_max_k() noexcept {
+    static const std::uint32_t cap = []() -> std::uint32_t {
+        const char* v = std::getenv("SHELF_MISTRAL5_NGRAM_MAX_K");
+        if (!v || !*v) return kGdpSnapshotSlots;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (end == v || parsed < 3L) return kMistral5GraphMaxRows - 1u;
+        const std::uint32_t u = static_cast<std::uint32_t>(parsed);
+        return std::min<std::uint32_t>(u, kGdpSnapshotSlots);
+    }();
+    return cap;
+}
+
+int q103_mk_offload_mode() noexcept {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("SHELF_MISTRAL5_MK_OFFLOAD");
+        if (!v || !*v) return 3;
+        if (std::strcmp(v, "0") == 0) return 0;
+        if (std::strcmp(v, "hot") == 0) return 1;
+        if (std::strcmp(v, "cold") == 0) return 2;
+        if (std::strcmp(v, "both") == 0 || std::strcmp(v, "1") == 0) return 3;
+        return 0;
+    }();
+    return mode;
+}
+
+hipError_t q103_launch_routed_offload(
+    const Exl3DeviceExpertPlane& w1, const Exl3DeviceExpertPlane& w2,
+    const bf16_t* latent_in, const std::int32_t* topk_ids, const float* topk_weights,
+    bf16_t* latent_acc, RankWorkspace& ws, std::uint32_t rows, std::uint32_t topk,
+    std::uint32_t LD, std::uint32_t hidden, float clamp, hipStream_t stream,
+    std::uint32_t expert_offset, const std::int32_t* slot_map, bool is_cold, bool acc) {
+    const int m = q103_mk_offload_mode();
+    const bool use_mk = rows >= 2u && rows <= 16u && ((m & (is_cold ? 2 : 1)) != 0);
+    if (use_mk) {
+        hipError_t e = launch_moe_routed_exl3_mk_offload_forward(
+            w1, w2, latent_in, topk_ids, topk_weights, latent_acc, ws, rows, topk, LD, hidden,
+            clamp, expert_offset, slot_map, is_cold, acc, stream);
+        if (e != hipErrorNotSupported) return e;
+    }
+    return launch_moe_routed_exl3_forward(
+        w1, w2, latent_in, topk_ids, topk_weights, latent_acc, ws, rows, topk, LD, hidden,
+        clamp, stream, expert_offset, nullptr, is_cold, slot_map, acc);
+}
+
 Status hip_check(hipError_t err, const char* what, const char* file, int line) {
     if (err == hipSuccess) return Status::make_ok();
     return Status::hip_error(what, hipGetErrorString(err), file, line);
@@ -325,6 +383,7 @@ void Executor::configure_mtp(std::int32_t requested_drafts, DynKMode dyn_k_mode)
         requested_drafts, residency_->config, residency_->mtp_loaded);
     dyn_k_policy_.enabled = resolve_dyn_k_enabled(dyn_k_mode);
     dyn_k_policy_.max_drafts = resolved_mtp_drafts_;
+    dyn_k_policy_.k0_probe_interval = 1u;
 }
 
 bool Executor::mtp_enabled() const noexcept {
@@ -375,6 +434,20 @@ Result<std::unique_ptr<Executor>> Executor::create(std::unique_ptr<Residency> re
             std::fprintf(stderr, "mistral5: GPU-MCU v2 unavailable (%s); falling back to MCU=0\n",
                          mr.status().message().c_str());
         }
+    }
+    bool ng_on = true;
+    if (const char* ng_env = std::getenv("SHELF_MISTRAL5_NGRAM"); ng_env != nullptr && ng_env[0] != '\0') {
+        if (ng_env[0] == '0' || ng_env[0] == 'f' || ng_env[0] == 'F' ||
+            ng_env[0] == 'n' || ng_env[0] == 'N' ||
+            std::string_view(ng_env) == "off" || std::string_view(ng_env) == "OFF") {
+            ng_on = false;
+        }
+    }
+    if (ng_on) {
+        ex->ngram_enabled_ = true;
+        runtime::OnlineNgramConfig ng_cfg{};
+        ng_cfg.enabled = true;
+        ex->ngram_matcher_.configure(ng_cfg);
     }
     return ex;
 }
@@ -681,6 +754,103 @@ Status Executor::run_rank_chunk(
     st = launch_wr_transition(0u, nullptr, nullptr, nullptr, nullptr, "mistral5: initial wr_read_rms");
     if (!st.ok()) return st;
 
+    auto prefill_split_mode = []() -> int {
+        const char* v = std::getenv("SHELF_MISTRAL5_PREFILL_SPLIT");
+        if (!v || !*v || std::strcmp(v, "gpu") == 0) return 1;
+        if (std::strcmp(v, "hybrid") == 0) return 2;
+        if (std::strcmp(v, "cpu") == 0 || std::strcmp(v, "0") == 0) return 0;
+        return 1;
+    };
+    auto decode_split_mode = []() -> int {
+        const char* v = std::getenv("SHELF_MISTRAL5_DECODE_SPLIT");
+        if (!v || !*v || std::strcmp(v, "gpu") == 0) return 1;
+        if (std::strcmp(v, "cpu") == 0 || std::strcmp(v, "0") == 0) return 0;
+        return 1;
+    };
+
+    auto run_routed_exl3 = [&](const RoutedExpertsDevicePayload& routed, hipStream_t target_stream) -> Status {
+        const std::uint32_t LD = cfg.moe.expert_latent_dim;
+        const std::int32_t* l_slot_map = routed.slot_map_dev ? routed.slot_map_dev : rr.moe_slot_map_dev;
+        if (rr.tp_rank == 0u && (rr.moe_profile_counts_dev != nullptr || rr.moe_stats_dev != nullptr)) {
+            Status pst = hip_check(
+                launch_moe_record_routing_stats(
+                    ws.topk_ids, ws.topk_weights, l_slot_map,
+                    rr.moe_profile_counts_dev, rr.moe_stats_dev,
+                    routed.moe_layer_ordinal, rows, cfg.moe.num_experts_per_tok,
+                    cfg.moe.num_experts, target_stream),
+                "mistral5: moe routing stats", __FILE__, __LINE__);
+            if (!pst.ok()) return pst;
+        }
+        const std::size_t assign_total = static_cast<std::size_t>(rows) * cfg.moe.num_experts_per_tok;
+        const int pf_mode = (routed.has_cpu_offload && rr.cpu_moe != nullptr && routed.has_cold_host_gpu &&
+                             assign_total <= 65535u)
+                                ? (rows >= 17u ? prefill_split_mode() : decode_split_mode())
+                                : 0;
+        if (pf_mode == 1) {
+            Status gst = hip_check(
+                q103_launch_routed_offload(
+                    routed.w1_exl3, routed.w2_exl3,
+                    ws.latent_in, ws.topk_ids, ws.topk_weights,
+                    ws.latent_acc, ws, rows, cfg.moe.num_experts_per_tok, LD,
+                    tp.local_expert_hidden, cfg.squared_relu_tanh_clamp_scale,
+                    target_stream, 0u, l_slot_map, false, false),
+                "mistral5: moe routed exl3 hot", __FILE__, __LINE__);
+            if (!gst.ok()) return gst;
+            return hip_check(
+                q103_launch_routed_offload(
+                    routed.w1_exl3_cold_host, routed.w2_exl3_cold_host,
+                    ws.latent_in, ws.topk_ids, ws.topk_weights,
+                    ws.latent_acc, ws, rows, cfg.moe.num_experts_per_tok, LD,
+                    tp.local_expert_hidden, cfg.squared_relu_tanh_clamp_scale,
+                    target_stream, routed.cold_expert_offset, l_slot_map, true, true),
+                "mistral5: moe routed exl3 cold zero-copy", __FILE__, __LINE__);
+        }
+        if (routed.has_cpu_offload && rr.cpu_moe != nullptr) {
+            const bool split = (pf_mode == 2);
+            Status cst = rr.cpu_moe->publish(
+                routed.cpu_moe_job, split, rows, cfg.moe.num_experts_per_tok,
+                cfg.moe.num_experts, LD, ws.latent_in, LD,
+                ws.topk_ids, ws.topk_weights, l_slot_map, target_stream);
+            if (!cst.ok()) return cst;
+            if (split) {
+                Status sst = rr.cpu_moe->split(l_slot_map, cfg.moe.num_experts, target_stream);
+                if (!sst.ok()) return sst;
+            }
+        }
+        Status gst = hip_check(
+            launch_moe_routed_exl3_forward(
+                routed.w1_exl3, routed.w2_exl3,
+                ws.latent_in, ws.topk_ids, ws.topk_weights,
+                ws.latent_acc, ws, rows,
+                cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                cfg.squared_relu_tanh_clamp_scale, target_stream,
+                0u, nullptr, false, l_slot_map, false),
+            "mistral5: moe routed exl3", __FILE__, __LINE__);
+        if (!gst.ok()) return gst;
+        if (pf_mode == 2) {
+            Status cold_gst = hip_check(
+                launch_moe_routed_exl3_forward(
+                    routed.w1_exl3_cold_host, routed.w2_exl3_cold_host,
+                    ws.latent_in, ws.topk_ids, ws.topk_weights,
+                    ws.latent_acc, ws, rows,
+                    cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                    cfg.squared_relu_tanh_clamp_scale, target_stream,
+                    routed.cold_expert_offset, rr.cpu_moe->split_slots(), true, l_slot_map, true),
+                "mistral5: moe routed exl3 cold split", __FILE__, __LINE__);
+            if (!cold_gst.ok()) return cold_gst;
+        }
+        if (routed.has_cpu_offload && rr.cpu_moe != nullptr) {
+            Status wst = rr.cpu_moe->wait(target_stream);
+            if (!wst.ok()) return wst;
+            return hip_check(
+                launch_add_f32_to_bf16(
+                    ws.latent_acc, rr.cpu_moe->output(),
+                    static_cast<std::size_t>(rows) * LD, target_stream),
+                "mistral5: moe cpu add", __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    };
+
     auto launch_moe_routed_on = [&](const auto& m, const bf16_t* router_in, hipStream_t target_stream) -> Status {
         const std::uint32_t LD = cfg.moe.expert_latent_dim;
         Status mst = hip_check(
@@ -701,14 +871,7 @@ Status Executor::run_rank_chunk(
             "mistral5: moe down_proj", __FILE__, __LINE__);
         if (!mst.ok()) return mst;
         if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
-            return hip_check(
-                launch_moe_routed_exl3_forward(
-                    m.routed.w1_exl3, m.routed.w2_exl3,
-                    ws.latent_in, ws.topk_ids, ws.topk_weights,
-                    ws.latent_acc, ws, rows,
-                    cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
-                    cfg.squared_relu_tanh_clamp_scale, target_stream),
-                "mistral5: moe routed exl3", __FILE__, __LINE__);
+            return run_routed_exl3(m.routed, target_stream);
         }
         return hip_check(
             launch_moe_routed_mxfp4_forward(
@@ -732,7 +895,7 @@ Status Executor::run_rank_chunk(
         bool shortcut_routed_done = false;
         bool shortcut_routed_joined = false;
         const bool can_overlap_shortcut =
-            !capturing && batch_desc == nullptr && rows >= 32u &&
+            !residency_->moe_offload_enabled && !capturing && batch_desc == nullptr && rows >= 32u &&
             spec.ffn == FfnKind::LatentShortcutMoE && block.moe.has_shortcut &&
             rr.aux_stream != nullptr && rr.aux_start_ev != nullptr && rr.aux_done_ev != nullptr;
         const bool moe_routed_uses_ws =
@@ -1611,14 +1774,7 @@ Status Executor::run_rank_chunk(
                     {
                         ProfScope ps(prof, ProfCat::MoeRouted);
                         if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
-                            st = hip_check(
-                                launch_moe_routed_exl3_forward(
-                                    m.routed.w1_exl3, m.routed.w2_exl3,
-                                    ws.latent_in, ws.topk_ids, ws.topk_weights,
-                                    ws.latent_acc, ws, rows,
-                                    cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
-                                    cfg.squared_relu_tanh_clamp_scale, stream),
-                                "mistral5: moe routed exl3", __FILE__, __LINE__);
+                            st = run_routed_exl3(m.routed, stream);
                         } else {
                             st = hip_check(
                                 launch_moe_routed_mxfp4_forward(
@@ -1677,14 +1833,7 @@ Status Executor::run_rank_chunk(
                 if (!shortcut_routed_done && !mk_routed_ok) {
                     ProfScope ps(prof, ProfCat::MoeRouted);
                     if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
-                        st = hip_check(
-                            launch_moe_routed_exl3_forward(
-                                m.routed.w1_exl3, m.routed.w2_exl3,
-                                ws.latent_in, ws.topk_ids, ws.topk_weights,
-                                ws.latent_acc, ws, rows,
-                                cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
-                                cfg.squared_relu_tanh_clamp_scale, stream),
-                            "mistral5: moe routed exl3", __FILE__, __LINE__);
+                        st = run_routed_exl3(m.routed, stream);
                     } else {
                         st = hip_check(
                             launch_moe_routed_mxfp4_forward(
@@ -2135,8 +2284,9 @@ Status Executor::run_mtp_rank_chunk(
         (!compute_last_logits || (rows > 1u && !gather_last_per_lane));
     const bool batch_history = batch_desc != nullptr && gather_last_per_lane && rows > num_lanes &&
         mtp.layers.size() == 1u && images.positions.empty();
-    const bool prune_history = mtp_pruning_enabled() && (single_history || batch_history);
     const std::uint32_t proposal_rows = batch_history ? num_lanes : (compute_last_logits ? 1u : 0u);
+    const bool prune_history = mtp_pruning_enabled() && (single_history || batch_history) &&
+        (proposal_rows > 0u || (!compute_last_logits && use_target_final_hidden_as_prev));
     const bool kv_only = prune_history && proposal_rows == 0u;
     const bool prune_downstream = prune_history && proposal_rows > 0u && proposal_rows < rows;
     std::uint32_t attn_rows = rows;
@@ -2659,6 +2809,92 @@ Status Executor::run_mtp_rank_chunk(
         if (ml.is_moe) {
             const auto& m = ml.moe;
             const std::uint32_t LD = cfg.moe.expert_latent_dim;
+            auto run_mtp_routed_exl3 = [&](hipStream_t target_stream) -> Status {
+                const std::int32_t* l_slot_map = m.routed.slot_map_dev ? m.routed.slot_map_dev : rr.moe_slot_map_dev;
+                if (rr.tp_rank == 0u && (rr.moe_profile_counts_dev != nullptr || rr.moe_stats_dev != nullptr)) {
+                    Status pst = hip_check(
+                        launch_moe_record_routing_stats(
+                            ws.topk_ids, ws.topk_weights, l_slot_map,
+                            rr.moe_profile_counts_dev, rr.moe_stats_dev,
+                            m.routed.moe_layer_ordinal, work_rows, cfg.moe.num_experts_per_tok,
+                            cfg.moe.num_experts, target_stream),
+                        "mistral5: mtp moe routing stats", __FILE__, __LINE__);
+                    if (!pst.ok()) return pst;
+                }
+                const std::size_t assign_total = static_cast<std::size_t>(work_rows) * cfg.moe.num_experts_per_tok;
+                const char* pf_env = std::getenv("SHELF_MISTRAL5_PREFILL_SPLIT");
+                const char* dc_env = std::getenv("SHELF_MISTRAL5_DECODE_SPLIT");
+                const int pf_mode = (m.routed.has_cpu_offload && rr.cpu_moe != nullptr && m.routed.has_cold_host_gpu &&
+                                     assign_total <= 65535u)
+                                        ? (work_rows >= 17u
+                                               ? ((!pf_env || !*pf_env || std::strcmp(pf_env, "gpu") == 0) ? 1
+                                                  : (std::strcmp(pf_env, "hybrid") == 0 ? 2 : 0))
+                                               : ((!dc_env || !*dc_env || std::strcmp(dc_env, "gpu") == 0) ? 1 : 0))
+                                        : 0;
+                if (pf_mode == 1) {
+                    Status gst = hip_check(
+                        q103_launch_routed_offload(
+                            m.routed.w1_exl3, m.routed.w2_exl3,
+                            ws.latent_in, ws.topk_ids, ws.topk_weights,
+                            ws.latent_acc, ws, work_rows, cfg.moe.num_experts_per_tok, LD,
+                            tp.local_expert_hidden, cfg.squared_relu_tanh_clamp_scale,
+                            target_stream, 0u, l_slot_map, false, false),
+                        "mistral5: mtp moe routed exl3 hot", __FILE__, __LINE__);
+                    if (!gst.ok()) return gst;
+                    return hip_check(
+                        q103_launch_routed_offload(
+                            m.routed.w1_exl3_cold_host, m.routed.w2_exl3_cold_host,
+                            ws.latent_in, ws.topk_ids, ws.topk_weights,
+                            ws.latent_acc, ws, work_rows, cfg.moe.num_experts_per_tok, LD,
+                            tp.local_expert_hidden, cfg.squared_relu_tanh_clamp_scale,
+                            target_stream, m.routed.cold_expert_offset, l_slot_map, true, true),
+                        "mistral5: mtp moe routed exl3 cold zero-copy", __FILE__, __LINE__);
+                }
+                if (m.routed.has_cpu_offload && rr.cpu_moe != nullptr) {
+                    const bool split = (pf_mode == 2);
+                    Status cst = rr.cpu_moe->publish(
+                        m.routed.cpu_moe_job, split, work_rows, cfg.moe.num_experts_per_tok,
+                        cfg.moe.num_experts, LD, ws.latent_in, LD,
+                        ws.topk_ids, ws.topk_weights, l_slot_map, target_stream);
+                    if (!cst.ok()) return cst;
+                    if (split) {
+                        Status sst = rr.cpu_moe->split(l_slot_map, cfg.moe.num_experts, target_stream);
+                        if (!sst.ok()) return sst;
+                    }
+                }
+                Status gst = hip_check(
+                    launch_moe_routed_exl3_forward(
+                        m.routed.w1_exl3, m.routed.w2_exl3,
+                        ws.latent_in, ws.topk_ids, ws.topk_weights,
+                        ws.latent_acc, ws, work_rows,
+                        cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                        cfg.squared_relu_tanh_clamp_scale, target_stream,
+                        0u, nullptr, false, l_slot_map, false),
+                    "mistral5: mtp moe routed exl3", __FILE__, __LINE__);
+                if (!gst.ok()) return gst;
+                if (pf_mode == 2) {
+                    Status cold_gst = hip_check(
+                        launch_moe_routed_exl3_forward(
+                            m.routed.w1_exl3_cold_host, m.routed.w2_exl3_cold_host,
+                            ws.latent_in, ws.topk_ids, ws.topk_weights,
+                            ws.latent_acc, ws, work_rows,
+                            cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
+                            cfg.squared_relu_tanh_clamp_scale, target_stream,
+                            m.routed.cold_expert_offset, rr.cpu_moe->split_slots(), true, l_slot_map, true),
+                        "mistral5: mtp moe routed exl3 cold split", __FILE__, __LINE__);
+                    if (!cold_gst.ok()) return cold_gst;
+                }
+                if (m.routed.has_cpu_offload && rr.cpu_moe != nullptr) {
+                    Status wst = rr.cpu_moe->wait(target_stream);
+                    if (!wst.ok()) return wst;
+                    return hip_check(
+                        launch_add_f32_to_bf16(
+                            ws.latent_acc, rr.cpu_moe->output(),
+                            static_cast<std::size_t>(work_rows) * LD, target_stream),
+                        "mistral5: mtp moe cpu add", __FILE__, __LINE__);
+                }
+                return Status::make_ok();
+            };
             const bf16_t* router_in = ml.has_shortcut ? shortcut_in_ptr : ffn_in_ptr;
 
             bool fused_gd_done = false;
@@ -2734,14 +2970,7 @@ Status Executor::run_mtp_rank_chunk(
                     if (!st.ok()) return st;
                 } else {
                     if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
-                        st = hip_check(
-                            launch_moe_routed_exl3_forward(
-                                m.routed.w1_exl3, m.routed.w2_exl3,
-                                ws.latent_in, ws.topk_ids, ws.topk_weights,
-                                ws.latent_acc, ws, work_rows,
-                                cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
-                                cfg.squared_relu_tanh_clamp_scale, stream),
-                            "mistral5: mtp moe routed exl3", __FILE__, __LINE__);
+                        st = run_mtp_routed_exl3(stream);
                     } else {
                         st = hip_check(
                             launch_moe_routed_mxfp4_forward(
@@ -2781,14 +3010,7 @@ Status Executor::run_mtp_rank_chunk(
             } else {
                 if (!mk_routed_ok) {
                     if (m.routed.format == RoutedExpertFormat::Exl3Int8) {
-                        st = hip_check(
-                            launch_moe_routed_exl3_forward(
-                                m.routed.w1_exl3, m.routed.w2_exl3,
-                                ws.latent_in, ws.topk_ids, ws.topk_weights,
-                                ws.latent_acc, ws, work_rows,
-                                cfg.moe.num_experts_per_tok, LD, tp.local_expert_hidden,
-                                cfg.squared_relu_tanh_clamp_scale, stream),
-                            "mistral5: mtp moe routed exl3", __FILE__, __LINE__);
+                        st = run_mtp_routed_exl3(stream);
                     } else {
                         st = hip_check(
                             launch_moe_routed_mxfp4_forward(
@@ -3706,6 +3928,11 @@ Result<std::int32_t> Executor::prefill_speculative(
         pending_mtp_tokens_.push_back(first_tok);
         mtp_synced_ = true;
     }
+    if (ngram_enabled_) {
+        ngram_matcher_.reset();
+        ngram_matcher_.ingest_span(prompt);
+        ngram_matcher_.ingest(first_tok);
+    }
     return first_tok;
 }
 
@@ -4199,8 +4426,19 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     const std::uint32_t vocab = residency_->config.vocab_size;
 
     // 1. Unified Host Dyn-K draft planning via allocate_spec_draft_budget.
+    const std::uint32_t ngram_draft_cap = std::min<std::uint32_t>({
+        max_remaining_tokens > 1u ? (max_remaining_tokens - 1u) : 0u,
+        max_seq > cur_seq + 1u ? (max_seq - cur_seq - 1u) : 0u,
+        residency_->ranks[0].ws.logits_max_rows > 1u
+            ? (residency_->ranks[0].ws.logits_max_rows - 1u)
+            : 0u,
+        ngram_enabled_ ? q105_ngram_max_k() : (kMistral5GraphMaxRows - 1u)});
+    std::uint32_t max_fit = ngram_draft_cap;
+    if (verify_budget_ > 0u) max_fit = std::min(max_fit, verify_budget_ - 1u);
+    if (!context.mask.empty()) max_fit = 0u;
+
     std::uint32_t planned_k = 0u;
-    if (mtp_enabled() && mtp_synced_ && max_remaining_tokens > 1u && cur_seq + 1u < max_seq) {
+    if (mtp_enabled() && mtp_synced_ && max_fit > 0u) {
         const std::array<runtime::SpecSessionBudgetState, 1u> sess_arr{budget_state_};
         const DynKPlan plan = plan_mistral5_dyn_k(
             sess_arr, dyn_k_policy_, residency_->ranks[0].ws.logits_max_rows);
@@ -4218,8 +4456,27 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
         if (!context.mask.empty()) planned_k = 0u;
     }
 
+    // Online N-gram consultation (when enabled and verify slots available).
+    const bool ng_active = ngram_enabled_ && max_fit > 0u && context.mask.empty();
+    const bool ng_stochastic = !is_greedy;
+    runtime::OnlineNgramHybridPrep ng_prep{};
+    bool ng_consulted = false;
+    bool ng_k0_direct = false;
+    std::vector<std::int32_t> ng_k0_drafts;
+    if (ng_active && planned_k > 0u) {
+        ng_consulted = true;
+        ng_prep = ngram_matcher_.prepare_single_mtp_copy(max_fit, planned_k, ng_stochastic);
+    } else if (ng_active && planned_k == 0u) {
+        ng_consulted = true;
+        const auto prop = ngram_matcher_.propose(max_fit, ng_stochastic);
+        if (prop.count > 0u) {
+            ng_k0_direct = true;
+            ng_k0_drafts.assign(prop.tokens.begin(), prop.tokens.begin() + prop.count);
+        }
+    }
+
     // 2. Fallback to standard T=1 AR decode if K == 0.
-    if (planned_k == 0u) {
+    if (planned_k == 0u && !ng_k0_direct) {
         if (context.mask.empty() && mcu_v2_ != nullptr && mcu_v2_->available()) {
             SpeculativeRoundResult mcu_res{};
             auto mr = try_mcu_v2_single_slot_ar(
@@ -4227,6 +4484,20 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
                 ignore_eos, allow_burst, mcu_res);
             if (!mr.ok()) return mr.status();
             if (mr.value()) return mcu_res;
+        }
+        const bool keep_mtp_synced = mtp_enabled() && mtp_synced_;
+        if (keep_mtp_synced) {
+            if (pending_mtp_tokens_.empty()) {
+                pending_mtp_tokens_.push_back(pending_token);
+            } else {
+                pending_mtp_tokens_.back() = pending_token;
+            }
+            if (mtp_seq_len() > cur_seq || pending_mtp_tokens_.size() != cur_seq - mtp_seq_len()) {
+                return Status::invalid_state("mistral5: MTP history is out of sync", __FILE__, __LINE__);
+            }
+            Status mtp_st = forward_mtp_chunk(
+                pending_mtp_tokens_, false, false, false, 0u, true);
+            if (!mtp_st.ok()) return mtp_st;
         }
         const std::array<std::int32_t, 1u> tok_arr{pending_token};
         Status st = forward_chunk(
@@ -4278,14 +4549,33 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
             if (!st.ok()) return st;
         }
 
-        mtp_synced_ = false;
-        pending_mtp_tokens_.clear();
+        if (keep_mtp_synced) {
+            st = team_->run([&](std::uint32_t rank) -> Status {
+                RankResidency& rr = residency_->ranks[rank];
+                return hip_check(
+                    hipMemcpyAsync(rr.ws.mtp_prev_hidden, rr.ws.final_hidden,
+                                   static_cast<std::size_t>(D) * sizeof(bf16_t),
+                                   hipMemcpyDeviceToDevice, rr.stream),
+                    "mistral5: D2D ar final_hidden->mtp_prev", __FILE__, __LINE__);
+            });
+            if (!st.ok()) return st;
+            pending_mtp_tokens_.clear();
+            pending_mtp_tokens_.push_back(next_tok);
+            mtp_synced_ = true;
+        } else {
+            mtp_synced_ = false;
+            pending_mtp_tokens_.clear();
+        }
+        if (ngram_enabled_) {
+            ngram_matcher_.ingest(next_tok);
+        }
         budget_state_.observe_round(0u, 0u);
-        mtp_stats_.record_round(0u, 0u, 0u, 1u, false);
+        mtp_stats_.record_round(0u, 0u, 0u, 1u, false, 0u, 0u, 0u, 0u, ng_consulted, false, false, false, false);
 
         SpeculativeRoundResult res{};
         res.emitted_tokens.push_back(next_tok);
         res.planned_k = 0u;
+        res.ngram_consulted = ng_consulted;
         return res;
     }
 
@@ -4299,10 +4589,13 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
         if (mr.value()) return mcu_res;
     }
     // First step combines any pending ground-truth catch-up pairs with Draft 1 in 1 forward!
-    if (pending_mtp_tokens_.empty()) {
-        pending_mtp_tokens_.push_back(pending_token);
-    } else {
-        pending_mtp_tokens_.back() = pending_token;
+    const bool run_mtp_sync = (planned_k > 0u) || (ng_k0_direct && mtp_enabled() && mtp_synced_);
+    if (run_mtp_sync) {
+        if (pending_mtp_tokens_.empty()) {
+            pending_mtp_tokens_.push_back(pending_token);
+        } else {
+            pending_mtp_tokens_.back() = pending_token;
+        }
     }
 
     std::vector<std::int32_t> drafts;
@@ -4378,48 +4671,105 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     };
 
     bool early_stopped = false;
+    bool ng_hit = false;
+    bool ng_skip_mtp = false;
+    bool ng_tail_ext = false;
+    bool ng_replace = false;
+    std::array<std::uint8_t, kMistral5NgramVerifyMaxRows> draft_is_ngram{};
+    std::uint32_t committed_mtp_len = 0u;
+    Status st = Status::make_ok();
 
-    // Depth 1 (with any ground-truth catch-up pairs from previous round).
-    if (mtp_seq_len() > cur_seq || pending_mtp_tokens_.size() != cur_seq - mtp_seq_len()) {
-        return Status::invalid_state("mistral5: MTP history is out of sync", __FILE__, __LINE__);
-    }
-    const std::uint32_t first_rows = static_cast<std::uint32_t>(pending_mtp_tokens_.size());
-    Status st = forward_mtp_chunk(
-        pending_mtp_tokens_, true, true, false, 0u, is_greedy);
-    if (!st.ok()) return st;
-    const std::uint32_t committed_mtp_len = mtp_seq_len();
-
-    std::int32_t d_tok = 0;
-    float margin = 0.0f;
-    st = sample_mtp_step(0u, d_tok, margin);
-    if (!st.ok()) return st;
-    drafts.push_back(d_tok);
-
-    // Depths 2..planned_k (speculative autoregressive MTP steps).
-    for (std::uint32_t depth = 1u; depth < planned_k; ++depth) {
-        if (should_early_stop_draft_margin(depth, planned_k, margin, dyn_k_policy_)) {
-            early_stopped = true;
-            break;
+    if (ng_k0_direct) {
+        if (run_mtp_sync) {
+            if (mtp_seq_len() > cur_seq || pending_mtp_tokens_.size() != cur_seq - mtp_seq_len()) {
+                return Status::invalid_state("mistral5: MTP history is out of sync", __FILE__, __LINE__);
+            }
+            st = forward_mtp_chunk(
+                pending_mtp_tokens_, false, false, false, 0u, true);
+            if (!st.ok()) return st;
+            committed_mtp_len = mtp_seq_len();
         }
-        const std::uint32_t prev_row_idx = (depth == 1u) ? (first_rows - 1u) : 0u;
-        st = team_->run([&](std::uint32_t rank) -> Status {
-            RankResidency& rr = residency_->ranks[rank];
-            const bf16_t* src = rr.ws.mtp_hidden_out + static_cast<std::size_t>(prev_row_idx) * D;
-            return hip_check(
-                hipMemcpyAsync(rr.ws.mtp_prev_hidden, src, D * sizeof(bf16_t),
-                               hipMemcpyDeviceToDevice, rr.stream),
-                "mistral5: D2D mtp_hidden_out->prev", __FILE__, __LINE__);
-        });
-        if (!st.ok()) return st;
-
-        const std::array<std::int32_t, 1u> d_in{d_tok};
+        drafts = ng_k0_drafts;
+        ng_hit = true;
+        ng_skip_mtp = true;
+        for (std::size_t i = 0u; i < drafts.size(); ++i) draft_is_ngram[i] = 1u;
+    } else {
+        // Depth 1 (with any ground-truth catch-up pairs from previous round).
+        if (mtp_seq_len() > cur_seq || pending_mtp_tokens_.size() != cur_seq - mtp_seq_len()) {
+            return Status::invalid_state("mistral5: MTP history is out of sync", __FILE__, __LINE__);
+        }
+        const std::uint32_t first_rows = static_cast<std::uint32_t>(pending_mtp_tokens_.size());
         st = forward_mtp_chunk(
-            d_in, true, true, false, 0u, is_greedy);
+            pending_mtp_tokens_, true, true, false, 0u, is_greedy);
         if (!st.ok()) return st;
+        committed_mtp_len = mtp_seq_len();
 
-        st = sample_mtp_step(depth, d_tok, margin);
-        if (!st.ok()) return st;
-        drafts.push_back(d_tok);
+        if (ng_consulted && ng_prep.skip_drafter && ng_prep.direct.count > 0u) {
+            ngram_matcher_.note_drafter_skipped();
+            const std::uint32_t skip_cap = (q108_ngram_min_match_len() > 0u && ng_prep.direct.match_len < q108_ngram_min_match_len())
+                ? std::min<std::uint32_t>(max_fit, kMistral5GraphMaxRows - 1u) : max_fit;
+            const std::uint32_t cnt = std::min<std::uint32_t>(ng_prep.direct.count, skip_cap);
+            drafts.assign(ng_prep.direct.tokens.begin(), ng_prep.direct.tokens.begin() + cnt);
+            ng_hit = true;
+            ng_skip_mtp = true;
+            for (std::uint32_t i = 0u; i < cnt; ++i) draft_is_ngram[i] = 1u;
+        } else {
+            std::int32_t d_tok = 0;
+            float margin = 0.0f;
+            st = sample_mtp_step(0u, d_tok, margin);
+            if (!st.ok()) return st;
+            drafts.push_back(d_tok);
+
+            // Depths 2..planned_k (speculative autoregressive MTP steps).
+            for (std::uint32_t depth = 1u; depth < planned_k; ++depth) {
+                if (should_early_stop_draft_margin(depth, planned_k, margin, dyn_k_policy_)) {
+                    early_stopped = true;
+                    break;
+                }
+                const std::uint32_t prev_row_idx = (depth == 1u) ? (first_rows - 1u) : 0u;
+                st = team_->run([&](std::uint32_t rank) -> Status {
+                    RankResidency& rr = residency_->ranks[rank];
+                    const bf16_t* src = rr.ws.mtp_hidden_out + static_cast<std::size_t>(prev_row_idx) * D;
+                    return hip_check(
+                        hipMemcpyAsync(rr.ws.mtp_prev_hidden, src, D * sizeof(bf16_t),
+                                       hipMemcpyDeviceToDevice, rr.stream),
+                        "mistral5: D2D mtp_hidden_out->prev", __FILE__, __LINE__);
+                });
+                if (!st.ok()) return st;
+
+                const std::array<std::int32_t, 1u> d_in{d_tok};
+                st = forward_mtp_chunk(
+                    d_in, true, true, false, 0u, is_greedy);
+                if (!st.ok()) return st;
+
+                st = sample_mtp_step(depth, d_tok, margin);
+                if (!st.ok()) return st;
+                drafts.push_back(d_tok);
+            }
+
+            if (ng_consulted && !drafts.empty() && max_fit >= drafts.size()) {
+                const std::uint32_t mtp_cnt = static_cast<std::uint32_t>(drafts.size());
+                std::vector<std::int32_t> mtp_orig = drafts;
+                std::array<std::int32_t, kMistral5NgramVerifyMaxRows> ext_buf{};
+                for (std::uint32_t i = 0u; i < mtp_cnt; ++i) ext_buf[i] = drafts[i];
+                const std::uint32_t ext_cap = (q108_ngram_min_match_len() > 0u && ng_prep.direct.match_len < q108_ngram_min_match_len())
+                    ? std::min<std::uint32_t>(max_fit, kMistral5GraphMaxRows - 1u) : max_fit;
+                const std::uint32_t new_cnt = ngram_matcher_.extend_draft_from(
+                    ng_prep, std::span<std::int32_t>(ext_buf.data(), ext_cap), mtp_cnt, ng_stochastic);
+                drafts.assign(ext_buf.begin(), ext_buf.begin() + new_cnt);
+                for (std::uint32_t i = 0u; i < new_cnt; ++i) {
+                    if (i >= mtp_cnt) {
+                        draft_is_ngram[i] = 1u;
+                        ng_tail_ext = true;
+                        ng_hit = true;
+                    } else if (drafts[i] != mtp_orig[i]) {
+                        draft_is_ngram[i] = 1u;
+                        ng_replace = true;
+                        ng_hit = true;
+                    }
+                }
+            }
+        }
     }
 
     // 4. Target Verify (T = drafted + 1 <= 4 rows) with GDP Snapshot Ring + wide_readout save.
@@ -4439,8 +4789,8 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     std::uint32_t accepted = 0u;
     std::int32_t bonus_or_corr = 0;
     if (is_greedy) {
-        std::array<std::array<float, kMistral5GraphMaxRows>, kMaxTpRanks> r_vals{};
-        std::array<std::array<std::int32_t, kMistral5GraphMaxRows>, kMaxTpRanks> r_ids{};
+        std::array<std::array<float, kMistral5NgramVerifyMaxRows>, kMaxTpRanks> r_vals{};
+        std::array<std::array<std::int32_t, kMistral5NgramVerifyMaxRows>, kMaxTpRanks> r_ids{};
         st = team_->run([&](std::uint32_t rank) -> Status {
             RankResidency& rr = residency_->ranks[rank];
             Status s = hip_check(
@@ -4457,7 +4807,7 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
         });
         if (!st.ok()) return st;
 
-        std::array<std::int32_t, kMistral5GraphMaxRows> target_toks{};
+        std::array<std::int32_t, kMistral5NgramVerifyMaxRows> target_toks{};
         for (std::uint32_t r = 0u; r < verify_rows; ++r) {
             std::int32_t best_id;
             st = merge_rank_argmax(residency_->tp_size, best_id, [&](std::uint32_t rank) {
@@ -4524,37 +4874,72 @@ Result<SpeculativeRoundResult> Executor::speculative_decode_round(
     // 6. Zero-replay GDP snapshot commit + O(1) Target KV/DSA & MTP KV/DSA rollback.
     st = commit_verify_state(base_pos, verify_rows, accepted);
     if (!st.ok()) return st;
-    st = rollback_mtp_seq_len(committed_mtp_len);
-    if (!st.ok()) return st;
 
     const std::uint32_t next_mtp_rows = accepted + 1u;
-    st = team_->run([&](std::uint32_t rank) -> Status {
-        RankResidency& rr = residency_->ranks[rank];
-        return hip_check(
-            hipMemcpyAsync(rr.ws.mtp_prev_hidden, rr.ws.final_hidden,
-                           static_cast<std::size_t>(next_mtp_rows) * D * sizeof(bf16_t),
-                           hipMemcpyDeviceToDevice, rr.stream),
-            "mistral5: D2D verify final_hidden->mtp_prev", __FILE__, __LINE__);
-    });
-    if (!st.ok()) return st;
+    if (run_mtp_sync) {
+        st = rollback_mtp_seq_len(committed_mtp_len);
+        if (!st.ok()) return st;
+        st = team_->run([&](std::uint32_t rank) -> Status {
+            RankResidency& rr = residency_->ranks[rank];
+            return hip_check(
+                hipMemcpyAsync(rr.ws.mtp_prev_hidden, rr.ws.final_hidden,
+                               static_cast<std::size_t>(next_mtp_rows) * D * sizeof(bf16_t),
+                               hipMemcpyDeviceToDevice, rr.stream),
+                "mistral5: D2D verify final_hidden->mtp_prev", __FILE__, __LINE__);
+        });
+        if (!st.ok()) return st;
+    } else {
+        mtp_synced_ = false;
+    }
+
+    std::uint32_t mtp_d = 0u, mtp_a = 0u, ng_d = 0u, ng_a = 0u;
+    for (std::uint32_t i = 0u; i < num_drafts; ++i) {
+        if (draft_is_ngram[i]) {
+            ++ng_d;
+            if (i < accepted) ++ng_a;
+        } else {
+            ++mtp_d;
+            if (i < accepted) ++mtp_a;
+        }
+    }
 
     pending_mtp_tokens_.clear();
-    pending_mtp_tokens_.reserve(next_mtp_rows);
+    if (run_mtp_sync) pending_mtp_tokens_.reserve(next_mtp_rows);
     SpeculativeRoundResult out{};
     out.planned_k = planned_k;
     out.drafted = num_drafts;
     out.accepted = accepted;
     out.early_stopped = early_stopped;
+    out.mtp_src_drafted = mtp_d;
+    out.mtp_src_accepted = mtp_a;
+    out.ngram_src_drafted = ng_d;
+    out.ngram_src_accepted = ng_a;
+    out.ngram_consulted = ng_consulted;
+    out.ngram_hit = ng_hit;
+    out.ngram_skip_mtp = ng_skip_mtp;
+    out.ngram_tail_ext = ng_tail_ext;
+    out.ngram_replace = ng_replace;
     out.emitted_tokens.reserve(next_mtp_rows);
     for (std::uint32_t i = 0u; i < accepted; ++i) {
         out.emitted_tokens.push_back(drafts[i]);
-        pending_mtp_tokens_.push_back(drafts[i]);
+        if (run_mtp_sync) pending_mtp_tokens_.push_back(drafts[i]);
     }
     out.emitted_tokens.push_back(bonus_or_corr);
-    pending_mtp_tokens_.push_back(bonus_or_corr);
+    if (run_mtp_sync) pending_mtp_tokens_.push_back(bonus_or_corr);
+
+    if (ngram_enabled_) {
+        if (ng_hit) {
+            ngram_matcher_.record_outcome(ng_a);
+        }
+        for (const std::int32_t tok : out.emitted_tokens) {
+            ngram_matcher_.ingest(tok);
+        }
+    }
 
     budget_state_.observe_round(accepted, num_drafts);
-    mtp_stats_.record_round(planned_k, num_drafts, accepted, next_mtp_rows, early_stopped);
+    mtp_stats_.record_round(planned_k, num_drafts, accepted, next_mtp_rows, early_stopped,
+                            mtp_d, mtp_a, ng_d, ng_a,
+                            ng_consulted, ng_hit, ng_skip_mtp, ng_tail_ext, ng_replace);
     return out;
 }
 

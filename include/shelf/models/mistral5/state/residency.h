@@ -4,6 +4,7 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
+#include <shelf/inference/execution/cpu_moe.h>
 #include <shelf/models/mistral5/state/checkpoint.h>
 #include <shelf/models/mistral5/config.h>
 #include <shelf/models/mistral5/state/graph.h>
@@ -189,12 +190,51 @@ struct Exl3DeviceExpertPlane {
     quantization::exl3::RateBlock* expert_rates = nullptr;
 };
 
+struct HostColdExl3Experts {
+    std::uint32_t num_experts = 0u;
+    std::vector<std::uint16_t> w1_trellis;
+    std::vector<std::uint16_t> w1_suh;
+    std::vector<std::uint16_t> w1_svh;
+    std::vector<std::uint16_t> w2_trellis;
+    std::vector<std::uint16_t> w2_suh;
+    std::vector<std::uint16_t> w2_svh;
+    void* kmajor_host = nullptr;
+    void* kmajor_dev = nullptr;
+    std::size_t kmajor_bytes = 0u;
+    bool kmajor_registered = false;
+};
+
+struct MoeRuntimeStats {
+    std::uint64_t dec_routes = 0u;
+    std::uint64_t dec_hot_routes = 0u;
+    std::uint64_t dec_weight_u64 = 0u;
+    std::uint64_t dec_hot_weight_u64 = 0u;
+    std::uint64_t dec_cold_unique = 0u;
+    std::uint64_t dec_tokens = 0u;
+    std::uint64_t dec_calls = 0u;
+    std::uint64_t pf_routes = 0u;
+    std::uint64_t pf_hot_routes = 0u;
+    std::uint64_t pf_weight_u64 = 0u;
+    std::uint64_t pf_hot_weight_u64 = 0u;
+    std::uint64_t pf_cold_unique = 0u;
+    std::uint64_t pf_tokens = 0u;
+    std::uint64_t pf_calls = 0u;
+};
+
 struct RoutedExpertsDevicePayload {
     RoutedExpertFormat format = RoutedExpertFormat::Mxfp4;
     Mxfp4DeviceExpertPlane w1_mxfp4;
     Mxfp4DeviceExpertPlane w2_mxfp4;
     Exl3DeviceExpertPlane w1_exl3;
     Exl3DeviceExpertPlane w2_exl3;
+    Exl3DeviceExpertPlane w1_exl3_cold_host;
+    Exl3DeviceExpertPlane w2_exl3_cold_host;
+    std::int32_t* slot_map_dev = nullptr;
+    std::uint32_t moe_layer_ordinal = 0u;
+    bool has_cpu_offload = false;
+    bool has_cold_host_gpu = false;
+    std::uint32_t cold_expert_offset = 0u;
+    unsigned cpu_moe_job = 0u;
 };
 
 struct LatentMoeDeviceWeights {
@@ -481,6 +521,14 @@ struct RankResidency {
     RankDeviceWeights weights{};
     RankStatePool state{};
     RankWorkspace ws{};
+    std::unique_ptr<execution::CpuMoe> cpu_moe;
+    std::int32_t* moe_slot_map_dev = nullptr;
+    std::vector<std::unique_ptr<HostColdExl3Experts>> host_cold_experts;
+    std::uint64_t* moe_profile_counts_dev = nullptr;
+    std::uint32_t moe_profile_layers = 0u;
+    std::uint32_t moe_profile_experts = 0u;
+    std::string moe_profile_dump_path;
+    MoeRuntimeStats* moe_stats_dev = nullptr;
 };
 
 struct ResidencyOptions {
@@ -499,6 +547,8 @@ struct ResidencyOptions {
     GraphMode graph_mode = GraphMode::Auto;
     MkMode mk_mode = MkMode::Auto;
     Mistral5McuMode mcu_mode = Mistral5McuMode::Auto;
+    std::int32_t moe_vram_experts = -1;
+    std::uint32_t moe_cpu_threads = 0u;
 };
 
 struct Residency {
@@ -516,6 +566,8 @@ struct Residency {
     bool mk_enabled = false;
     Mistral5McuMode mcu_mode = Mistral5McuMode::Auto;
     bool mcu_enabled = false;
+    bool moe_offload_enabled = false;
+    std::uint32_t moe_hot_experts = 0u;
     bool mtp_loaded = false;
     Mistral5SwitchTopology4 switch_topology{};
     std::vector<RankResidency> ranks;
@@ -624,7 +676,8 @@ RankVramBreakdown estimate_rank_vram_breakdown(
     bool include_mtp_kv = false,
     std::uint32_t dcp_page_size = kDcpPageSize,
     Mxfp8Mode mxfp8_mode = Mxfp8Mode::Auto,
-    KvCacheSpec kv_cache_spec = {});
+    KvCacheSpec kv_cache_spec = {},
+    std::int32_t moe_vram_experts_override = -1);
 
 std::size_t estimate_rank_vram_bytes(
     const Mistral5Config& config,

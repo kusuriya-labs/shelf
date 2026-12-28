@@ -313,6 +313,32 @@ __global__ void __launch_bounds__(256) mistral5_router_sigmoid_topk_kernel(
     }
 }
 
+__device__ __forceinline__ std::int32_t mistral5_map_expert_slot(
+    std::uint32_t raw_e,
+    std::uint32_t num_experts,
+    std::uint32_t expert_offset,
+    const std::int32_t* __restrict__ split_slots,
+    const std::int32_t* __restrict__ slot_map,
+    std::uint32_t select_cold) {
+    if (slot_map != nullptr) {
+        if (raw_e >= 1024u) return -1;
+        const std::int32_t s = slot_map[raw_e];
+        if (select_cold == 0u) {
+            return (s >= 0 && static_cast<std::uint32_t>(s) < num_experts) ? s : -1;
+        }
+        if (s < 0 && (split_slots == nullptr || split_slots[raw_e] >= 0)) {
+            const std::uint32_t ce = static_cast<std::uint32_t>(-1 - s);
+            return (ce < num_experts) ? static_cast<std::int32_t>(ce) : -1;
+        }
+        return -1;
+    }
+    if (raw_e >= expert_offset && raw_e < expert_offset + num_experts &&
+        (split_slots == nullptr || split_slots[raw_e] >= 0)) {
+        return static_cast<std::int32_t>(raw_e - expert_offset);
+    }
+    return -1;
+}
+
 __global__ void __launch_bounds__(256) mistral5_moe_build_groups_parallel_kernel(
     const std::int32_t* __restrict__ topk_ids,
     std::uint32_t* __restrict__ group_expert,
@@ -323,7 +349,11 @@ __global__ void __launch_bounds__(256) mistral5_moe_build_groups_parallel_kernel
     std::int32_t* __restrict__ token_slot_row,
     std::uint32_t rows,
     std::uint32_t topk,
-    std::uint32_t num_experts) {
+    std::uint32_t num_experts,
+    std::uint32_t expert_offset = 0u,
+    const std::int32_t* __restrict__ split_slots = nullptr,
+    const std::int32_t* __restrict__ slot_map = nullptr,
+    std::uint32_t select_cold = 0u) {
     __shared__ std::uint32_t s_cnt[1024];
     __shared__ std::uint32_t s_gbegin[1024];
     __shared__ std::uint32_t s_off[1024];
@@ -342,9 +372,10 @@ __global__ void __launch_bounds__(256) mistral5_moe_build_groups_parallel_kernel
 
     const std::uint32_t total = rows * topk;
     for (std::uint32_t idx = tid; idx < total; idx += 256u) {
-        const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
-        if (e < num_experts) {
-            atomicAdd(&s_cnt[e], 1u);
+        const std::uint32_t raw_e = static_cast<std::uint32_t>(topk_ids[idx]);
+        const std::int32_t e = mistral5_map_expert_slot(raw_e, num_experts, expert_offset, split_slots, slot_map, select_cold);
+        if (e >= 0) {
+            atomicAdd(&s_cnt[static_cast<std::uint32_t>(e)], 1u);
         }
     }
     __syncthreads();
@@ -416,11 +447,13 @@ __global__ void __launch_bounds__(256) mistral5_moe_build_groups_parallel_kernel
     __syncthreads();
 
     for (std::uint32_t idx = tid; idx < total; idx += 256u) {
-        const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
-        if (e >= num_experts) {
+        const std::uint32_t raw_e = static_cast<std::uint32_t>(topk_ids[idx]);
+        const std::int32_t le = mistral5_map_expert_slot(raw_e, num_experts, expert_offset, split_slots, slot_map, select_cold);
+        if (le < 0) {
             token_slot_row[idx] = -1;
             continue;
         }
+        const std::uint32_t e = static_cast<std::uint32_t>(le);
         const std::uint32_t pos = atomicAdd(&s_off[e], 1u);
         const std::uint32_t gr = s_gbegin[e] * 16u + pos;
         w1_row_index[gr] = static_cast<std::int32_t>(idx / topk);
@@ -663,12 +696,13 @@ __global__ void __launch_bounds__(256) mistral5_moe_weighted_combine_kernel(
     const float* __restrict__ topk_weights,
     bf16_t* __restrict__ latent_acc,
     std::uint32_t topk,
-    std::uint32_t latent_dim) {
+    std::uint32_t latent_dim,
+    std::uint32_t accumulate = 0u) {
     const std::uint32_t row = blockIdx.y;
     const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= latent_dim) return;
 
-    float acc = 0.0f;
+    float acc = accumulate ? bf16_to_f32_moe(latent_acc[static_cast<std::size_t>(row) * latent_dim + d]) : 0.0f;
     for (std::uint32_t k = 0u; k < topk; ++k) {
         const std::int32_t gr = token_slot_row[static_cast<std::size_t>(row) * topk + k];
         if (gr < 0) continue;
@@ -1631,7 +1665,11 @@ __global__ void __launch_bounds__(256) mistral5_moe_build_prefill_chunks_kernel(
     std::int32_t* __restrict__ token_slot_row,
     std::uint32_t rows,
     std::uint32_t topk,
-    std::uint32_t num_experts) {
+    std::uint32_t num_experts,
+    std::uint32_t expert_offset,
+    const std::int32_t* __restrict__ split_slots,
+    const std::int32_t* __restrict__ slot_map,
+    std::uint32_t select_cold) {
     __shared__ std::uint32_t s_cnt[1024];
     __shared__ std::uint32_t s_cbegin[1024];
     __shared__ std::uint32_t s_rbegin[1024];
@@ -1654,9 +1692,10 @@ __global__ void __launch_bounds__(256) mistral5_moe_build_prefill_chunks_kernel(
     __syncthreads();
 
     for (std::uint32_t idx = tid; idx < total; idx += 256u) {
-        const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
-        if (e < num_experts) {
-            atomicAdd(&s_cnt[e], 1u);
+        const std::uint32_t raw_e = static_cast<std::uint32_t>(topk_ids[idx]);
+        const std::int32_t e = mistral5_map_expert_slot(raw_e, num_experts, expert_offset, split_slots, slot_map, select_cold);
+        if (e >= 0) {
+            atomicAdd(&s_cnt[static_cast<std::uint32_t>(e)], 1u);
         }
     }
     __syncthreads();
@@ -1747,11 +1786,13 @@ __global__ void __launch_bounds__(256) mistral5_moe_build_prefill_chunks_kernel(
     __syncthreads();
 
     for (std::uint32_t idx = tid; idx < total; idx += 256u) {
-        const std::uint32_t e = static_cast<std::uint32_t>(topk_ids[idx]);
-        if (e >= num_experts) {
+        const std::uint32_t raw_e = static_cast<std::uint32_t>(topk_ids[idx]);
+        const std::int32_t le = mistral5_map_expert_slot(raw_e, num_experts, expert_offset, split_slots, slot_map, select_cold);
+        if (le < 0) {
             token_slot_row[idx] = -1;
             continue;
         }
+        const std::uint32_t e = static_cast<std::uint32_t>(le);
         const std::uint32_t pos = atomicAdd(&s_off[e], 1u);
         const std::uint32_t dr = s_rbegin[e] + pos;
         w1_row_index[dr] = static_cast<std::int32_t>((e << 16u) | (idx / topk));
@@ -2763,7 +2804,7 @@ hipError_t launch_moe_routed_mxfp4_forward(
         mistral5_moe_build_groups_parallel_kernel, dim3(1u), dim3(256u), 0u, stream,
         topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
         ws.moe_expert_group_begin, ws.moe_w1_row_index, ws.moe_token_slot_row,
-        rows, topk, w1.num_experts);
+        rows, topk, w1.num_experts, 0u, nullptr, nullptr, 0u);
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
 
@@ -2925,13 +2966,116 @@ hipError_t launch_moe_routed_mxfp4_forward(
     const dim3 cgrid((latent_dim + 255u) / 256u, rows, 1u);
     SHELF_M5_LAUNCH(
         mistral5_moe_weighted_combine_kernel, cgrid, dim3(256u), 0u, stream,
-        ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim);
+        ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim, 0u);
     return hipGetLastError();
 }
 
 static bool moe_exl3_fused_rate(const Exl3DeviceExpertPlane& plane) noexcept {
     if (plane.expert_rates != nullptr) return true;
     return plane.ka == 3u || (plane.ka == 4u && !plane.half);
+}
+
+__global__ void __launch_bounds__(256) mistral5_add_f32_to_bf16_kernel(
+    bf16_t* __restrict__ dst,
+    const float* __restrict__ src,
+    std::size_t count) {
+    const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    dst[idx] = f32_to_bf16_moe(bf16_to_f32_moe(dst[idx]) + src[idx]);
+}
+
+hipError_t launch_add_f32_to_bf16(
+    bf16_t* dst,
+    const float* src,
+    std::size_t count,
+    hipStream_t stream) {
+    if (count == 0u) return hipSuccess;
+    const dim3 grid(static_cast<std::uint32_t>((count + 255u) / 256u), 1u, 1u);
+    hipLaunchKernelGGL(mistral5_add_f32_to_bf16_kernel, grid, dim3(256u), 0u, stream, dst, src, count);
+    return hipGetLastError();
+}
+
+__global__ void __launch_bounds__(256) mistral5_moe_record_routing_stats_kernel(
+    const std::int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const std::int32_t* __restrict__ slot_map,
+    std::uint64_t* __restrict__ profile_counts_dev,
+    MoeRuntimeStats* __restrict__ stats_dev,
+    std::uint32_t moe_layer_ordinal,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t num_experts) {
+    __shared__ std::uint32_t s_cold_mask[32];
+    const std::uint32_t tid = threadIdx.x;
+    if (tid < 32u) s_cold_mask[tid] = 0u;
+    __syncthreads();
+
+    const std::uint32_t total = rows * topk;
+    unsigned long long l_routes = 0ULL;
+    unsigned long long l_hot_routes = 0ULL;
+    unsigned long long l_weight = 0ULL;
+    unsigned long long l_hot_weight = 0ULL;
+
+    for (std::uint32_t idx = tid; idx < total; idx += 256u) {
+        const std::uint32_t raw_e = static_cast<std::uint32_t>(topk_ids[idx]);
+        if (raw_e >= num_experts) continue;
+        if (profile_counts_dev != nullptr) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(
+                &profile_counts_dev[static_cast<std::size_t>(moe_layer_ordinal) * num_experts + raw_e]), 1ULL);
+        }
+        if (stats_dev != nullptr) {
+            const float w = topk_weights[idx];
+            const unsigned long long wu = (w > 0.0f) ? static_cast<unsigned long long>(w * 1000000.0f + 0.5f) : 0ULL;
+            const bool is_hot = (slot_map == nullptr) ? true : (slot_map[raw_e] >= 0);
+            l_routes += 1ULL;
+            l_weight += wu;
+            if (is_hot) {
+                l_hot_routes += 1ULL;
+                l_hot_weight += wu;
+            } else if (raw_e < 1024u) {
+                atomicOr(&s_cold_mask[raw_e >> 5u], 1u << (raw_e & 31u));
+            }
+        }
+    }
+    __syncthreads();
+
+    if (stats_dev != nullptr) {
+        const bool is_dec = (rows < 17u);
+        if (l_routes > 0ULL) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(is_dec ? &stats_dev->dec_routes : &stats_dev->pf_routes), l_routes);
+            atomicAdd(reinterpret_cast<unsigned long long*>(is_dec ? &stats_dev->dec_hot_routes : &stats_dev->pf_hot_routes), l_hot_routes);
+            atomicAdd(reinterpret_cast<unsigned long long*>(is_dec ? &stats_dev->dec_weight_u64 : &stats_dev->pf_weight_u64), l_weight);
+            atomicAdd(reinterpret_cast<unsigned long long*>(is_dec ? &stats_dev->dec_hot_weight_u64 : &stats_dev->pf_hot_weight_u64), l_hot_weight);
+        }
+        if (tid == 0u) {
+            unsigned long long cold_u = 0ULL;
+            for (std::uint32_t i = 0u; i < 32u; ++i) {
+                cold_u += static_cast<unsigned long long>(__popc(s_cold_mask[i]));
+            }
+            atomicAdd(reinterpret_cast<unsigned long long*>(is_dec ? &stats_dev->dec_cold_unique : &stats_dev->pf_cold_unique), cold_u);
+            atomicAdd(reinterpret_cast<unsigned long long*>(is_dec ? &stats_dev->dec_tokens : &stats_dev->pf_tokens), static_cast<unsigned long long>(rows));
+            atomicAdd(reinterpret_cast<unsigned long long*>(is_dec ? &stats_dev->dec_calls : &stats_dev->pf_calls), 1ULL);
+        }
+    }
+}
+
+hipError_t launch_moe_record_routing_stats(
+    const std::int32_t* topk_ids,
+    const float* topk_weights,
+    const std::int32_t* slot_map,
+    std::uint64_t* profile_counts_dev,
+    MoeRuntimeStats* stats_dev,
+    std::uint32_t moe_layer_ordinal,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t num_experts,
+    hipStream_t stream) {
+    if (rows == 0u || topk == 0u || (profile_counts_dev == nullptr && stats_dev == nullptr)) return hipSuccess;
+    hipLaunchKernelGGL(
+        mistral5_moe_record_routing_stats_kernel, dim3(1u), dim3(256u), 0u, stream,
+        topk_ids, topk_weights, slot_map, profile_counts_dev, stats_dev,
+        moe_layer_ordinal, rows, topk, num_experts);
+    return hipGetLastError();
 }
 
 hipError_t launch_moe_routed_exl3_forward(
@@ -2947,11 +3091,20 @@ hipError_t launch_moe_routed_exl3_forward(
     std::uint32_t latent_dim,
     std::uint32_t local_expert_hidden,
     float clamp_scale,
-    hipStream_t stream) {
+    hipStream_t stream,
+    std::uint32_t expert_offset,
+    const std::int32_t* split_slots,
+    bool accumulate,
+    const std::int32_t* slot_map,
+    bool select_cold) {
     if (rows == 0u || topk == 0u) return hipSuccess;
+    if (w1.num_experts == 0u) {
+        if (accumulate) return hipSuccess;
+        return hipMemsetAsync(latent_acc, 0, static_cast<std::size_t>(rows) * latent_dim * sizeof(bf16_t), stream);
+    }
     const std::uint32_t group_cap = moe_max_group_capacity(rows, topk, w1.num_experts);
     if (rows > ws.max_batch_rows || group_cap > ws.moe_group_capacity || group_cap > 65535u ||
-        w1.num_experts != w2.num_experts || w1.num_experts > 1024u || topk > w1.num_experts || topk > 256u ||
+        w1.num_experts != w2.num_experts || w1.num_experts > 1024u || topk > 256u ||
         w1.out_features != local_expert_hidden || w1.in_features != latent_dim ||
         w2.out_features != latent_dim || w2.in_features != local_expert_hidden) {
         return hipErrorInvalidValue;
@@ -2992,7 +3145,8 @@ hipError_t launch_moe_routed_exl3_forward(
             mistral5_moe_build_prefill_chunks_kernel, dim3(1u), dim3(256u), 0u, stream,
             topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
             ws.moe_w1_row_index, ws.moe_token_slot_row,
-            rows, topk, w1.num_experts);
+            rows, topk, w1.num_experts, expert_offset, split_slots,
+            slot_map, select_cold ? 1u : 0u);
         hipError_t err = hipGetLastError();
         if (err != hipSuccess) return err;
 
@@ -3059,7 +3213,8 @@ hipError_t launch_moe_routed_exl3_forward(
         const dim3 cgrid((latent_dim + 255u) / 256u, rows, 1u);
         SHELF_M5_LAUNCH(
             mistral5_moe_weighted_combine_kernel, cgrid, dim3(256u), 0u, stream,
-            ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim);
+            ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim,
+            accumulate ? 1u : 0u);
         return hipGetLastError();
     }
 
@@ -3067,7 +3222,8 @@ hipError_t launch_moe_routed_exl3_forward(
         mistral5_moe_build_groups_parallel_kernel, dim3(1u), dim3(256u), 0u, stream,
         topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
         ws.moe_expert_group_begin, ws.moe_w1_row_index, ws.moe_token_slot_row,
-        rows, topk, w1.num_experts);
+        rows, topk, w1.num_experts, expert_offset, split_slots,
+        slot_map, select_cold ? 1u : 0u);
     hipError_t err = hipGetLastError();
     if (err != hipSuccess) return err;
 
@@ -3174,7 +3330,8 @@ hipError_t launch_moe_routed_exl3_forward(
     const dim3 cgrid((latent_dim + 255u) / 256u, rows, 1u);
     SHELF_M5_LAUNCH(
         mistral5_moe_weighted_combine_kernel, cgrid, dim3(256u), 0u, stream,
-        ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim);
+        ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim,
+        accumulate ? 1u : 0u);
     return hipGetLastError();
 }
 
@@ -3456,6 +3613,318 @@ hipError_t launch_moe_routed_exl3_mk_forward(
         mistral5_moe_weighted_combine_compact_kernel, cg, dim3(256u), 0u, stream,
         ws.moe_w2_out, topk_weights, latent_acc, topk, latent_dim);
     return hipGetLastError();
+}
+
+__global__ void __launch_bounds__(256) mistral5_moe_decode_group_small_offload_kernel(
+    const std::int32_t* __restrict__ topk_ids,
+    std::uint32_t* __restrict__ chunk_expert,
+    std::uint32_t* __restrict__ chunk_rows,
+    std::uint32_t* __restrict__ chunk_count,
+    std::int32_t* __restrict__ chunk_packed_assigns,
+    std::int32_t* __restrict__ token_slot_active,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t num_experts,
+    std::uint32_t expert_offset,
+    const std::int32_t* __restrict__ slot_map,
+    std::uint32_t select_cold) {
+    __shared__ std::uint32_t s_cnt[1024];
+    __shared__ std::uint32_t s_cbegin[1024];
+    __shared__ std::uint32_t s_off[1024];
+    __shared__ std::uint32_t s_wsum[8];
+
+    const std::uint32_t tid = threadIdx.x;
+    const std::uint32_t wave = tid >> 5u;
+    const std::uint32_t lane = tid & 31u;
+
+    for (std::uint32_t e = tid; e < num_experts; e += 256u) {
+        s_cnt[e] = 0u;
+        s_off[e] = 0u;
+    }
+    const std::uint32_t total = rows * topk;
+    for (std::uint32_t idx = tid; idx < total; idx += 256u) { token_slot_active[idx] = -1; }
+    __syncthreads();
+    const std::uint32_t width = min(rows, 4u);
+    for (std::uint32_t idx = tid; idx < total; idx += 256u) {
+        const std::uint32_t raw_e = static_cast<std::uint32_t>(topk_ids[idx]);
+        const std::int32_t e = mistral5_map_expert_slot(raw_e, num_experts, expert_offset, nullptr, slot_map, select_cold);
+        if (e >= 0) atomicAdd(&s_cnt[static_cast<std::uint32_t>(e)], 1u);
+    }
+    __syncthreads();
+
+    std::uint32_t c_loc[4];
+    std::uint32_t loc_sum = 0u;
+    #pragma unroll
+    for (std::uint32_t q = 0u; q < 4u; ++q) {
+        const std::uint32_t e = tid * 4u + q;
+        const std::uint32_t nc = (e < num_experts) ? ((s_cnt[e] + width - 1u) / width) : 0u;
+        c_loc[q] = nc;
+        loc_sum += nc;
+    }
+
+    std::uint32_t w_inc = loc_sum;
+    #pragma unroll
+    for (std::uint32_t off = 1u; off < 32u; off <<= 1u) {
+        const std::uint32_t n = __shfl_up(w_inc, off, 32);
+        if (lane >= off) w_inc += n;
+    }
+    if (lane == 31u) s_wsum[wave] = w_inc;
+    __syncthreads();
+
+    if (wave == 0u) {
+        std::uint32_t v = lane < 8u ? s_wsum[lane] : 0u;
+        #pragma unroll
+        for (std::uint32_t off = 1u; off < 8u; off <<= 1u) {
+            const std::uint32_t n = __shfl_up(v, off, 32);
+            if (lane >= off) v += n;
+        }
+        if (lane < 8u) s_wsum[lane] = v;
+        if (lane == 7u) *chunk_count = v;
+    }
+    __syncthreads();
+
+    const std::uint32_t wave_excl = wave > 0u ? s_wsum[wave - 1u] : 0u;
+    std::uint32_t base = wave_excl + (w_inc - loc_sum);
+    #pragma unroll
+    for (std::uint32_t q = 0u; q < 4u; ++q) {
+        const std::uint32_t e = tid * 4u + q;
+        if (e < num_experts) {
+            s_cbegin[e] = base;
+            base += c_loc[q];
+        }
+    }
+    __syncthreads();
+
+    for (std::uint32_t e = tid; e < num_experts; e += 256u) {
+        const std::uint32_t cnt = s_cnt[e];
+        if (cnt == 0u) continue;
+        const std::uint32_t c0 = s_cbegin[e];
+        const std::uint32_t nc = (cnt + width - 1u) / width;
+        for (std::uint32_t ci = 0u; ci < nc; ++ci) {
+            chunk_expert[c0 + ci] = e;
+            const std::uint32_t rem = cnt - ci * width;
+            chunk_rows[c0 + ci] = min(rem, width);
+        }
+    }
+    __syncthreads();
+
+    for (std::uint32_t idx = tid; idx < total; idx += 256u) {
+        const std::uint32_t raw_e = static_cast<std::uint32_t>(topk_ids[idx]);
+        const std::int32_t e = mistral5_map_expert_slot(raw_e, num_experts, expert_offset, nullptr, slot_map, select_cold);
+        if (e < 0) continue;
+        const std::uint32_t ue = static_cast<std::uint32_t>(e);
+        const std::uint32_t pos = atomicAdd(&s_off[ue], 1u);
+        const std::uint32_t slot = (s_cbegin[ue] + pos / width) * 4u + pos % width;
+        chunk_packed_assigns[slot] = static_cast<std::int32_t>((idx << 4u) | (idx / topk));
+        token_slot_active[idx] = 1;
+    }
+}
+
+__global__ void __launch_bounds__(256) mistral5_moe_weighted_combine_compact_offload_kernel(
+    const bf16_t* __restrict__ moe_w2_compact,
+    const std::int32_t* __restrict__ token_slot_active,
+    const float* __restrict__ topk_weights,
+    bf16_t* __restrict__ latent_acc,
+    std::uint32_t topk,
+    std::uint32_t latent_dim,
+    std::uint32_t accumulate) {
+    const std::uint32_t row = blockIdx.y;
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= latent_dim) return;
+    const float* w_row = topk_weights + static_cast<std::size_t>(row) * topk;
+    const std::size_t slot_base = static_cast<std::size_t>(row) * topk;
+    const std::size_t out_idx = static_cast<std::size_t>(row) * latent_dim + d;
+    float acc = accumulate ? bf16_to_f32_moe(latent_acc[out_idx]) : 0.0f;
+    for (std::uint32_t k = 0u; k < topk; ++k) {
+        if (token_slot_active[slot_base + k] < 0) continue;
+        acc += w_row[k] * bf16_to_f32_moe(moe_w2_compact[(slot_base + k) * latent_dim + d]);
+    }
+    latent_acc[out_idx] = f32_to_bf16_moe(acc);
+}
+
+hipError_t launch_moe_routed_exl3_mk_offload_forward(
+    const Exl3DeviceExpertPlane& w1,
+    const Exl3DeviceExpertPlane& w2,
+    const bf16_t* latent_in,
+    const std::int32_t* topk_ids,
+    const float* topk_weights,
+    bf16_t* latent_acc,
+    RankWorkspace& ws,
+    std::uint32_t rows,
+    std::uint32_t topk,
+    std::uint32_t latent_dim,
+    std::uint32_t local_expert_hidden,
+    float clamp_scale,
+    std::uint32_t expert_offset,
+    const std::int32_t* slot_map,
+    bool select_cold,
+    bool accumulate,
+    hipStream_t stream) {
+    if (rows == 0u || topk == 0u) return hipSuccess;
+    const std::size_t assign_total = static_cast<std::size_t>(rows) * topk;
+    const std::size_t max_compact_rows = static_cast<std::size_t>(ws.moe_group_capacity) * 16u;
+    if (rows < 2u || rows > 16u || ws.moe_token_slot_row == nullptr || latent_dim == 0u || local_expert_hidden == 0u ||
+        latent_dim > 4096u || local_expert_hidden > 4096u ||
+        !moe_exl3_fused_rate(w1) || !moe_exl3_fused_rate(w2) ||
+        (latent_dim % 128u) != 0u || (local_expert_hidden % 128u) != 0u ||
+        rows > ws.max_batch_rows || assign_total > max_compact_rows || assign_total > 4096u ||
+        w1.num_experts != w2.num_experts || w1.num_experts > 1024u || topk > 256u ||
+        w1.out_features != local_expert_hidden || w1.in_features != latent_dim ||
+        w2.out_features != latent_dim || w2.in_features != local_expert_hidden ||
+        w1.padded_out != local_expert_hidden || w1.padded_in != latent_dim ||
+        w2.padded_out != latent_dim || w2.padded_in != local_expert_hidden) {
+        return hipErrorNotSupported;
+    }
+
+    const std::size_t codes_bytes = (assign_total * local_expert_hidden + 255u) & ~std::size_t{255u};
+    const std::size_t scales_bytes = assign_total * (local_expert_hidden >> 7u) * sizeof(float);
+    const std::size_t w1_out_bytes = max_compact_rows * local_expert_hidden * sizeof(bf16_t);
+    if (codes_bytes + scales_bytes > w1_out_bytes) {
+        return hipErrorNotSupported;
+    }
+    std::int8_t* w2_codes = reinterpret_cast<std::int8_t*>(ws.moe_w1_out);
+    float* w2_scales = reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(ws.moe_w1_out) + codes_bytes);
+
+    const std::uint32_t r1 = w1.expert_rates != nullptr ? 0u : (2u * w1.ka + (w1.half ? 1u : 0u));
+    const std::uint32_t r2 = w2.expert_rates != nullptr ? 0u : (2u * w2.ka + (w2.half ? 1u : 0u));
+    const float inv_clamp = 1.0f / clamp_scale;
+
+    const bool can_group_decode =
+        rows >= 2u && ws.moe_group_expert != nullptr && ws.moe_group_rows != nullptr &&
+        ws.moe_group_count != nullptr && ws.moe_w1_row_index != nullptr &&
+        ((reinterpret_cast<std::uintptr_t>(latent_in) & 7u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(ws.moe_w1_out) & 15u) == 0u) &&
+        ((reinterpret_cast<std::uintptr_t>(ws.moe_w2_out) & 7u) == 0u) &&
+        (((reinterpret_cast<std::uintptr_t>(w1.suh) | w1.suh_batch_stride_bytes) & 7u) == 0u) &&
+        (((reinterpret_cast<std::uintptr_t>(w1.svh) | w1.svh_batch_stride_bytes) & 7u) == 0u) &&
+        (((reinterpret_cast<std::uintptr_t>(w2.suh) | w2.suh_batch_stride_bytes) & 7u) == 0u) &&
+        (((reinterpret_cast<std::uintptr_t>(w2.svh) | w2.svh_batch_stride_bytes) & 7u) == 0u);
+
+    if (can_group_decode) {
+        const std::uint64_t k_max = w1.num_experts < assign_total ? static_cast<std::uint64_t>(w1.num_experts) : assign_total;
+        const std::uint32_t max_m = std::min<std::uint32_t>(4u, rows);
+        const std::uint32_t max_chunks = static_cast<std::uint32_t>(((max_m - 1u) * k_max + assign_total) / max_m);
+        const std::size_t w1_smem =
+            static_cast<std::size_t>(max_m) * latent_dim +
+            static_cast<std::size_t>(max_m) * (latent_dim >> 7u) * sizeof(float) +
+            static_cast<std::size_t>(max_m) * 128u * sizeof(float);
+        const std::size_t w2_smem =
+            static_cast<std::size_t>(max_m) * local_expert_hidden +
+            static_cast<std::size_t>(max_m) * (local_expert_hidden >> 7u) * sizeof(float) +
+            static_cast<std::size_t>(max_m) * 128u * sizeof(float);
+        if (max_chunks <= ws.moe_group_capacity &&
+            static_cast<std::size_t>(max_chunks) * 4u <= max_compact_rows &&
+            w1_smem <= 56u * 1024u && w2_smem <= 56u * 1024u) {
+            hipLaunchKernelGGL(
+                mistral5_moe_decode_group_small_offload_kernel, dim3(1u), dim3(256u), 0u, stream,
+                topk_ids, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                ws.moe_w1_row_index, ws.moe_token_slot_row, rows, topk, w1.num_experts, expert_offset, slot_map, select_cold ? 1u : 0u);
+            hipError_t err = hipGetLastError();
+            if (err != hipSuccess) return err;
+
+            const bool use_prerot_w1 =
+                (local_expert_hidden >> 7u) >= 4u &&
+                ws.exl3_moe_act_codes != nullptr && ws.exl3_moe_act_scales != nullptr &&
+                latent_dim <= ws.exl3_moe_max_k &&
+                ((reinterpret_cast<std::uintptr_t>(ws.exl3_moe_act_codes) & 15u) == 0u) &&
+                static_cast<std::size_t>(max_chunks) * max_m <= max_compact_rows;
+            std::int8_t* pre_codes = use_prerot_w1 ? reinterpret_cast<std::int8_t*>(ws.exl3_moe_act_codes) : nullptr;
+            float* pre_scales = use_prerot_w1 ? ws.exl3_moe_act_scales : nullptr;
+            if (use_prerot_w1) {
+                hipLaunchKernelGGL(
+                    mistral5_moe_exl3_prerot_w1_grouped_kernel,
+                    dim3(max_chunks), dim3(256u), 0u, stream,
+                    reinterpret_cast<const std::uint8_t*>(w1.suh), w1.suh_batch_stride_bytes,
+                    latent_in, ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                    ws.moe_w1_row_index, pre_codes, pre_scales, latent_dim, max_m);
+                err = hipGetLastError();
+                if (err != hipSuccess) return err;
+            }
+
+            const dim3 g1(local_expert_hidden >> 7u, max_chunks, 1u);
+            auto launch_gw1 = [&](auto rate_tag) -> hipError_t {
+                constexpr std::uint32_t kRate = decltype(rate_tag)::value;
+                if (max_m <= 2u) {
+                    hipLaunchKernelGGL(
+                        (mistral5_moe_exl3_w1_grouped_decode_kernel<kRate, 2u>),
+                        g1, dim3(256u), w1_smem, stream,
+                        reinterpret_cast<const std::uint8_t*>(w1.trellis),
+                        reinterpret_cast<const std::uint8_t*>(w1.suh),
+                        reinterpret_cast<const std::uint8_t*>(w1.svh),
+                        w1.expert_rates, w1.trellis_batch_stride_bytes,
+                        w1.suh_batch_stride_bytes, w1.svh_batch_stride_bytes,
+                        reinterpret_cast<const std::uint8_t*>(w2.suh), w2.suh_batch_stride_bytes,
+                        latent_in, pre_codes, pre_scales,
+                        ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                        ws.moe_w1_row_index, w2_codes, w2_scales,
+                        latent_dim, local_expert_hidden, max_m, clamp_scale, inv_clamp);
+                } else {
+                    hipLaunchKernelGGL(
+                        (mistral5_moe_exl3_w1_grouped_decode_kernel<kRate, 4u>),
+                        g1, dim3(256u), w1_smem, stream,
+                        reinterpret_cast<const std::uint8_t*>(w1.trellis),
+                        reinterpret_cast<const std::uint8_t*>(w1.suh),
+                        reinterpret_cast<const std::uint8_t*>(w1.svh),
+                        w1.expert_rates, w1.trellis_batch_stride_bytes,
+                        w1.suh_batch_stride_bytes, w1.svh_batch_stride_bytes,
+                        reinterpret_cast<const std::uint8_t*>(w2.suh), w2.suh_batch_stride_bytes,
+                        latent_in, pre_codes, pre_scales,
+                        ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                        ws.moe_w1_row_index, w2_codes, w2_scales,
+                        latent_dim, local_expert_hidden, max_m, clamp_scale, inv_clamp);
+                }
+                return hipGetLastError();
+            };
+            if (r1 == 6u) err = launch_gw1(std::integral_constant<std::uint32_t, 6u>{});
+            else if (r1 == 7u) err = launch_gw1(std::integral_constant<std::uint32_t, 7u>{});
+            else if (r1 == 8u) err = launch_gw1(std::integral_constant<std::uint32_t, 8u>{});
+            else err = launch_gw1(std::integral_constant<std::uint32_t, 0u>{});
+            if (err != hipSuccess) return err;
+
+            const std::uint32_t w2_num_nb = latent_dim >> 7u;
+            const dim3 g2(w2_num_nb, max_chunks, 1u);
+            auto launch_gw2 = [&](auto rate_tag) -> hipError_t {
+                constexpr std::uint32_t kRate = decltype(rate_tag)::value;
+                if (max_m <= 2u) {
+                    hipLaunchKernelGGL(
+                        (mistral5_moe_exl3_w2_grouped_decode_kernel<kRate, 2u>),
+                        g2, dim3(256u), w2_smem, stream,
+                        reinterpret_cast<const std::uint8_t*>(w2.trellis),
+                        reinterpret_cast<const std::uint8_t*>(w2.svh),
+                        w2.expert_rates, w2.trellis_batch_stride_bytes, w2.svh_batch_stride_bytes,
+                        w2_codes, w2_scales,
+                        ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                        ws.moe_w1_row_index, ws.moe_w2_out,
+                        local_expert_hidden, latent_dim, max_m);
+                } else {
+                    hipLaunchKernelGGL(
+                        (mistral5_moe_exl3_w2_grouped_decode_kernel<kRate, 4u>),
+                        g2, dim3(256u), w2_smem, stream,
+                        reinterpret_cast<const std::uint8_t*>(w2.trellis),
+                        reinterpret_cast<const std::uint8_t*>(w2.svh),
+                        w2.expert_rates, w2.trellis_batch_stride_bytes, w2.svh_batch_stride_bytes,
+                        w2_codes, w2_scales,
+                        ws.moe_group_expert, ws.moe_group_rows, ws.moe_group_count,
+                        ws.moe_w1_row_index, ws.moe_w2_out,
+                        local_expert_hidden, latent_dim, max_m);
+                }
+                return hipGetLastError();
+            };
+            if (r2 == 7u) err = launch_gw2(std::integral_constant<std::uint32_t, 7u>{});
+            else if (r2 == 6u) err = launch_gw2(std::integral_constant<std::uint32_t, 6u>{});
+            else if (r2 == 8u) err = launch_gw2(std::integral_constant<std::uint32_t, 8u>{});
+            else err = launch_gw2(std::integral_constant<std::uint32_t, 0u>{});
+            if (err != hipSuccess) return err;
+
+            const dim3 cg((latent_dim + 255u) / 256u, rows, 1u);
+            hipLaunchKernelGGL(
+                mistral5_moe_weighted_combine_compact_offload_kernel, cg, dim3(256u), 0u, stream,
+                ws.moe_w2_out, ws.moe_token_slot_row, topk_weights, latent_acc, topk, latent_dim, accumulate ? 1u : 0u);
+            return hipGetLastError();
+        }
+    }
+
+    return hipErrorNotSupported;
 }
 
 hipError_t launch_moe_routed_mxfp4_mk_forward(

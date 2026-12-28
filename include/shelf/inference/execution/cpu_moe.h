@@ -29,6 +29,8 @@ class CpuMoe {
     Result<unsigned> job(const runtime::WeightSlot& gate, const runtime::WeightSlot& up,
                          const runtime::WeightSlot& down);
     Result<unsigned> job(const cpu_moe::Expert& planes, unsigned host_slots, float swiglu_limit = 0.f);
+    Result<unsigned> job_two_matrix(const cpu_moe::Matrix& w1, const cpu_moe::Matrix& w2,
+                                    unsigned host_slots, float clamp_scale = 16.f);
     Status publish(unsigned job, bool split, unsigned tokens, unsigned top_k, unsigned experts,
                    unsigned hidden, const void* input, unsigned stride, const int32_t* ids,
                    const float* weights, const int32_t* slots, hipStream_t stream);
@@ -49,6 +51,8 @@ class CpuMoe {
         cpu_moe::Expert planes{};
         unsigned host_slots = 0;
         float swiglu_limit = 0.f;
+        bool two_matrix = false;
+        float clamp_scale = 0.f;
     };
     void worker_loop();
     Status serve(uint32_t ticket);
