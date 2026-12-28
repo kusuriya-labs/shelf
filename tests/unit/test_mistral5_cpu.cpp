@@ -1861,7 +1861,7 @@ int main(int argc, char** argv) {
         ctx.check(!ck.ok(), "rejects negative int8_w32 scale");
     }
 
-    // =========================================================================
+    // ==================================================================
     // Stage 3a CPU-First Verification Suite:
     //   S3-F DCP 4x KV+DSA Page Sharding + Distributed Top-2048 + LSE Merge
     //   S3-A1 Fused WideResidual Write + Dual Read + RMSNorm
@@ -2292,7 +2292,7 @@ int main(int argc, char** argv) {
                               rep_1m.dsa_indexer_bytes == 4u * dcp_1m.dsa_indexer_bytes,
                           "S3-F TP=4 DCP KV and DSA caches are exact 4x smaller per GPU");
                 ctx.check(dcp_1m.communication_bytes > rep_1m.communication_bytes &&
-                              dcp_1m_mtp.gdp_snapshot_ring_bytes == 4u * dcp_1m_mtp.gdp_state_bytes,
+                              dcp_1m_mtp.gdp_snapshot_ring_bytes == kGdpSnapshotSlots * dcp_1m_mtp.gdp_state_bytes,
                           "DCP communication rings and GDP snapshots are budgeted");
                 auto wider_mtp = exl3_325;
                 wider_mtp.dsa.topk = 32u;
@@ -3093,7 +3093,7 @@ int main(int argc, char** argv) {
                       !mistral5_mtp_history_fits(64, 1, 1024) &&
                       !mistral5_mtp_history_fits(61, 4, 64) &&
                       !mistral5_mtp_history_fits(31, 2, 32) &&
-                      !mistral5_mtp_history_fits(0, 5, 64),
+                      !mistral5_mtp_history_fits(0, kGdpSnapshotSlots + 1u, 64),
                       "16 件で各 4 行を受理した直後の新規レーンと履歴境界を検査する");
             bool bounded = true;
             for (unsigned n = 1; n <= 32; ++n) {
@@ -3300,7 +3300,7 @@ int main(int argc, char** argv) {
                         const double tot_gib = static_cast<double>(br.total_bytes) / kGiB;
                         const double snap_mib = static_cast<double>(br.gdp_snapshot_ring_bytes) / kMiB;
                         ctx.check(br.mtp_weight_bytes > 0u && br.mtp_kv_dsa_bytes > 0u &&
-                                      snap_mib > 50.0 && snap_mib < 60.0 && tot_gib < 29.0,
+                                      snap_mib > 12.5 * kGdpSnapshotSlots && snap_mib < 15.0 * kGdpSnapshotSlots && tot_gib < 29.0,
                                   "S4 95B EXL3 3.25bpw+MTP+Snap+DCP 2xR9700 fits @seq=" +
                                       std::to_string(seq) + " (total=" + std::to_string(tot_gib) +
                                       " GiB, snap=" + std::to_string(snap_mib) + " MiB)");
@@ -3364,7 +3364,7 @@ int main(int argc, char** argv) {
                         const double tot_gib = static_cast<double>(br.total_bytes) / kGiB;
                         const double snap_mib = static_cast<double>(br.gdp_snapshot_ring_bytes) / kMiB;
                         ctx.check(br.mtp_weight_bytes > 0u && br.mtp_kv_dsa_bytes > 0u &&
-                                      snap_mib > 25.0 && snap_mib < 30.0 && tot_gib < 18.0,
+                                      snap_mib > 6.25 * kGdpSnapshotSlots && snap_mib < 7.5 * kGdpSnapshotSlots && tot_gib < 18.0,
                                   "S4 95B EXL3 3.25bpw+MTP+Snap+DCP 4xR9700 fits @seq=" +
                                       std::to_string(seq) + " (total=" + std::to_string(tot_gib) +
                                       " GiB, snap=" + std::to_string(snap_mib) + " MiB)");
@@ -3914,12 +3914,18 @@ int main(int argc, char** argv) {
                 cfg95_real, tp2, k4Mi, 512u, false, DcpMode::On, 16u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
             ctx.check(v_k4_c16_4m.kv_sink_bytes == 16ull * 8ull * 16ull * 256ull * 4ull,
                       "tracks non-trimmable RotG4 sink bytes separately");
+            const std::size_t extra_snap_bytes =
+                kGdpSnapshotSlots > 4u
+                    ? static_cast<std::size_t>(kGdpSnapshotSlots - 4u) *
+                          (v_k4_c16_4m.gdp_state_bytes + 16ull * cfg95_real.dim * sizeof(shelf::bf16_t))
+                    : 0u;
+            const std::size_t kFreeR9700AdjBytes = kFreeR9700Bytes + extra_snap_bytes;
             const auto plan_c16_4m = plan_rank_kv_pages_and_arena(
-                v_k4_c16_4m, 16u, local_pages_4m, kFreeR9700Bytes, 2u);
+                v_k4_c16_4m, 16u, local_pages_4m, kFreeR9700AdjBytes, 2u);
             ctx.check(plan_c16_4m.fits &&
                           plan_c16_4m.total_local_pages >= local_pages_4m &&
                           plan_c16_4m.total_local_pages < 16u * local_pages_4m &&
-                          plan_c16_4m.arena_bytes + plan_c16_4m.communication_bytes + kMistral5AutoTrimHeadroomBytes <= kFreeR9700Bytes,
+                          plan_c16_4m.arena_bytes + plan_c16_4m.communication_bytes + kMistral5AutoTrimHeadroomBytes <= kFreeR9700AdjBytes,
                       "c=16 4Mi auto-trim reserves full comm + runtime headroom for dcp_p2p_o");
 
             constexpr std::uint32_t k256K = 262144u;
@@ -3927,7 +3933,7 @@ int main(int argc, char** argv) {
             const auto v_k4_c16_256k = estimate_rank_vram_breakdown(
                 cfg95_real, tp2, k256K, 512u, false, DcpMode::On, 16u, true, kDcpPageSize, Mxfp8Mode::Auto, p_r4.value());
             const auto plan_c16_256k = plan_rank_kv_pages_and_arena(
-                v_k4_c16_256k, 16u, local_pages_256k, kFreeR9700Bytes, 2u);
+                v_k4_c16_256k, 16u, local_pages_256k, kFreeR9700AdjBytes, 2u);
             ctx.check(plan_c16_256k.fits && plan_c16_256k.total_local_pages == 16u * local_pages_256k,
                       "c=16 256K (4Mi total) keeps full page pool without over-trimming");
 
@@ -4100,5 +4106,56 @@ int main(int argc, char** argv) {
     for (unsigned width : shelf_test::Mistral5GatherFixture::widths) {
         shelf_test::Mistral5GatherFixture(width).reference(ctx);
     }
+    // Queue 82 D1 regression: Dyn-K k=0 fallback recovers on next token probe (no permanent latch)
+    {
+        DynKPolicyConfig pol{};
+        pol.enabled = true;
+        pol.max_drafts = 3u;
+        pol.min_rounds_for_k0_fallback = 8u;
+        pol.min_acc_ema_for_any_k = 0.08f;
+        pol.k0_probe_interval = 1u;
+
+        shelf::runtime::SpecSessionBudgetState bs{};
+        bs.spec_rounds = 10u;
+        bs.acc_ema = 0.05;
+        bs.was_active = true;
+        bs.idle_streak = 0u;
+
+        // 1) Low acc_ema with idle_streak==0 triggers k=0 fallback
+        const auto p0 = plan_mistral5_dyn_k(std::span<const shelf::runtime::SpecSessionBudgetState>(&bs, 1u), pol);
+        ctx.check(p0.per_session_k.size() == 1u && p0.per_session_k[0] == 0u,
+                  "D1: low acc_ema enters k=0 fallback");
+
+        // 2) After 1 AR fallback round (observe_round(0,0)), idle_streak==1 probes k=1
+        bs.observe_round(0u, 0u);
+        ctx.check(bs.idle_streak == 1u, "D1: observe_round(0,0) increments idle_streak");
+        const auto p1 = plan_mistral5_dyn_k(std::span<const shelf::runtime::SpecSessionBudgetState>(&bs, 1u), pol);
+        ctx.check(p1.per_session_k.size() == 1u && p1.per_session_k[0] == 1u,
+                  "D1: next token after k=0 probes k=1 to recover MTP");
+
+        // 3) Probe accepted -> acc_ema recovers above threshold -> scales back up to k>=2
+        bs.observe_round(1u, 1u);
+        ctx.check(bs.idle_streak == 0u && bs.acc_ema >= 0.08,
+                  "D1: accepted probe restores acc_ema and resets idle_streak");
+        const auto p2 = plan_mistral5_dyn_k(std::span<const shelf::runtime::SpecSessionBudgetState>(&bs, 1u), pol);
+        ctx.check(p2.per_session_k.size() == 1u && p2.per_session_k[0] >= 2u,
+                  "D1: recovered acc_ema restores k>=2");
+
+        // 4) Probe rejected -> falls back to k=0 again, then probes k=1 on next token
+        bs.acc_ema = 0.05;
+        bs.observe_round(0u, 1u);
+        const auto p3 = plan_mistral5_dyn_k(std::span<const shelf::runtime::SpecSessionBudgetState>(&bs, 1u), pol);
+        ctx.check(p3.per_session_k[0] == 0u, "D1: rejected probe returns to k=0");
+        bs.observe_round(0u, 0u);
+        const auto p4 = plan_mistral5_dyn_k(std::span<const shelf::runtime::SpecSessionBudgetState>(&bs, 1u), pol);
+        ctx.check(p4.per_session_k[0] == 1u, "D1: subsequent k=0 still probes k=1 on next token");
+
+        // 5) k0_probe_interval==0 disables probing (legacy behavior)
+        DynKPolicyConfig pol_nopro = pol;
+        pol_nopro.k0_probe_interval = 0u;
+        const auto p5 = plan_mistral5_dyn_k(std::span<const shelf::runtime::SpecSessionBudgetState>(&bs, 1u), pol_nopro);
+        ctx.check(p5.per_session_k[0] == 0u, "D1: k0_probe_interval=0 disables probe");
+    }
+
     return ctx.finish("test_mistral5_cpu");
 }

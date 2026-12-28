@@ -77,6 +77,8 @@ void print_usage(FILE* f, bool all = false) {
         {"--max-concurrent-requests N", "concurrent continuous-batching slots 1..32 (default 1)", shelf::app::CliHelpTier::Basic},
         {"--prefix-cache 0|1", "share complete prefix pages in serve mode (default 1)", shelf::app::CliHelpTier::Basic},
         {"--arena-gib G", "fixed VRAM arena per rank in GiB (0=auto)", shelf::app::CliHelpTier::Basic},
+        {"--moe-vram-experts N", "EXL3 routed experts kept in VRAM per layer (-1=auto)", shelf::app::CliHelpTier::Advanced},
+        {"--moe-cpu-threads N", "CPU threads per rank for offloaded EXL3 experts (0=auto)", shelf::app::CliHelpTier::Advanced},
         {"--input-ids-file PATH", "prompt token IDs file (single request)", shelf::app::CliHelpTier::Basic},
         {"--max-new-tokens N", "number of tokens to generate (default 32)", shelf::app::CliHelpTier::Basic},
         {"--temperature T", "sampling temperature (default 0.0)", shelf::app::CliHelpTier::Basic},
@@ -134,6 +136,18 @@ Json mtp_stats_to_json(const MtpStats& ms) {
         {"pos_accept_rate", Json::array({
             ms.pos_accept_rate(0u), ms.pos_accept_rate(1u), ms.pos_accept_rate(2u)
         })},
+        {"mtp_src_drafts", ms.mtp_src_drafts},
+        {"mtp_src_accepted", ms.mtp_src_accepted},
+        {"mtp_src_accept_rate", ms.mtp_src_accept_rate()},
+        {"ngram_src_drafts", ms.ngram_src_drafts},
+        {"ngram_src_accepted", ms.ngram_src_accepted},
+        {"ngram_src_accept_rate", ms.ngram_src_accept_rate()},
+        {"ngram_consulted_rounds", ms.ngram_consulted_rounds},
+        {"ngram_hit_rounds", ms.ngram_hit_rounds},
+        {"ngram_hit_rate", ms.ngram_hit_rate()},
+        {"ngram_skip_mtp_rounds", ms.ngram_skip_mtp_rounds},
+        {"ngram_tail_ext_rounds", ms.ngram_tail_ext_rounds},
+        {"ngram_replace_rounds", ms.ngram_replace_rounds},
     };
 }
 
@@ -318,6 +332,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
 
     auto make_capabilities = [&]() -> Json {
         const bool mtp_on = exec.mtp_enabled();
+        const bool ng_on = exec.ngram_enabled() && !use_multi_slot;
         const std::uint32_t mtp_d = mtp_on ? exec.max_mtp_drafts() : 0u;
         return {
             {"vision_supported", meta.vision},
@@ -351,9 +366,9 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             {"mtp_drafts", mtp_d},
             {"max_mtp_drafts", exec.max_mtp_drafts()},
             {"dyn_k", exec.dyn_k_enabled()},
-            {"spec_mode", mtp_on ? "mtp" : "off"},
+            {"spec_mode", mtp_on ? "mtp" : (ng_on ? "ngram" : "off")},
             {"spec_drafts", mtp_d},
-            {"ngram_enabled", false},
+            {"ngram_enabled", ng_on},
             {"mistral5_mcu", exec.mcu_v2_enabled()},
             {"reasoning_effort", Json::array({"low", "high", "max"})},
         };
@@ -456,6 +471,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
             {"mtp_enabled", exec.mtp_enabled()},
             {"max_mtp_drafts", exec.max_mtp_drafts()},
             {"dyn_k_enabled", exec.dyn_k_enabled()},
+            {"ngram_enabled", exec.ngram_enabled() && !use_multi_slot},
             {"mtp_stats", mtp_stats_to_json(exec.mtp_stats())},
             {"arena_used_bytes", total_arena_used},
             {"arena_capacity_bytes", total_arena_cap},
@@ -592,6 +608,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                     {"mtp_enabled", exec.mtp_enabled()},
                     {"max_mtp_drafts", exec.max_mtp_drafts()},
                     {"dyn_k_enabled", exec.dyn_k_enabled()},
+                    {"ngram_enabled", exec.ngram_enabled() && !use_multi_slot},
                 });
                 continue;
             }
@@ -838,7 +855,7 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                 step_st = rr_step.status();
             } else {
                 const auto& sr = rr_step.value();
-                if (exec.mtp_enabled()) {
+                if (exec.mtp_enabled() || sr.ngram_consulted) {
                     if (!sr.round_summaries.empty()) {
                         for (const auto& rs : sr.round_summaries) {
                             ar.mtp_stats.record_round(
@@ -847,7 +864,11 @@ int run_serve_loop(Executor& exec, const Mistral5ServeMeta& meta) {
                     } else {
                         ar.mtp_stats.record_round(
                             sr.planned_k, sr.drafted, sr.accepted,
-                            static_cast<std::uint32_t>(sr.emitted_tokens.size()), sr.early_stopped);
+                            static_cast<std::uint32_t>(sr.emitted_tokens.size()), sr.early_stopped,
+                            sr.mtp_src_drafted, sr.mtp_src_accepted,
+                            sr.ngram_src_drafted, sr.ngram_src_accepted,
+                            sr.ngram_consulted, sr.ngram_hit, sr.ngram_skip_mtp,
+                            sr.ngram_tail_ext, sr.ngram_replace);
                     }
                 }
                 emitted = sr.emitted_tokens;
@@ -1037,6 +1058,8 @@ int compute(int argc, char** argv) {
     std::uint32_t max_concurrent_requests = 1u;
     std::uint32_t new_tokens = 32u;
     float arena_gib = 0.0f;
+    std::int32_t moe_vram_experts = -1;
+    std::uint32_t moe_cpu_threads = 0u;
     scheduling::SamplingConfig sc{};
     sc.temperature = 0.0f;
     sc.top_p = 1.0f;
@@ -1165,6 +1188,13 @@ int compute(int argc, char** argv) {
         } else if (arg == "--arena-gib") {
             const char* v = need("--arena-gib");
             if (v == nullptr || !parse_f32(v, arena_gib) || arena_gib < 0.0f) return 2;
+        } else if (arg == "--moe-vram-experts") {
+            const char* v = need("--moe-vram-experts");
+            if (v == nullptr) return 2;
+            moe_vram_experts = std::atoi(v);
+        } else if (arg == "--moe-cpu-threads") {
+            const char* v = need("--moe-cpu-threads");
+            if (v == nullptr || !parse_u32(v, moe_cpu_threads)) return 2;
         } else if (arg == "--temperature") {
             const char* v = need("--temperature");
             if (v == nullptr || !parse_f32(v, sc.temperature) || sc.temperature < 0.0f) return 2;
@@ -1355,6 +1385,8 @@ int compute(int argc, char** argv) {
     ropts.enable_mtp = (mtp_mode != shelf::models::MtpMode::ForceOff && mtp_drafts != 0);
     ropts.dcp_mode = dcp_mode_res.value();
     ropts.mcu_mode = mcu_res.value();
+    ropts.moe_vram_experts = moe_vram_experts;
+    ropts.moe_cpu_threads = moe_cpu_threads;
 
     auto res = Residency::load(model_dir, ropts);
     if (!res.ok()) {

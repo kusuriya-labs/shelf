@@ -19,16 +19,20 @@ namespace shelf::execution {
 // 残りを CPU が並行して処理する。
 class CpuMoe {
   public:
-    explicit CpuMoe(unsigned threads);
+    explicit CpuMoe(unsigned threads, std::vector<int> pinned_cpus = {}, int coord_cpu = -1);
     ~CpuMoe();
     static constexpr unsigned max_rows = 4096;
     static constexpr unsigned decode_rows = 8;
     static constexpr unsigned max_jobs = 512;
     Status initialize(unsigned hidden, unsigned pick_rows = 0, unsigned pick_count = 0);
     Status shutdown();
+    void warm_up();
+    const char* isa_name() const { return engine_.isa_name(); }
     Result<unsigned> job(const runtime::WeightSlot& gate, const runtime::WeightSlot& up,
                          const runtime::WeightSlot& down);
     Result<unsigned> job(const cpu_moe::Expert& planes, unsigned host_slots, float swiglu_limit = 0.f);
+    Result<unsigned> job_two_matrix(const cpu_moe::Matrix& w1, const cpu_moe::Matrix& w2,
+                                    unsigned host_slots, float clamp_scale = 16.f);
     Status publish(unsigned job, bool split, unsigned tokens, unsigned top_k, unsigned experts,
                    unsigned hidden, const void* input, unsigned stride, const int32_t* ids,
                    const float* weights, const int32_t* slots, hipStream_t stream);
@@ -49,12 +53,16 @@ class CpuMoe {
         cpu_moe::Expert planes{};
         unsigned host_slots = 0;
         float swiglu_limit = 0.f;
+        bool two_matrix = false;
+        float clamp_scale = 0.f;
     };
     void worker_loop();
     Status serve(uint32_t ticket);
     unsigned plan_split(unsigned host_slots);
 
     cpu_moe::Engine engine_;
+    int coord_cpu_ = -1;
+    std::atomic<bool> coord_ready_{false};
     std::thread coordinator_;
     std::atomic<bool> stop_{false};
     std::array<Job, max_jobs> jobs_{};
@@ -66,7 +74,7 @@ class CpuMoe {
     float gpu_share_ = 0.25f;
     unsigned gpu_min_rows_ = 32;
     bool profile_{};
-    unsigned long long calls_{}, cold_routes_{}, gpu_experts_{}, cpu_experts_{};
+    unsigned long long calls_{}, cold_routes_{}, gpu_experts_{}, cpu_experts_{}, weight_bytes_{};
     double cpu_ms_{}, gap_ms_{};
 
     void* buffer_{};

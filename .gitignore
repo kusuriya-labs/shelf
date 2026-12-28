@@ -36,3 +36,9 @@ __pycache__/
 
 # Vendored external clone (keeps its own git history)
 /vendor/quark/
+
+# Local backups, patch rejects, and per-queue build logs
+*.bak
+*.orig
+*.rej
+build-*.log

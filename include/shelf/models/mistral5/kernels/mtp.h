@@ -17,7 +17,6 @@
 
 namespace shelf::mistral5 {
 
-using MtpStats = runtime::SpecRoundStats<kMistral5MaxMtpDepth>;
 using DynKPolicyConfig = runtime::SpecDynKPolicy;
 using DynKPlan = runtime::SpecDynKPlan;
 
@@ -25,6 +24,73 @@ inline std::uint32_t mistral5_draft_k_cap(
     std::uint32_t session_count, std::uint32_t max_batch_rows) noexcept {
     return runtime::spec_draft_k_cap(session_count, max_batch_rows);
 }
+
+struct MtpStats {
+    std::uint64_t rounds = 0u;
+    std::uint64_t draft_tokens = 0u;
+    std::uint64_t accepted_tokens = 0u;
+    std::uint64_t emitted_tokens = 0u;
+    std::uint64_t early_stopped_rounds = 0u;
+    std::array<std::uint64_t, kMistral5MaxMtpDepth + 1u> dyn_k_histogram = {};
+    std::array<std::uint64_t, kMistral5MaxMtpDepth> pos_drafted = {};
+    std::array<std::uint64_t, kMistral5MaxMtpDepth> pos_accepted = {};
+    std::uint64_t mtp_src_drafts = 0u;
+    std::uint64_t mtp_src_accepted = 0u;
+    std::uint64_t ngram_src_drafts = 0u;
+    std::uint64_t ngram_src_accepted = 0u;
+    std::uint64_t ngram_consulted_rounds = 0u;
+    std::uint64_t ngram_hit_rounds = 0u;
+    std::uint64_t ngram_skip_mtp_rounds = 0u;
+    std::uint64_t ngram_tail_ext_rounds = 0u;
+    std::uint64_t ngram_replace_rounds = 0u;
+
+    double avg_accept_len() const noexcept {
+        return rounds > 0u ? static_cast<double>(emitted_tokens) / static_cast<double>(rounds) : 0.0;
+    }
+    double avg_accepted_drafts() const noexcept {
+        return rounds > 0u ? static_cast<double>(accepted_tokens) / static_cast<double>(rounds) : 0.0;
+    }
+    double accept_rate() const noexcept {
+        return draft_tokens > 0u ? static_cast<double>(accepted_tokens) / static_cast<double>(draft_tokens) : 0.0;
+    }
+    double pos_accept_rate(std::uint32_t pos) const noexcept {
+        return pos < kMistral5MaxMtpDepth && pos_drafted[pos] > 0u
+            ? static_cast<double>(pos_accepted[pos]) / static_cast<double>(pos_drafted[pos]) : 0.0;
+    }
+    double mtp_src_accept_rate() const noexcept {
+        return mtp_src_drafts > 0u ? static_cast<double>(mtp_src_accepted) / static_cast<double>(mtp_src_drafts) : 0.0;
+    }
+    double ngram_src_accept_rate() const noexcept {
+        return ngram_src_drafts > 0u ? static_cast<double>(ngram_src_accepted) / static_cast<double>(ngram_src_drafts) : 0.0;
+    }
+    double ngram_hit_rate() const noexcept {
+        return ngram_consulted_rounds > 0u ? static_cast<double>(ngram_hit_rounds) / static_cast<double>(ngram_consulted_rounds) : 0.0;
+    }
+    void record_round(std::uint32_t planned_k, std::uint32_t drafted, std::uint32_t accepted,
+                      std::uint32_t emitted, bool early_stopped,
+                      std::uint32_t mtp_d = 0u, std::uint32_t mtp_a = 0u,
+                      std::uint32_t ng_d = 0u, std::uint32_t ng_a = 0u,
+                      bool ng_consulted = false, bool ng_hit = false,
+                      bool ng_skip = false, bool ng_tail = false,
+                      bool ng_replace = false) noexcept {
+        ++rounds; draft_tokens += drafted; accepted_tokens += accepted; emitted_tokens += emitted;
+        if (early_stopped) ++early_stopped_rounds;
+        if (mtp_d == 0u && ng_d == 0u && drafted > 0u) { mtp_d = drafted; mtp_a = accepted; }
+        mtp_src_drafts += mtp_d; mtp_src_accepted += mtp_a;
+        ngram_src_drafts += ng_d; ngram_src_accepted += ng_a;
+        if (ng_consulted) ++ngram_consulted_rounds;
+        if (ng_hit) ++ngram_hit_rounds;
+        if (ng_skip) ++ngram_skip_mtp_rounds;
+        if (ng_tail) ++ngram_tail_ext_rounds;
+        if (ng_replace) ++ngram_replace_rounds;
+        ++dyn_k_histogram[planned_k <= kMistral5MaxMtpDepth ? planned_k : kMistral5MaxMtpDepth];
+        const std::uint32_t d_lim = drafted <= kMistral5MaxMtpDepth ? drafted : kMistral5MaxMtpDepth;
+        const std::uint32_t a_lim = accepted <= d_lim ? accepted : d_lim;
+        for (std::uint32_t i = 0u; i < d_lim; ++i) ++pos_drafted[i];
+        for (std::uint32_t i = 0u; i < a_lim; ++i) ++pos_accepted[i];
+    }
+    void reset() noexcept { *this = MtpStats{}; }
+};
 
 inline DynKPlan plan_mistral5_dyn_k(
     std::span<const runtime::SpecSessionBudgetState> sessions,
