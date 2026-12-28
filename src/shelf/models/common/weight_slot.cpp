@@ -64,6 +64,8 @@ RT::WeightSlot make_weight_slot(const W::MatrixWeight& w) {
         srd.scales = w.scales.ndim() != 0 ? w.scales.data<void>() : nullptr;
         srd.su = w.srd_su.ndim() != 0 ? w.srd_su.data<void>() : nullptr;
         srd.sv = w.srd_sv.ndim() != 0 ? w.srd_sv.data<void>() : nullptr;
+        srd.act_mu = w.srd_act_mu.ndim() != 0 ? w.srd_act_mu.data<void>() : nullptr;
+        srd.mean_bias = w.srd_mean_bias.ndim() != 0 ? w.srd_mean_bias.data<void>() : nullptr;
         srd.row_perm = w.srd_row_perm.ndim() != 0 ? w.srd_row_perm.data<void>() : nullptr;
         srd.tp_biased = w.srd_tp_biased.ndim() != 0 ? w.srd_tp_biased.data<void>() : nullptr;
         srd.dense_rows = w.srd_dense_rows;

@@ -434,6 +434,18 @@ struct QuantizedModelReader::Impl {
                         {static_cast<std::size_t>(n)}, n * 2u);
                     if (!st.ok()) return st;
                 }
+                if (tensor.srd_act_mu) {
+                    Status st = validate_ref_exact(
+                        *tensor.srd_act_mu, shelf::io::SType::F32,
+                        {static_cast<std::size_t>(k)}, k * 4u);
+                    if (!st.ok()) return st;
+                }
+                if (tensor.srd_mean_bias) {
+                    Status st = validate_ref_exact(
+                        *tensor.srd_mean_bias, shelf::io::SType::F32,
+                        {static_cast<std::size_t>(n)}, n * 4u);
+                    if (!st.ok()) return st;
+                }
                 Status st = validate_ref_exact(
                     *tensor.marker, shelf::io::SType::I32,
                     {static_cast<std::size_t>(shelf::quantization::srd::kSrdCodebookSize)},
@@ -635,6 +647,8 @@ Result<QuantizedModelReader> QuantizedModelReader::open(
         if (t.metadata4) physical.push_back(t.metadata4->tensor);
         if (t.suh) physical.push_back(t.suh->tensor);
         if (t.svh) physical.push_back(t.svh->tensor);
+        if (t.srd_act_mu) physical.push_back(t.srd_act_mu->tensor);
+        if (t.srd_mean_bias) physical.push_back(t.srd_mean_bias->tensor);
         if (t.marker) physical.push_back(t.marker->tensor);
         if (t.data) physical.push_back(t.data->tensor);
         for (const auto& p : physical) {
@@ -828,6 +842,18 @@ Result<QuantizedTensorView> QuantizedModelReader::resolve(const std::string& log
         auto r = fetch(t.svh->tensor, nb);
         if (!r.ok()) return r.status();
         view.svh = ByteSpan{r.value(), nb};
+    }
+    if (t.srd_act_mu) {
+        std::size_t nb = 0;
+        auto r = fetch(t.srd_act_mu->tensor, nb);
+        if (!r.ok()) return r.status();
+        view.srd_act_mu = ByteSpan{r.value(), nb};
+    }
+    if (t.srd_mean_bias) {
+        std::size_t nb = 0;
+        auto r = fetch(t.srd_mean_bias->tensor, nb);
+        if (!r.ok()) return r.status();
+        view.srd_mean_bias = ByteSpan{r.value(), nb};
     }
     if (t.marker) {
         std::size_t nb = 0;

@@ -57,6 +57,8 @@ struct SrdPayloadView {
     const void* scales;
     const void* su;
     const void* sv;
+    const void* act_mu;
+    const void* mean_bias;
     const void* row_perm;
     const void* tp_biased;
     uint32_t dense_rows;
@@ -127,6 +129,8 @@ struct MatrixWeight {
     gpu::Tensor srd_dense_codes;
     gpu::Tensor srd_su;
     gpu::Tensor srd_sv;
+    gpu::Tensor srd_act_mu;
+    gpu::Tensor srd_mean_bias;
     gpu::Tensor srd_row_perm;
     gpu::Tensor srd_tp_biased;
     uint32_t exl3_ka = 0;

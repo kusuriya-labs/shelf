@@ -961,24 +961,25 @@ Result<MatrixWeight> load_quantized_view(
             if (!st.ok()) return st;
         }
 
+        std::vector<int32_t> row_perm;
+        bool has_non_identity_perm = false;
         if (v.metadata4.data != nullptr) {
             st = expect_bytes(name + " srd inv_row_perm", v.metadata4, m * sizeof(int64_t));
             if (!st.ok()) return st;
-            std::vector<int32_t> row_perm(static_cast<std::size_t>(m));
+            row_perm.resize(static_cast<std::size_t>(m));
             if (!srd_invert_row_perm(
                     static_cast<const int64_t*>(v.metadata4.data), row_perm.data(), m)) {
                 return Status::invalid_argument(
                     ("srd inv_row_perm is not a valid permutation: " + name).c_str(),
                     __FILE__, __LINE__);
             }
-            bool identity_perm = true;
             for (uint32_t i = 0u; i < m; ++i) {
                 if (row_perm[i] != static_cast<int32_t>(i)) {
-                    identity_perm = false;
+                    has_non_identity_perm = true;
                     break;
                 }
             }
-            if (!identity_perm) {
+            if (has_non_identity_perm) {
                 const std::size_t perm_bytes = static_cast<std::size_t>(m * sizeof(int32_t));
                 w.srd_row_perm = alloc_bytes(perm_bytes, {perm_bytes}, {1u}, arena);
                 if (w.srd_row_perm.ndim() == 0) {
@@ -989,6 +990,43 @@ Result<MatrixWeight> load_quantized_view(
                     w.srd_row_perm.data<void>(), row_perm.data(), perm_bytes, stream);
                 if (!st.ok()) return st;
             }
+        }
+
+        if (v.srd_act_mu.data != nullptr) {
+            const std::size_t mu_bytes = static_cast<std::size_t>(k * sizeof(float));
+            st = expect_bytes(name + " srd act_mu", v.srd_act_mu, mu_bytes);
+            if (!st.ok()) return st;
+            w.srd_act_mu = alloc_bytes(mu_bytes, {mu_bytes}, {1u}, arena);
+            if (w.srd_act_mu.ndim() == 0) {
+                return Status::insufficient_memory(
+                    ("srd act_mu allocation failed: " + name).c_str(), __FILE__, __LINE__);
+            }
+            st = copy_to_device(w.srd_act_mu.data<void>(), v.srd_act_mu.data, mu_bytes, stream);
+            if (!st.ok()) return st;
+        }
+
+        if (v.srd_mean_bias.data != nullptr) {
+            const std::size_t mb_bytes = static_cast<std::size_t>(m * sizeof(float));
+            st = expect_bytes(name + " srd mean_bias", v.srd_mean_bias, mb_bytes);
+            if (!st.ok()) return st;
+            w.srd_mean_bias = alloc_bytes(mb_bytes, {mb_bytes}, {1u}, arena);
+            if (w.srd_mean_bias.ndim() == 0) {
+                return Status::insufficient_memory(
+                    ("srd mean_bias allocation failed: " + name).c_str(), __FILE__, __LINE__);
+            }
+            if (has_non_identity_perm) {
+                const auto* mb_orig = static_cast<const float*>(v.srd_mean_bias.data);
+                std::vector<float> mb_perm(static_cast<std::size_t>(m));
+                for (uint32_t i = 0u; i < m; ++i) {
+                    mb_perm[i] = mb_orig[static_cast<uint32_t>(row_perm[i])];
+                }
+                st = copy_to_device_blocking(
+                    w.srd_mean_bias.data<void>(), mb_perm.data(), mb_bytes, stream);
+            } else {
+                st = copy_to_device(
+                    w.srd_mean_bias.data<void>(), v.srd_mean_bias.data, mb_bytes, stream);
+            }
+            if (!st.ok()) return st;
         }
 
         if (options.shared_srd_tp_biased != nullptr) {

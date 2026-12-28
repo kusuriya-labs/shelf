@@ -727,6 +727,8 @@ Status synthesize_srd_tensor(
     const bool has_su = layer_cfg.value("has_su", false);
     const bool has_sv = layer_cfg.value("has_sv", false);
     const bool has_inv_row_perm = layer_cfg.value("has_inv_row_perm", false);
+    const bool has_act_mu = layer_cfg.value("has_act_mu", false);
+    const bool has_mean_bias = layer_cfg.value("has_mean_bias", false);
     if ((has_su || has_sv) && !json_string_equals(layer_cfg, "rot_scale_dtype", "fp16")) {
         return Status::unsupported(
             ("srd requires rot_scale_dtype fp16: " + canonical).c_str(), __FILE__, __LINE__);
@@ -855,6 +857,34 @@ Status synthesize_srd_tensor(
         }
         out.svh = make_ref(sv_name, "FP16", sv.data, sv.bytes, with_crc);
         source.shard_for_physical[sv_name] = shards.shard_for_tensor.at(sv_name);
+    }
+
+    if (has_act_mu) {
+        const std::string mu_name = prefix + ".act_mu";
+        LoadedHfTensor mu;
+        st = load_hf_tensor(shards, mu_name, mu);
+        if (!st.ok()) return st;
+        if (mu.spec.dtype != shelf::io::SType::F32 || mu.spec.shape.size() != 1u ||
+            mu.spec.shape[0] != k || mu.bytes != k * 4u) {
+            return Status::invalid_argument(
+                ("invalid srd act_mu tensor: " + mu_name).c_str(), __FILE__, __LINE__);
+        }
+        out.srd_act_mu = make_ref(mu_name, "FP32", mu.data, mu.bytes, with_crc);
+        source.shard_for_physical[mu_name] = shards.shard_for_tensor.at(mu_name);
+    }
+
+    if (has_mean_bias) {
+        const std::string mb_name = prefix + ".mean_bias";
+        LoadedHfTensor mb;
+        st = load_hf_tensor(shards, mb_name, mb);
+        if (!st.ok()) return st;
+        if (mb.spec.dtype != shelf::io::SType::F32 || mb.spec.shape.size() != 1u ||
+            mb.spec.shape[0] != n || mb.bytes != n * 4u) {
+            return Status::invalid_argument(
+                ("invalid srd mean_bias tensor: " + mb_name).c_str(), __FILE__, __LINE__);
+        }
+        out.srd_mean_bias = make_ref(mb_name, "FP32", mb.data, mb.bytes, with_crc);
+        source.shard_for_physical[mb_name] = shards.shard_for_tensor.at(mb_name);
     }
 
     out.role = "weight";
@@ -1296,7 +1326,7 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
         }
 
         uint64_t tensor_bytes = 0;
-        const QuantizedTensorRef* refs[9] = {
+        const QuantizedTensorRef* refs[11] = {
             meta.codes ? &*meta.codes : nullptr,
             meta.metadata1 ? &*meta.metadata1 : nullptr,
             meta.metadata2 ? &*meta.metadata2 : nullptr,
@@ -1304,6 +1334,8 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
             meta.metadata4 ? &*meta.metadata4 : nullptr,
             meta.suh ? &*meta.suh : nullptr,
             meta.svh ? &*meta.svh : nullptr,
+            meta.srd_act_mu ? &*meta.srd_act_mu : nullptr,
+            meta.srd_mean_bias ? &*meta.srd_mean_bias : nullptr,
             meta.marker ? &*meta.marker : nullptr,
             meta.data ? &*meta.data : nullptr};
         for (const QuantizedTensorRef* ref : refs) {

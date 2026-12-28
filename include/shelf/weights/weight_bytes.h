@@ -30,6 +30,8 @@ inline void add_matrix_bytes(std::uint64_t& total, const MatrixWeight& w) {
     total += tensor_bytes(w.srd_dense_codes);
     total += tensor_bytes(w.srd_su);
     total += tensor_bytes(w.srd_sv);
+    total += tensor_bytes(w.srd_act_mu);
+    total += tensor_bytes(w.srd_mean_bias);
     total += tensor_bytes(w.srd_row_perm);
 }
 

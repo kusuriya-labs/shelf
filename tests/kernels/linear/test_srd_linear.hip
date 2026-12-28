@@ -84,7 +84,9 @@ void cpu_reference(
     uint32_t had_n,
     uint32_t dmode,
     uint32_t in_stride,
-    std::vector<float>& out_f32) {
+    std::vector<float>& out_f32,
+    const std::vector<float>* act_mu = nullptr,
+    const std::vector<float>* mean_bias_perm = nullptr) {
     using namespace shelf::quantization::srd;
     out_f32.assign(static_cast<size_t>(M) * N, 0.0f);
     const uint32_t k_blocks = K / 32u;
@@ -112,6 +114,7 @@ void cpu_reference(
     for (uint32_t m = 0u; m < M; ++m) {
         for (uint32_t k = 0u; k < K; ++k) {
             float v = bf16_to_f32(x_bf16[static_cast<size_t>(m) * in_stride + k]);
+            if (act_mu != nullptr && !act_mu->empty()) v -= (*act_mu)[k];
             if (had_k > 1u && !su_fp16.empty()) v *= fp16_to_f32(su_fp16[k]);
             x_rot[k] = v;
         }
@@ -146,6 +149,9 @@ void cpu_reference(
                 for (uint32_t p = 0u; p < N; ++p) y_perm[p] *= fp16_to_f32(sv_fp16[p]);
             }
         }
+        if (mean_bias_perm != nullptr && !mean_bias_perm->empty()) {
+            for (uint32_t p = 0u; p < N; ++p) y_perm[p] += (*mean_bias_perm)[p];
+        }
 
         for (uint32_t orig_n = 0u; orig_n < N; ++orig_n) {
             const uint32_t src_p =
@@ -168,7 +174,9 @@ void run_case(
     bool out_bf16,
     uint32_t seed,
     bool with_wshuf = false,
-    int gemmd_mode = 0) {
+    int gemmd_mode = 0,
+    bool with_whitening = false,
+    bool exact_mean_input = false) {
     using namespace shelf::quantization::srd;
     std::mt19937 rng(seed);
     std::normal_distribution<float> x_dist(0.0f, 1.0f);
@@ -245,9 +253,38 @@ void run_case(
         srd_repack_dense_to_tiles(raw_dense.data(), tiled_dense.data(), dense_rows, K);
     }
 
+    std::vector<float> act_mu;
+    std::vector<float> mean_bias_perm;
+    if (with_whitening) {
+        act_mu.resize(K);
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float mv = x_dist(rng) * 0.5f + 0.3f;
+            if (exact_mean_input) {
+                const uint16_t b16 = shelf::f32_to_bf16_rne(mv);
+                act_mu[k] = bf16_to_f32(b16);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    x_bf16[static_cast<size_t>(m) * in_stride + k] = b16;
+                }
+            } else {
+                act_mu[k] = mv;
+            }
+        }
+        std::vector<float> mean_bias_orig(N);
+        for (uint32_t n = 0u; n < N; ++n) {
+            mean_bias_orig[n] = x_dist(rng) * 2.0f;
+        }
+        mean_bias_perm.resize(N);
+        for (uint32_t p = 0u; p < N; ++p) {
+            const uint32_t orig_n = with_perm ? static_cast<uint32_t>(row_perm[p]) : p;
+            mean_bias_perm[p] = mean_bias_orig[orig_n];
+        }
+    }
+
     std::vector<float> ref_f32;
     cpu_reference(x_bf16, raw_codes, raw_dense, scales_fp16, su_fp16, sv_fp16, inv_row_perm,
-                  tp_biased, M, N, K, dense_rows, had_k, had_n, dmode, in_stride, ref_f32);
+                  tp_biased, M, N, K, dense_rows, had_k, had_n, dmode, in_stride, ref_f32,
+                  with_whitening ? &act_mu : nullptr,
+                  with_whitening ? &mean_bias_perm : nullptr);
 
     uint16_t* d_x = nullptr;
     uint32_t* d_codes = nullptr;
@@ -255,6 +292,8 @@ void run_case(
     uint16_t* d_scales = nullptr;
     uint16_t* d_su = nullptr;
     uint16_t* d_sv = nullptr;
+    float* d_act_mu = nullptr;
+    float* d_mean_bias = nullptr;
     int32_t* d_perm = nullptr;
     int32_t* d_tp = nullptr;
     void* d_out = nullptr;
@@ -269,8 +308,10 @@ void run_case(
     const uint64_t base_ctl_bytes = static_cast<uint64_t>((N + 127u) / 128u) * 3u * sizeof(uint32_t);
     const uint64_t aligned_ctl_bytes = (base_ctl_bytes + 255ull) & ~255ull;
     const uint64_t ctl_bytes =
-        (gemmd_mode == 2) ? (aligned_ctl_bytes + static_cast<uint64_t>(M) * N * out_elem)
-                          : ((gemmd_mode == 1) ? base_ctl_bytes : 0u);
+        (gemmd_mode == 3)
+            ? (aligned_ctl_bytes + 1024ull + static_cast<uint64_t>(M) * N * out_elem + 128ull * 65536ull)
+            : ((gemmd_mode == 2) ? (aligned_ctl_bytes + static_cast<uint64_t>(M) * N * out_elem)
+                                 : ((gemmd_mode == 1) ? base_ctl_bytes : 0u));
     bool ok = true;
     ok = ok && hip_ok(hipMalloc(&d_x, x_bf16.size() * sizeof(uint16_t)), "malloc x");
     if (!tiled_codes.empty()) {
@@ -285,6 +326,12 @@ void run_case(
     }
     if (!sv_fp16.empty()) {
         ok = ok && hip_ok(hipMalloc(&d_sv, sv_fp16.size() * sizeof(uint16_t)), "malloc sv");
+    }
+    if (!act_mu.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_act_mu, act_mu.size() * sizeof(float)), "malloc act_mu");
+    }
+    if (!mean_bias_perm.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_mean_bias, mean_bias_perm.size() * sizeof(float)), "malloc mean_bias");
     }
     if (!row_perm.empty()) {
         ok = ok && hip_ok(hipMalloc(&d_perm, row_perm.size() * sizeof(int32_t)), "malloc perm");
@@ -327,6 +374,15 @@ void run_case(
             ok = ok && hip_ok(hipMemcpy(d_sv, sv_fp16.data(), sv_fp16.size() * sizeof(uint16_t),
                                         hipMemcpyHostToDevice), "copy sv");
         }
+        if (d_act_mu) {
+            ok = ok && hip_ok(hipMemcpy(d_act_mu, act_mu.data(), act_mu.size() * sizeof(float),
+                                        hipMemcpyHostToDevice), "copy act_mu");
+        }
+        if (d_mean_bias) {
+            ok = ok && hip_ok(hipMemcpy(d_mean_bias, mean_bias_perm.data(),
+                                        mean_bias_perm.size() * sizeof(float),
+                                        hipMemcpyHostToDevice), "copy mean_bias");
+        }
         if (d_perm) {
             ok = ok && hip_ok(hipMemcpy(d_perm, row_perm.data(), row_perm.size() * sizeof(int32_t),
                                         hipMemcpyHostToDevice), "copy perm");
@@ -343,6 +399,8 @@ void run_case(
         params.scales = d_scales;
         params.su = d_su;
         params.sv = d_sv;
+        params.act_mu = d_act_mu;
+        params.mean_bias = d_mean_bias;
         params.row_perm = d_perm;
         params.tp_biased = d_tp;
         params.output = d_out;
@@ -406,8 +464,8 @@ void run_case(
             sum_sq_ref += static_cast<double>(ref_v) * static_cast<double>(ref_v);
         }
         const double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
-        const double tol = out_bf16 ? 1.5e-2 : 2e-3;
-        if (rel_l2 > tol || !std::isfinite(rel_l2)) {
+        const double tol = (exact_mean_input && !out_bf16) ? 0.0 : (out_bf16 ? 1.5e-2 : 2e-3);
+        if (rel_l2 > tol || (exact_mean_input && !out_bf16 && max_abs > 0.0) || !std::isfinite(rel_l2)) {
             std::printf("FAIL %s: rel_l2=%.6g max_abs=%.6g (tol=%.6g)\n",
                         name, rel_l2, max_abs, tol);
             ++failed;
@@ -422,6 +480,8 @@ void run_case(
     if (d_scales) (void)hipFree(d_scales);
     if (d_su) (void)hipFree(d_su);
     if (d_sv) (void)hipFree(d_sv);
+    if (d_act_mu) (void)hipFree(d_act_mu);
+    if (d_mean_bias) (void)hipFree(d_mean_bias);
     if (d_perm) (void)hipFree(d_perm);
     if (d_tp) (void)hipFree(d_tp);
     if (d_out) (void)hipFree(d_out);
@@ -443,7 +503,8 @@ void run_producer_case(
     bool with_swiglu_perm,
     bool out_bf16,
     uint32_t seed,
-    bool with_m1_res_add = false) {
+    bool with_m1_res_add = false,
+    bool with_whitening = false) {
     using namespace shelf::quantization::srd;
     std::mt19937 rng(seed);
     std::normal_distribution<float> x_dist(0.0f, 1.0f);
@@ -575,9 +636,24 @@ void run_producer_case(
     std::vector<uint8_t> tiled_dense(raw_dense.size());
     if (dense_rows > 0u) srd_repack_dense_to_tiles(raw_dense.data(), tiled_dense.data(), dense_rows, K);
 
+    std::vector<float> act_mu;
+    std::vector<float> mean_bias_perm;
+    if (with_whitening) {
+        act_mu.resize(K);
+        for (uint32_t k = 0u; k < K; ++k) act_mu[k] = x_dist(rng) * 0.4f + 0.2f;
+        std::vector<float> mb_orig(N);
+        for (uint32_t n = 0u; n < N; ++n) mb_orig[n] = x_dist(rng) * 1.5f;
+        mean_bias_perm.resize(N);
+        for (uint32_t p = 0u; p < N; ++p) {
+            mean_bias_perm[p] = mb_orig[static_cast<uint32_t>(row_perm[p])];
+        }
+    }
+
     std::vector<float> ref_f32;
     cpu_reference(materialized_bf16, raw_codes, raw_dense, scales_fp16, su_fp16, sv_fp16,
-                  inv_row_perm, tp_biased, M, N, K, dense_rows, 128u, 16u, 0u, K, ref_f32);
+                  inv_row_perm, tp_biased, M, N, K, dense_rows, 128u, 16u, 0u, K, ref_f32,
+                  with_whitening ? &act_mu : nullptr,
+                  with_whitening ? &mean_bias_perm : nullptr);
     std::vector<uint16_t> res_init_bf16;
     if (with_m1_res_add) {
         res_init_bf16.resize(static_cast<size_t>(M) * out_stride, 0u);
@@ -598,6 +674,8 @@ void run_producer_case(
     uint16_t* d_scales = nullptr;
     uint16_t* d_su = nullptr;
     uint16_t* d_sv = nullptr;
+    float* d_act_mu = nullptr;
+    float* d_mean_bias = nullptr;
     int32_t* d_perm = nullptr;
     int32_t* d_tp = nullptr;
     void* d_out = nullptr;
@@ -615,7 +693,7 @@ void run_producer_case(
     const uint64_t base_ctl = static_cast<uint64_t>((N + 127u) / 128u) * 3u * sizeof(uint32_t);
     const uint64_t aligned_ctl = (base_ctl + 255ull) & ~255ull;
     const uint64_t ctl_bytes =
-        (M >= 64u) ? (aligned_ctl + static_cast<uint64_t>(M) * N * out_elem) : 0u;
+        (M >= 64u) ? (aligned_ctl + 1024ull + static_cast<uint64_t>(M) * N * out_elem) : 0u;
 
     bool ok = true;
     ok = ok && hip_ok(hipMalloc(&d_x, x_bytes), "malloc x");
@@ -636,6 +714,12 @@ void run_producer_case(
     ok = ok && hip_ok(hipMalloc(&d_scales, scales_fp16.size() * sizeof(uint16_t)), "malloc scales");
     ok = ok && hip_ok(hipMalloc(&d_su, su_fp16.size() * sizeof(uint16_t)), "malloc su");
     ok = ok && hip_ok(hipMalloc(&d_sv, sv_fp16.size() * sizeof(uint16_t)), "malloc sv");
+    if (!act_mu.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_act_mu, act_mu.size() * sizeof(float)), "malloc act_mu");
+    }
+    if (!mean_bias_perm.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_mean_bias, mean_bias_perm.size() * sizeof(float)), "malloc mean_bias");
+    }
     ok = ok && hip_ok(hipMalloc(&d_perm, row_perm.size() * sizeof(int32_t)), "malloc perm");
     ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * sizeof(int32_t)), "malloc tp");
     ok = ok && hip_ok(hipMalloc(&d_out, static_cast<size_t>(M) * out_stride * out_elem), "malloc out");
@@ -683,6 +767,15 @@ void run_producer_case(
                                     hipMemcpyHostToDevice), "copy su");
         ok = ok && hip_ok(hipMemcpy(d_sv, sv_fp16.data(), sv_fp16.size() * sizeof(uint16_t),
                                     hipMemcpyHostToDevice), "copy sv");
+        if (d_act_mu) {
+            ok = ok && hip_ok(hipMemcpy(d_act_mu, act_mu.data(), act_mu.size() * sizeof(float),
+                                        hipMemcpyHostToDevice), "copy act_mu");
+        }
+        if (d_mean_bias) {
+            ok = ok && hip_ok(hipMemcpy(d_mean_bias, mean_bias_perm.data(),
+                                        mean_bias_perm.size() * sizeof(float),
+                                        hipMemcpyHostToDevice), "copy mean_bias");
+        }
         ok = ok && hip_ok(hipMemcpy(d_perm, row_perm.data(), row_perm.size() * sizeof(int32_t),
                                     hipMemcpyHostToDevice), "copy perm");
         ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t),
@@ -703,6 +796,8 @@ void run_producer_case(
         params.scales = d_scales;
         params.su = d_su;
         params.sv = d_sv;
+        params.act_mu = d_act_mu;
+        params.mean_bias = d_mean_bias;
         params.row_perm = d_perm;
         params.tp_biased = d_tp;
         params.output = d_out;
@@ -798,6 +893,8 @@ void run_producer_case(
     if (d_scales) (void)hipFree(d_scales);
     if (d_su) (void)hipFree(d_su);
     if (d_sv) (void)hipFree(d_sv);
+    if (d_act_mu) (void)hipFree(d_act_mu);
+    if (d_mean_bias) (void)hipFree(d_mean_bias);
     if (d_perm) (void)hipFree(d_perm);
     if (d_tp) (void)hipFree(d_tp);
     if (d_out) (void)hipFree(d_out);
@@ -817,7 +914,8 @@ void run_rms_m1_case(
     bool with_norm_out,
     bool out_bf16,
     uint32_t seed,
-    float input_scale = 1.0f) {
+    float input_scale = 1.0f,
+    bool with_whitening = false) {
     using namespace shelf::quantization::srd;
     std::mt19937 rng(seed);
     std::normal_distribution<float> x_dist(0.0f, 1.0f);
@@ -882,9 +980,22 @@ void run_rms_m1_case(
         row_perm[static_cast<size_t>(inv_row_perm[orig_n])] = static_cast<int32_t>(orig_n);
     }
 
+    std::vector<float> act_mu;
+    std::vector<float> mean_bias_perm;
+    if (with_whitening) {
+        act_mu.resize(K);
+        for (uint32_t k = 0u; k < K; ++k) act_mu[k] = x_dist(rng) * 0.4f + 0.1f;
+        std::vector<float> mb_orig(N);
+        for (uint32_t n = 0u; n < N; ++n) mb_orig[n] = x_dist(rng) * 1.5f;
+        mean_bias_perm.resize(N);
+        for (uint32_t p = 0u; p < N; ++p) mean_bias_perm[p] = mb_orig[static_cast<uint32_t>(row_perm[p])];
+    }
+
     std::vector<float> ref_f32;
     cpu_reference(ref_norm, raw_codes, raw_dense, scales_fp16, su_fp16, sv_fp16,
-                  inv_row_perm, tp_biased, 1u, N, K, dense_rows, 128u, 16u, 0u, K, ref_f32);
+                  inv_row_perm, tp_biased, 1u, N, K, dense_rows, 128u, 16u, 0u, K, ref_f32,
+                  with_whitening ? &act_mu : nullptr,
+                  with_whitening ? &mean_bias_perm : nullptr);
 
     std::vector<uint32_t> tiled_codes(raw_codes.size());
     if (n_rd > 0u) srd_repack_payload_to_tiles(raw_codes.data(), tiled_codes.data(), n_rd, k_blocks);
@@ -893,6 +1004,7 @@ void run_rms_m1_case(
 
     uint16_t *d_a = nullptr, *d_b = nullptr, *d_nw = nullptr, *d_res = nullptr, *d_no = nullptr;
     uint16_t *d_scales = nullptr, *d_su = nullptr, *d_sv = nullptr;
+    float *d_act_mu = nullptr, *d_mean_bias = nullptr;
     int32_t *d_perm = nullptr, *d_tp = nullptr;
     uint32_t* d_codes = nullptr;
     int8_t* d_dense = nullptr;
@@ -912,6 +1024,8 @@ void run_rms_m1_case(
     ok = ok && hip_ok(hipMalloc(&d_scales, N * sizeof(uint16_t)), "malloc scales");
     ok = ok && hip_ok(hipMalloc(&d_su, K * sizeof(uint16_t)), "malloc su");
     ok = ok && hip_ok(hipMalloc(&d_sv, N * sizeof(uint16_t)), "malloc sv");
+    if (!act_mu.empty()) ok = ok && hip_ok(hipMalloc(&d_act_mu, K * sizeof(float)), "malloc act_mu");
+    if (!mean_bias_perm.empty()) ok = ok && hip_ok(hipMalloc(&d_mean_bias, N * sizeof(float)), "malloc mean_bias");
     ok = ok && hip_ok(hipMalloc(&d_perm, N * sizeof(int32_t)), "malloc perm");
     ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * sizeof(int32_t)), "malloc tp");
     ok = ok && hip_ok(hipMalloc(&d_out, N * out_elem), "malloc out");
@@ -925,6 +1039,8 @@ void run_rms_m1_case(
         ok = ok && hip_ok(hipMemcpy(d_scales, scales_fp16.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp scales");
         ok = ok && hip_ok(hipMemcpy(d_su, su_fp16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp su");
         ok = ok && hip_ok(hipMemcpy(d_sv, sv_fp16.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp sv");
+        if (d_act_mu) ok = ok && hip_ok(hipMemcpy(d_act_mu, act_mu.data(), K * sizeof(float), hipMemcpyHostToDevice), "cp act_mu");
+        if (d_mean_bias) ok = ok && hip_ok(hipMemcpy(d_mean_bias, mean_bias_perm.data(), N * sizeof(float), hipMemcpyHostToDevice), "cp mean_bias");
         ok = ok && hip_ok(hipMemcpy(d_perm, row_perm.data(), N * sizeof(int32_t), hipMemcpyHostToDevice), "cp perm");
         ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t), hipMemcpyHostToDevice), "cp tp");
 
@@ -941,6 +1057,8 @@ void run_rms_m1_case(
         params.scales = d_scales;
         params.su = d_su;
         params.sv = d_sv;
+        params.act_mu = d_act_mu;
+        params.mean_bias = d_mean_bias;
         params.row_perm = d_perm;
         params.tp_biased = d_tp;
         params.output = d_out;
@@ -1013,6 +1131,8 @@ void run_rms_m1_case(
     if (d_scales) (void)hipFree(d_scales);
     if (d_su) (void)hipFree(d_su);
     if (d_sv) (void)hipFree(d_sv);
+    if (d_act_mu) (void)hipFree(d_act_mu);
+    if (d_mean_bias) (void)hipFree(d_mean_bias);
     if (d_perm) (void)hipFree(d_perm);
     if (d_tp) (void)hipFree(d_tp);
     if (d_out) (void)hipFree(d_out);
@@ -1028,7 +1148,8 @@ void run_norm_multi_case(
     bool with_b_perm,
     bool with_norm_out,
     uint32_t seed,
-    float input_scale = 1.0f) {
+    float input_scale = 1.0f,
+    bool with_whitening = false) {
     using namespace shelf::quantization::srd;
     std::mt19937 rng(seed);
     std::normal_distribution<float> x_dist(0.0f, 1.0f);
@@ -1124,17 +1245,31 @@ void run_norm_multi_case(
     if (dense_rows > 0u) srd_repack_dense_to_tiles(raw_dense.data(), tiled_dense.data(), dense_rows, K);
 
     std::vector<uint16_t> su_planes[3];
+    std::vector<float> mu_planes[3];
+    std::vector<float> mb_planes[3];
     std::vector<float> ref_planes[3];
     for (uint32_t p = 0u; p < count; ++p) {
         su_planes[p].resize(K);
         for (uint32_t k = 0u; k < K; ++k) su_planes[p][k] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+        if (with_whitening) {
+            mu_planes[p].resize(K);
+            for (uint32_t k = 0u; k < K; ++k) mu_planes[p][k] = x_dist(rng) * 0.4f + 0.1f;
+            std::vector<float> mb_orig(N);
+            for (uint32_t n = 0u; n < N; ++n) mb_orig[n] = x_dist(rng) * 1.5f;
+            mb_planes[p].resize(N);
+            for (uint32_t i = 0u; i < N; ++i) mb_planes[p][i] = mb_orig[static_cast<uint32_t>(row_perm[i])];
+        }
         cpu_reference(ref_norm, raw_codes, raw_dense, scales_fp16, su_planes[p], sv_fp16,
-                      inv_row_perm, tp_biased, M, N, K, dense_rows, 128u, 16u, 0u, K, ref_planes[p]);
+                      inv_row_perm, tp_biased, M, N, K, dense_rows, 128u, 16u, 0u, K, ref_planes[p],
+                      with_whitening ? &mu_planes[p] : nullptr,
+                      with_whitening ? &mb_planes[p] : nullptr);
     }
 
     uint16_t *d_a = nullptr, *d_b = nullptr, *d_nw = nullptr, *d_res = nullptr, *d_no = nullptr;
     int32_t* d_bperm = nullptr;
     uint16_t *d_su[3] = {nullptr, nullptr, nullptr};
+    float *d_mu[3] = {nullptr, nullptr, nullptr};
+    float *d_mb[3] = {nullptr, nullptr, nullptr};
     int8_t* d_xq[3] = {nullptr, nullptr, nullptr};
     float* d_sa[3] = {nullptr, nullptr, nullptr};
     uint16_t* d_out[3] = {nullptr, nullptr, nullptr};
@@ -1144,7 +1279,7 @@ void run_norm_multi_case(
     int32_t *d_perm = nullptr, *d_tp = nullptr;
     uint8_t* d_accum = nullptr;
 
-    const uint64_t ctl_stride = ((static_cast<uint64_t>(N / 128u) * 3ull * 4ull) + 255ull) & ~255ull;
+    const uint64_t ctl_stride = (((static_cast<uint64_t>(N / 128u) * 3ull + 256ull) * 4ull) + 255ull) & ~255ull;
     const uint64_t total_ctl = static_cast<uint64_t>(count) * ctl_stride;
     const uint64_t accum_bytes = total_ctl + static_cast<uint64_t>(M) * N * sizeof(uint16_t) + 4096ull;
     const uint64_t wshuf_bytes = static_cast<uint64_t>(N) * K;
@@ -1169,6 +1304,10 @@ void run_norm_multi_case(
     ok = ok && hip_ok(hipMemset(d_accum, 0xA5, accum_bytes), "poison accum");
     for (uint32_t p = 0u; p < count; ++p) {
         ok = ok && hip_ok(hipMalloc(&d_su[p], K * sizeof(uint16_t)), "malloc su");
+        if (with_whitening) {
+            ok = ok && hip_ok(hipMalloc(&d_mu[p], K * sizeof(float)), "malloc mu");
+            ok = ok && hip_ok(hipMalloc(&d_mb[p], N * sizeof(float)), "malloc mb");
+        }
         ok = ok && hip_ok(hipMalloc(&d_xq[p], static_cast<size_t>(M) * K), "malloc xq");
         ok = ok && hip_ok(hipMalloc(&d_sa[p], static_cast<size_t>(M) * sizeof(float)), "malloc sa");
         ok = ok && hip_ok(hipMalloc(&d_out[p], static_cast<size_t>(M) * out_stride * sizeof(uint16_t)), "malloc out");
@@ -1187,6 +1326,8 @@ void run_norm_multi_case(
         ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t), hipMemcpyHostToDevice), "cp tp");
         for (uint32_t p = 0u; p < count; ++p) {
             ok = ok && hip_ok(hipMemcpy(d_su[p], su_planes[p].data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp su");
+            if (d_mu[p]) ok = ok && hip_ok(hipMemcpy(d_mu[p], mu_planes[p].data(), K * sizeof(float), hipMemcpyHostToDevice), "cp mu");
+            if (d_mb[p]) ok = ok && hip_ok(hipMemcpy(d_mb[p], mb_planes[p].data(), N * sizeof(float), hipMemcpyHostToDevice), "cp mb");
         }
 
         shelf::kernel::SrdMultiNormParams mp{};
@@ -1207,7 +1348,7 @@ void run_norm_multi_case(
         mp.reset_ctl = reinterpret_cast<uint32_t*>(d_accum);
         mp.reset_ctl_words = static_cast<uint32_t>(total_ctl / sizeof(uint32_t));
         for (uint32_t p = 0u; p < count; ++p) {
-            mp.planes[p] = {d_su[p], 128u, d_xq[p], d_sa[p]};
+            mp.planes[p] = {d_su[p], d_mu[p], 128u, d_xq[p], d_sa[p]};
         }
         ok = ok && hip_ok(shelf::kernel::launch_srd_norm_rotate_quant_multi(mp, nullptr), name);
 
@@ -1219,6 +1360,8 @@ void run_norm_multi_case(
             lp.scales = d_scales;
             lp.su = d_su[p];
             lp.sv = d_sv;
+            lp.act_mu = d_mu[p];
+            lp.mean_bias = d_mb[p];
             lp.row_perm = d_perm;
             lp.tp_biased = d_tp;
             lp.output = d_out[p];
@@ -1303,6 +1446,8 @@ void run_norm_multi_case(
     if (d_accum) (void)hipFree(d_accum);
     for (uint32_t p = 0u; p < count; ++p) {
         if (d_su[p]) (void)hipFree(d_su[p]);
+        if (d_mu[p]) (void)hipFree(d_mu[p]);
+        if (d_mb[p]) (void)hipFree(d_mb[p]);
         if (d_xq[p]) (void)hipFree(d_xq[p]);
         if (d_sa[p]) (void)hipFree(d_sa[p]);
         if (d_out[p]) (void)hipFree(d_out[p]);
@@ -1319,7 +1464,9 @@ void run_rms_m1_multi_case(
     bool with_norm_out,
     bool out_bf16,
     uint32_t seed,
-    float input_scale = 1.0f) {
+    float input_scale = 1.0f,
+    bool with_whitening = false,
+    bool all_dense = false) {
     using namespace shelf::quantization::srd;
     std::mt19937 rng(seed);
     std::normal_distribution<float> x_dist(0.0f, 1.0f);
@@ -1373,11 +1520,13 @@ void run_rms_m1_multi_case(
         std::vector<uint32_t> tiled_codes;
         std::vector<uint8_t> tiled_dense;
         std::vector<uint16_t> scales, su, sv;
+        std::vector<float> act_mu, mean_bias;
         std::vector<int32_t> perm;
         std::vector<float> ref_f32;
         uint32_t* d_codes = nullptr;
         int8_t* d_dense = nullptr;
         uint16_t *d_scales = nullptr, *d_su = nullptr, *d_sv = nullptr;
+        float *d_act_mu = nullptr, *d_mean_bias = nullptr;
         int32_t* d_perm = nullptr;
         void* d_out = nullptr;
     };
@@ -1386,7 +1535,7 @@ void run_rms_m1_multi_case(
 
     for (uint32_t p = 0u; p < count; ++p) {
         pd[p].N = Ns[p];
-        pd[p].dense_rows = (Ns[p] >= 64u) ? 32u : 0u;
+        pd[p].dense_rows = all_dense ? Ns[p] : ((Ns[p] >= 64u) ? 32u : 0u);
         const uint32_t n_rd = pd[p].N - pd[p].dense_rows;
         std::vector<uint32_t> raw_codes(static_cast<size_t>(n_rd) * k_blocks * 4u);
         for (auto& v : raw_codes) v = u32_dist(rng);
@@ -1405,9 +1554,21 @@ void run_rms_m1_multi_case(
         for (uint32_t orig_n = 0u; orig_n < pd[p].N; ++orig_n) {
             pd[p].perm[static_cast<size_t>(inv_perm[orig_n])] = static_cast<int32_t>(orig_n);
         }
+        if (with_whitening) {
+            pd[p].act_mu.resize(K);
+            for (uint32_t k = 0u; k < K; ++k) pd[p].act_mu[k] = x_dist(rng) * 0.4f + 0.1f;
+            std::vector<float> mb_orig(pd[p].N);
+            for (uint32_t n = 0u; n < pd[p].N; ++n) mb_orig[n] = x_dist(rng) * 1.5f;
+            pd[p].mean_bias.resize(pd[p].N);
+            for (uint32_t i = 0u; i < pd[p].N; ++i) {
+                pd[p].mean_bias[i] = mb_orig[static_cast<uint32_t>(pd[p].perm[i])];
+            }
+        }
         cpu_reference(ref_norm, raw_codes, raw_dense, pd[p].scales, pd[p].su, pd[p].sv,
                       inv_perm, tp_biased, 1u, pd[p].N, K, pd[p].dense_rows, 128u, 16u, dmode, K,
-                      pd[p].ref_f32);
+                      pd[p].ref_f32,
+                      with_whitening ? &pd[p].act_mu : nullptr,
+                      with_whitening ? &pd[p].mean_bias : nullptr);
         pd[p].tiled_codes.resize(raw_codes.size());
         if (n_rd > 0u) srd_repack_payload_to_tiles(raw_codes.data(), pd[p].tiled_codes.data(), n_rd, k_blocks);
         pd[p].tiled_dense.resize(raw_dense.size());
@@ -1433,6 +1594,10 @@ void run_rms_m1_multi_case(
         ok = ok && hip_ok(hipMalloc(&pd[p].d_scales, pd[p].N * sizeof(uint16_t)), "malloc scales");
         ok = ok && hip_ok(hipMalloc(&pd[p].d_su, K * sizeof(uint16_t)), "malloc su");
         ok = ok && hip_ok(hipMalloc(&pd[p].d_sv, pd[p].N * sizeof(uint16_t)), "malloc sv");
+        if (with_whitening) {
+            ok = ok && hip_ok(hipMalloc(&pd[p].d_act_mu, K * sizeof(float)), "malloc act_mu");
+            ok = ok && hip_ok(hipMalloc(&pd[p].d_mean_bias, pd[p].N * sizeof(float)), "malloc mean_bias");
+        }
         ok = ok && hip_ok(hipMalloc(&pd[p].d_perm, pd[p].N * sizeof(int32_t)), "malloc perm");
         ok = ok && hip_ok(hipMalloc(&pd[p].d_out, pd[p].N * out_elem), "malloc out");
     }
@@ -1461,12 +1626,18 @@ void run_rms_m1_multi_case(
             ok = ok && hip_ok(hipMemcpy(pd[p].d_scales, pd[p].scales.data(), pd[p].N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp scales");
             ok = ok && hip_ok(hipMemcpy(pd[p].d_su, pd[p].su.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp su");
             ok = ok && hip_ok(hipMemcpy(pd[p].d_sv, pd[p].sv.data(), pd[p].N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp sv");
+            if (pd[p].d_act_mu)
+                ok = ok && hip_ok(hipMemcpy(pd[p].d_act_mu, pd[p].act_mu.data(), K * sizeof(float), hipMemcpyHostToDevice), "cp act_mu");
+            if (pd[p].d_mean_bias)
+                ok = ok && hip_ok(hipMemcpy(pd[p].d_mean_bias, pd[p].mean_bias.data(), pd[p].N * sizeof(float), hipMemcpyHostToDevice), "cp mean_bias");
             ok = ok && hip_ok(hipMemcpy(pd[p].d_perm, pd[p].perm.data(), pd[p].N * sizeof(int32_t), hipMemcpyHostToDevice), "cp perm");
             mp.projs[p].codes = pd[p].d_codes;
             mp.projs[p].dense_codes = pd[p].d_dense;
             mp.projs[p].scales = pd[p].d_scales;
             mp.projs[p].su = pd[p].d_su;
             mp.projs[p].sv = pd[p].d_sv;
+            mp.projs[p].act_mu = pd[p].d_act_mu;
+            mp.projs[p].mean_bias = pd[p].d_mean_bias;
             mp.projs[p].row_perm = pd[p].d_perm;
             mp.projs[p].output = pd[p].d_out;
             mp.projs[p].out_features = pd[p].N;
@@ -1537,6 +1708,8 @@ void run_rms_m1_multi_case(
         if (pd[p].d_scales) (void)hipFree(pd[p].d_scales);
         if (pd[p].d_su) (void)hipFree(pd[p].d_su);
         if (pd[p].d_sv) (void)hipFree(pd[p].d_sv);
+        if (pd[p].d_act_mu) (void)hipFree(pd[p].d_act_mu);
+        if (pd[p].d_mean_bias) (void)hipFree(pd[p].d_mean_bias);
         if (pd[p].d_perm) (void)hipFree(pd[p].d_perm);
         if (pd[p].d_out) (void)hipFree(pd[p].d_out);
     }
@@ -1623,6 +1796,38 @@ int main() {
     run_case("decode_m1_tail_k96_no_rot", 1, 128, 96, 16, 1, 1, 0, true, false, 317);
     run_case("decode_m1_large_k24576_bf16", 1, 512, 24576, 64, 128, 16, 0, true, true, 318);
     run_producer_case("swiglu_m1_res_epi_large_k24576_bf16", shelf::kernel::SrdInputMode::Swiglu, 1, 512, 24576, 64, false, false, true, 319, true);
+    run_case("wmma_splitk_m16_dmode0_bf16", 16, 1024, 2560, 64, 128, 16, 0, true, true, 320, true, 3);
+    run_case("wmma_splitk_m32_dmode1_f32", 32, 1024, 2560, 64, 128, 16, 1, true, false, 321, true, 3);
+    run_case("wmma_splitk_m64_dmode0_bf16", 64, 2560, 4096, 64, 128, 16, 0, true, true, 322, true, 3);
+    run_case("wmma_splitk_m128_dmode1_bf16", 128, 2560, 4096, 64, 128, 16, 1, true, true, 323, true, 3);
+    run_case("gemmd_splitk_m256_dmode0_bf16", 256, 2560, 4096, 64, 128, 16, 0, true, true, 324, true, 3);
+    run_case("gemmd_splitk_m512_kv_dmode1_f32", 512, 256, 4096, 32, 128, 16, 1, false, false, 325, true, 3);
+    run_case("whiten_m1_exact_mean_f32", 1, 256, 512, 32, 128, 16, 0, true, false, 401, false, 0, true, true);
+    run_case("whiten_m1_no_rot_f32", 1, 256, 256, 32, 1, 1, 0, true, false, 402, false, 0, true, false);
+    run_case("whiten_m1_hadn64_f32", 1, 256, 256, 32, 128, 64, 0, true, false, 403, false, 0, true, false);
+    run_case("whiten_gemv_m4_bf16", 4, 256, 512, 32, 128, 16, 0, true, true, 404, false, 0, true, false);
+    run_case("whiten_wmma_nosplit_m25_f32", 25, 256, 384, 32, 128, 16, 0, true, false, 405, false, 0, true, false);
+    run_case("whiten_wmma_splitk_m64_bf16", 64, 1024, 2560, 64, 128, 16, 0, true, true, 406, true, 3, true, false);
+    run_case("whiten_gemmd_ldsperm_m256_bf16", 256, 1024, 2560, 64, 128, 16, 0, true, true, 407, true, 2, true, false);
+    run_case("whiten_gemmd_splitk_m256_f32", 256, 512, 2560, 64, 128, 16, 1, true, false, 408, true, 3, true, false);
+    run_case("whiten_super64_m277_bf16", 277, 304, 384, 48, 128, 16, 0, true, true, 409, true, 0, true, false);
+    run_producer_case("whiten_swiglu_perm_m128_bf16", shelf::kernel::SrdInputMode::Swiglu, 128, 256, 512, 32, false, true, true, 410, false, true);
+    run_producer_case("whiten_swiglu_m1_res_add_bf16", shelf::kernel::SrdInputMode::Swiglu, 1, 512, 2560, 32, false, false, true, 411, true, true);
+    run_producer_case("whiten_gdn_zperm_m128_bf16", shelf::kernel::SrdInputMode::GdnNormGate, 128, 256, 2560, 32, false, true, true, 412, false, true);
+    run_rms_m1_case("whiten_rms_m1_res_bf16", 256, 2560, 32, true, true, true, 413, 1.0f, true);
+    run_norm_multi_case("whiten_norm_multi_m256_c3_res_bperm", 256, 256, 2560, 3, true, true, true, 414, 1.0f, true);
+    {
+        const uint32_t ns3w[3] = {1024u, 512u, 512u};
+        run_rms_m1_multi_case("whiten_rms_m1_multi3_qkv_bf16", 3u, ns3w, 2560u, 0u, true, true, true, 415, 1.0f, true);
+    }
+    run_case("all_dense_m1_whiten_f32", 1, 256, 512, 256, 128, 16, 0, true, false, 416, false, 0, true, false);
+    run_case("all_dense_wmma_splitk_m64_whiten_bf16", 64, 1024, 2560, 1024, 128, 16, 0, true, true, 417, true, 3, true, false);
+    run_case("all_dense_gemmd_splitk_m256_whiten_f32", 256, 512, 2560, 512, 128, 16, 0, true, false, 418, true, 3, true, false);
+    run_case("all_dense_gemmd_ldsperm_m256_whiten_bf16", 256, 1024, 2560, 1024, 128, 16, 0, true, true, 419, true, 2, true, false);
+    {
+        const uint32_t ns3d[3] = {1024u, 512u, 512u};
+        run_rms_m1_multi_case("all_dense_rms_m1_multi3_whiten_bf16", 3u, ns3d, 2560u, 0u, true, true, true, 420, 1.0f, true, true);
+    }
 
     if (failed != 0) {
         std::printf("FAILED: %d assertions\n", failed);

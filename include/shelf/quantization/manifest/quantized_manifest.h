@@ -97,6 +97,8 @@ struct QuantizedTensorMetadata {
     std::optional<QuantizedTensorRef> metadata4;
     std::optional<QuantizedTensorRef> suh;
     std::optional<QuantizedTensorRef> svh;
+    std::optional<QuantizedTensorRef> srd_act_mu;
+    std::optional<QuantizedTensorRef> srd_mean_bias;
     std::optional<QuantizedTensorRef> marker;
     std::optional<QuantizedTensorRef> data;
 };

@@ -28,6 +28,8 @@ struct SrdLinearParams {
     const uint16_t* scales;
     const uint16_t* su;
     const uint16_t* sv;
+    const float* act_mu = nullptr;
+    const float* mean_bias = nullptr;
     const int32_t* row_perm;
     const int32_t* tp_biased;
     void* output;
@@ -66,6 +68,7 @@ struct SrdLinearParams {
 
 struct SrdMultiNormPlane {
     const uint16_t* su = nullptr;
+    const float* act_mu = nullptr;
     uint32_t had_k = 128u;
     int8_t* x_q = nullptr;
     float* scale_a = nullptr;
@@ -97,6 +100,8 @@ struct SrdM1MultiProj {
     const uint16_t* scales = nullptr;
     const uint16_t* su = nullptr;
     const uint16_t* sv = nullptr;
+    const float* act_mu = nullptr;
+    const float* mean_bias = nullptr;
     const int32_t* row_perm = nullptr;
     void* output = nullptr;
     uint32_t out_features = 0u;

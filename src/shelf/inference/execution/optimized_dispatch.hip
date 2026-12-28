@@ -1341,6 +1341,8 @@ Status direct_linear_srd(
         params.scales = static_cast<const uint16_t*>(e.payload.srd.scales);
         params.su = static_cast<const uint16_t*>(e.payload.srd.su);
         params.sv = static_cast<const uint16_t*>(e.payload.srd.sv);
+        params.act_mu = static_cast<const float*>(e.payload.srd.act_mu);
+        params.mean_bias = static_cast<const float*>(e.payload.srd.mean_bias);
         params.row_perm =
             skip_row_perm ? nullptr : static_cast<const int32_t*>(e.payload.srd.row_perm);
         params.tp_biased = static_cast<const int32_t*>(e.payload.srd.tp_biased);
@@ -1503,6 +1505,8 @@ Result<bool> direct_srd_norm_decode_m1(
             mp.projs[p].scales = static_cast<const uint16_t*>(w.payload.srd.scales);
             mp.projs[p].su = static_cast<const uint16_t*>(w.payload.srd.su);
             mp.projs[p].sv = static_cast<const uint16_t*>(w.payload.srd.sv);
+            mp.projs[p].act_mu = static_cast<const float*>(w.payload.srd.act_mu);
+            mp.projs[p].mean_bias = static_cast<const float*>(w.payload.srd.mean_bias);
             mp.projs[p].row_perm = static_cast<const int32_t*>(w.payload.srd.row_perm);
             mp.projs[p].output = t.output;
             mp.projs[p].out_features = w.rows;
@@ -1582,7 +1586,7 @@ uint32_t direct_srd_norm_prefill_multi_count(
     if (count == 0u) return 0u;
 
     const uint64_t ctl_stride_bytes =
-        ((static_cast<uint64_t>(max_n / 128u) * 3ull * sizeof(uint32_t)) + 255ull) & ~255ull;
+        (((static_cast<uint64_t>(max_n / 128u) * 3ull + 256ull) * sizeof(uint32_t)) + 255ull) & ~255ull;
     const uint64_t total_ctl_bytes = static_cast<uint64_t>(count) * ctl_stride_bytes;
     if (ctx.exl3_accum_bytes < total_ctl_bytes) return 0u;
 
@@ -1638,7 +1642,7 @@ Result<bool> direct_srd_norm_prefill_multi(
         if (targets[p].weight->rows > max_n) max_n = targets[p].weight->rows;
     }
     const uint64_t ctl_stride_bytes =
-        ((static_cast<uint64_t>(max_n / 128u) * 3ull * sizeof(uint32_t)) + 255ull) & ~255ull;
+        (((static_cast<uint64_t>(max_n / 128u) * 3ull + 256ull) * sizeof(uint32_t)) + 255ull) & ~255ull;
     const uint64_t total_ctl_bytes = static_cast<uint64_t>(count) * ctl_stride_bytes;
 
     ::shelf::kernel::SrdMultiNormParams multi{};
@@ -1654,6 +1658,7 @@ Result<bool> direct_srd_norm_prefill_multi(
         const uint64_t sa_off = xoffset;
         xoffset += static_cast<uint64_t>(rows) * sizeof(float);
         multi.planes[p].su = static_cast<const uint16_t*>(w.payload.srd.su);
+        multi.planes[p].act_mu = static_cast<const float*>(w.payload.srd.act_mu);
         multi.planes[p].had_k = w.payload.srd.had_k;
         multi.planes[p].x_q = static_cast<int8_t*>(ctx.exl3_xrot) + xq_off;
         multi.planes[p].scale_a =

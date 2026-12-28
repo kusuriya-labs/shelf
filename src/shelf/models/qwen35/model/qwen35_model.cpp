@@ -29,6 +29,7 @@ const void* payload(const MatrixWeight& w) {
     }
     if (w.encoding == shelf::weights::MatrixEncoding::Bf16) return w.bf16.data();
     if (w.codes.ndim() != 0) return w.codes.data();
+    if (w.srd_dense_codes.ndim() != 0) return w.srd_dense_codes.data();
     return w.bf16.data();
 }
 

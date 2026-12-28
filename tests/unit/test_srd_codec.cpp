@@ -151,7 +151,14 @@ void test_srd_manifest_open() {
                "\"in_features\":256,\"out_features\":64,\"dense_rows\":16,"
                "\"had_k\":128,\"had_n\":16,\"dmode\":0,\"scale_mode\":\"per_channel\","
                "\"scale_dtype\":\"fp16\",\"rot_scale_dtype\":\"fp16\",\"has_su\":true,\"has_sv\":true,"
-               "\"has_inv_row_perm\":true,\"has_s_in\":false,\"heterogeneous_bands\":false}}}");
+               "\"has_inv_row_perm\":true,\"has_act_mu\":true,\"has_mean_bias\":true,"
+               "\"has_s_in\":false,\"heterogeneous_bands\":false},"
+               "\"model.language_model.layers.0.mlp.gate_proj\":{"
+               "\"in_features\":256,\"out_features\":64,\"dense_rows\":64,"
+               "\"had_k\":128,\"had_n\":16,\"dmode\":0,\"scale_mode\":\"per_channel\","
+               "\"scale_dtype\":\"fp16\",\"rot_scale_dtype\":\"fp16\",\"has_su\":true,\"has_sv\":true,"
+               "\"has_inv_row_perm\":false,\"has_act_mu\":true,\"has_mean_bias\":true,"
+               "\"has_s_in\":false,\"heterogeneous_bands\":false}}}");
 
     auto w_res = SafetensorsWriter::create((dir / "srd_model.safetensors").string());
     check(w_res.ok(), "create srd_model.safetensors");
@@ -162,13 +169,18 @@ void test_srd_manifest_open() {
         std::vector<uint8_t> sc(48u * 2u, 0u);
         std::vector<uint8_t> dq(16u * 256u, 0u);
         std::vector<uint8_t> ds(16u * 2u, 0u);
+        std::vector<uint8_t> dq_all(64u * 256u, 0u);
+        std::vector<uint8_t> ds_all(64u * 2u, 0u);
         std::vector<uint8_t> su(256u * 2u, 0u);
         std::vector<uint8_t> sv(64u * 2u, 0u);
+        std::vector<uint8_t> mu(256u * 4u, 0u);
+        std::vector<uint8_t> mb(64u * 4u, 0u);
         std::vector<int64_t> perm(64u);
         for (size_t i = 0u; i < 64u; ++i) perm[i] = static_cast<int64_t>(63u - i);
         std::vector<uint8_t> norm(256u * 2u, 0u);
 
         const std::string p = "model.language_model.layers.0.mlp.down_proj";
+        const std::string p_dense = "model.language_model.layers.0.mlp.gate_proj";
         check(w.plan_tensor("srd.tp_biased", SType::I32, {4096u}).ok(), "plan tp");
         check(w.plan_tensor(p + ".weight_payload", SType::I32, {48u, 8u, 4u}).ok(), "plan pay");
         check(w.plan_tensor(p + ".scales", SType::F16, {48u}).ok(), "plan scales");
@@ -177,6 +189,14 @@ void test_srd_manifest_open() {
         check(w.plan_tensor(p + ".su", SType::F16, {256u}).ok(), "plan su");
         check(w.plan_tensor(p + ".sv", SType::F16, {64u}).ok(), "plan sv");
         check(w.plan_tensor(p + ".inv_row_perm", SType::I64, {64u}).ok(), "plan perm");
+        check(w.plan_tensor(p + ".act_mu", SType::F32, {256u}).ok(), "plan mu");
+        check(w.plan_tensor(p + ".mean_bias", SType::F32, {64u}).ok(), "plan mb");
+        check(w.plan_tensor(p_dense + ".dense_q_i8", SType::I8, {64u, 256u}).ok(), "plan dense_all q");
+        check(w.plan_tensor(p_dense + ".dense_scales", SType::F16, {64u}).ok(), "plan dense_all s");
+        check(w.plan_tensor(p_dense + ".su", SType::F16, {256u}).ok(), "plan dense_all su");
+        check(w.plan_tensor(p_dense + ".sv", SType::F16, {64u}).ok(), "plan dense_all sv");
+        check(w.plan_tensor(p_dense + ".act_mu", SType::F32, {256u}).ok(), "plan dense_all mu");
+        check(w.plan_tensor(p_dense + ".mean_bias", SType::F32, {64u}).ok(), "plan dense_all mb");
         check(w.plan_tensor("model.language_model.layers.0.input_layernorm.weight",
                             SType::BF16, {256u}).ok(), "plan norm");
         check(w.write_header().ok(), "write header");
@@ -189,6 +209,14 @@ void test_srd_manifest_open() {
         check(w.write_tensor(p + ".sv", sv.data(), sv.size()).ok(), "write sv");
         check(w.write_tensor(p + ".inv_row_perm", perm.data(), perm.size() * sizeof(int64_t)).ok(),
               "write perm");
+        check(w.write_tensor(p + ".act_mu", mu.data(), mu.size()).ok(), "write mu");
+        check(w.write_tensor(p + ".mean_bias", mb.data(), mb.size()).ok(), "write mb");
+        check(w.write_tensor(p_dense + ".dense_q_i8", dq_all.data(), dq_all.size()).ok(), "write dense_all q");
+        check(w.write_tensor(p_dense + ".dense_scales", ds_all.data(), ds_all.size()).ok(), "write dense_all s");
+        check(w.write_tensor(p_dense + ".su", su.data(), su.size()).ok(), "write dense_all su");
+        check(w.write_tensor(p_dense + ".sv", sv.data(), sv.size()).ok(), "write dense_all sv");
+        check(w.write_tensor(p_dense + ".act_mu", mu.data(), mu.size()).ok(), "write dense_all mu");
+        check(w.write_tensor(p_dense + ".mean_bias", mb.data(), mb.size()).ok(), "write dense_all mb");
         check(w.write_tensor("model.language_model.layers.0.input_layernorm.weight",
                              norm.data(), norm.size()).ok(), "write norm");
         check(w.finish().ok(), "finish safetensors");
@@ -210,6 +238,7 @@ void test_srd_manifest_open() {
     auto src_res = synthesize_hf_quantized_source(
         dir.string(),
         {"model.language_model.layers.0.mlp.down_proj.weight",
+         "model.language_model.layers.0.mlp.gate_proj.weight",
          "model.language_model.layers.0.input_layernorm.weight",
          "mtp.fc.weight"},
         false);
@@ -241,7 +270,24 @@ void test_srd_manifest_open() {
                 check(tv.suh.size == 256u * 2u, "su bytes");
                 check(tv.svh.size == 64u * 2u, "sv bytes");
                 check(tv.metadata4.size == 64u * 8u, "inv_row_perm bytes");
+                check(tv.srd_act_mu.size == 256u * 4u, "act_mu bytes");
+                check(tv.srd_mean_bias.size == 64u * 4u, "mean_bias bytes");
                 check(tv.marker.size == 4096u * 4u, "tp_biased bytes");
+            }
+            const std::string logical_dense = "model.language_model.layers.0.mlp.gate_proj.weight";
+            check(reader.has_tensor(logical_dense), "has all-dense srd linear tensor");
+            auto tvd_res = reader.resolve(logical_dense);
+            check(tvd_res.ok(), "resolve all-dense srd linear tensor");
+            if (tvd_res.ok()) {
+                const auto& tv = tvd_res.value();
+                check(tv.encoding == QuantizedEncoding::Srd, "all-dense encoding == Srd");
+                check(tv.srd_dense_rows == 64u, "all-dense dense_rows == 64");
+                check(tv.codes.data == nullptr && tv.codes.size == 0u, "all-dense codes empty");
+                check(tv.metadata1.data == nullptr && tv.metadata1.size == 0u, "all-dense scales empty");
+                check(tv.metadata2.size == 64u * 256u, "all-dense dense_codes bytes");
+                check(tv.metadata3.size == 64u * 2u, "all-dense dense_scales bytes");
+                check(tv.srd_act_mu.size == 256u * 4u, "all-dense act_mu bytes");
+                check(tv.srd_mean_bias.size == 64u * 4u, "all-dense mean_bias bytes");
             }
             auto norm_res = reader.resolve("model.language_model.layers.0.input_layernorm.weight");
             check(norm_res.ok() && norm_res.value().encoding == QuantizedEncoding::Bf16,

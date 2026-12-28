@@ -42,6 +42,8 @@ struct QuantizedTensorView {
     ByteSpan metadata4;
     ByteSpan suh;
     ByteSpan svh;
+    ByteSpan srd_act_mu;
+    ByteSpan srd_mean_bias;
     ByteSpan marker;
 };
 

@@ -899,6 +899,8 @@ Status direct_linear(const weights::MatrixWeight& w, const bf16_t* input, void* 
                 params.scales = w.scales.ndim() != 0 ? w.scales.data<uint16_t>() : nullptr;
                 params.su = w.srd_su.ndim() != 0 ? w.srd_su.data<uint16_t>() : nullptr;
                 params.sv = w.srd_sv.ndim() != 0 ? w.srd_sv.data<uint16_t>() : nullptr;
+                params.act_mu = w.srd_act_mu.ndim() != 0 ? w.srd_act_mu.data<float>() : nullptr;
+                params.mean_bias = w.srd_mean_bias.ndim() != 0 ? w.srd_mean_bias.data<float>() : nullptr;
                 params.row_perm =
                     w.srd_row_perm.ndim() != 0 ? w.srd_row_perm.data<int32_t>() : nullptr;
                 params.tp_biased =
