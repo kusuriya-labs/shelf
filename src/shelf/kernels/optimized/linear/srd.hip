@@ -1183,22 +1183,111 @@ __device__ __forceinline__ int32_t srd_rd4vq_step_vgpr(
     return acc;
 }
 
+struct SrdXqRegs {
+    uint32_t v0 = 0u;
+    uint32_t v1 = 0u;
+    uint32_t v2 = 0u;
+    uint32_t v3 = 0u;
+    uint32_t v4 = 0u;
+    uint32_t v5 = 0u;
+    uint32_t v6 = 0u;
+    uint32_t v7 = 0u;
+    uint32_t v8 = 0u;
+};
+
+template <int N>
+__device__ __forceinline__ uint32_t srd_load_xq_reg(const SrdXqRegs& r, int idx) {
+    static_assert(N >= 1 && N <= 9);
+    uint32_t res = r.v0;
+    if constexpr (N > 1) res = (idx == 1) ? r.v1 : res;
+    if constexpr (N > 2) res = (idx == 2) ? r.v2 : res;
+    if constexpr (N > 3) res = (idx == 3) ? r.v3 : res;
+    if constexpr (N > 4) res = (idx == 4) ? r.v4 : res;
+    if constexpr (N > 5) res = (idx == 5) ? r.v5 : res;
+    if constexpr (N > 6) res = (idx == 6) ? r.v6 : res;
+    if constexpr (N > 7) res = (idx == 7) ? r.v7 : res;
+    if constexpr (N > 8) res = (idx == 8) ? r.v8 : res;
+    return res;
+}
+
+template <int N>
+__device__ __forceinline__ void srd_store_xq_reg(SrdXqRegs& r, int idx, uint32_t val) {
+    static_assert(N >= 1 && N <= 9);
+    r.v0 = (idx == 0) ? val : r.v0;
+    if constexpr (N > 1) r.v1 = (idx == 1) ? val : r.v1;
+    if constexpr (N > 2) r.v2 = (idx == 2) ? val : r.v2;
+    if constexpr (N > 3) r.v3 = (idx == 3) ? val : r.v3;
+    if constexpr (N > 4) r.v4 = (idx == 4) ? val : r.v4;
+    if constexpr (N > 5) r.v5 = (idx == 5) ? val : r.v5;
+    if constexpr (N > 6) r.v6 = (idx == 6) ? val : r.v6;
+    if constexpr (N > 7) r.v7 = (idx == 7) ? val : r.v7;
+    if constexpr (N > 8) r.v8 = (idx == 8) ? val : r.v8;
+}
+
+template <int N>
+__device__ __forceinline__ void srd_shift_in_xq(SrdXqRegs& r, uint32_t val) {
+    static_assert(N >= 1 && N <= 9);
+    if constexpr (N == 1) {
+        r.v0 = val;
+    } else {
+        r.v0 = r.v1;
+        if constexpr (N > 2) r.v1 = r.v2;
+        if constexpr (N > 3) r.v2 = r.v3;
+        if constexpr (N > 4) r.v3 = r.v4;
+        if constexpr (N > 5) r.v4 = r.v5;
+        if constexpr (N > 6) r.v5 = r.v6;
+        if constexpr (N > 7) r.v6 = r.v7;
+        if constexpr (N > 8) r.v7 = r.v8;
+        if constexpr (N == 2) r.v1 = val;
+        else if constexpr (N == 3) r.v2 = val;
+        else if constexpr (N == 4) r.v3 = val;
+        else if constexpr (N == 5) r.v4 = val;
+        else if constexpr (N == 6) r.v5 = val;
+        else if constexpr (N == 7) r.v6 = val;
+        else if constexpr (N == 8) r.v7 = val;
+        else if constexpr (N == 9) r.v8 = val;
+    }
+}
+
+template <int N>
+__device__ __forceinline__ uint32_t srd_rotate_pop_xq(SrdXqRegs& r) {
+    static_assert(N >= 1 && N <= 9);
+    const uint32_t cur = r.v0;
+    if constexpr (N > 1) {
+        r.v0 = r.v1;
+        if constexpr (N > 2) r.v1 = r.v2;
+        if constexpr (N > 3) r.v2 = r.v3;
+        if constexpr (N > 4) r.v3 = r.v4;
+        if constexpr (N > 5) r.v4 = r.v5;
+        if constexpr (N > 6) r.v5 = r.v6;
+        if constexpr (N > 7) r.v6 = r.v7;
+        if constexpr (N > 8) r.v7 = r.v8;
+        if constexpr (N == 2) r.v1 = cur;
+        else if constexpr (N == 3) r.v2 = cur;
+        else if constexpr (N == 4) r.v3 = cur;
+        else if constexpr (N == 5) r.v4 = cur;
+        else if constexpr (N == 6) r.v5 = cur;
+        else if constexpr (N == 7) r.v6 = cur;
+        else if constexpr (N == 8) r.v7 = cur;
+        else if constexpr (N == 9) r.v8 = cur;
+    }
+    return cur;
+}
+
 template <int NWAVES, int ITERS_CAP>
 __device__ __forceinline__ int32_t srd_m1_dense_tile_dot(
     const uint4* __restrict__ tile_ptr,
-    const uint32_t (&my_xq)[ITERS_CAP],
+    SrdXqRegs& my_xq,
     uint32_t k_blocks,
     uint32_t wave_id,
     uint32_t lane,
     uint32_t sub_half) {
     int32_t acc = 0;
-    #pragma unroll
-    for (int it = 0; it < ITERS_CAP; ++it) {
+    auto body = [&](int it, uint32_t xq_word) {
         const uint32_t kb_base =
             (static_cast<uint32_t>(it) * static_cast<uint32_t>(NWAVES) + wave_id) * 4u;
-        if (kb_base >= k_blocks) break;
         uint32_t r01, r23;
-        srd_unpack_xq_chunk(my_xq[it], sub_half, r01, r23);
+        srd_unpack_xq_chunk(xq_word, sub_half, r01, r23);
         acc = srd_dense_step_vgpr<0u>(
             tile_ptr[static_cast<uint64_t>(kb_base + 0u) * 32u + lane], r01, acc);
         if (kb_base + 1u < k_blocks) {
@@ -1213,6 +1302,25 @@ __device__ __forceinline__ int32_t srd_m1_dense_tile_dot(
             acc = srd_dense_step_vgpr<8u>(
                 tile_ptr[static_cast<uint64_t>(kb_base + 3u) * 32u + lane], r23, acc);
         }
+    };
+    if constexpr (ITERS_CAP <= 3) {
+        #pragma unroll
+        for (int it = 0; it < ITERS_CAP; ++it) {
+            const uint32_t kb_base =
+                (static_cast<uint32_t>(it) * static_cast<uint32_t>(NWAVES) + wave_id) * 4u;
+            if (kb_base >= k_blocks) break;
+            body(it, srd_load_xq_reg<ITERS_CAP>(my_xq, it));
+        }
+    } else {
+        #pragma nounroll
+        for (int it = 0; it < ITERS_CAP; ++it) {
+            const uint32_t xq_word = srd_rotate_pop_xq<ITERS_CAP>(my_xq);
+            const uint32_t kb_base =
+                (static_cast<uint32_t>(it) * static_cast<uint32_t>(NWAVES) + wave_id) * 4u;
+            if (kb_base < k_blocks) {
+                body(it, xq_word);
+            }
+        }
     }
     return acc;
 }
@@ -1220,7 +1328,7 @@ __device__ __forceinline__ int32_t srd_m1_dense_tile_dot(
 template <int DMODE, int NWAVES, int ITERS_CAP>
 __device__ __forceinline__ int32_t srd_m1_rd4vq_tile_dot(
     const uint4* __restrict__ tile_ptr,
-    const uint32_t (&my_xq)[ITERS_CAP],
+    SrdXqRegs& my_xq,
     const uint32_t* __restrict__ s_tp,
     uint32_t k_blocks,
     uint32_t wave_id,
@@ -1231,13 +1339,11 @@ __device__ __forceinline__ int32_t srd_m1_rd4vq_tile_dot(
     if (kb0 >= k_blocks) return 0;
 
     uint4 w_cur = tile_ptr[static_cast<uint64_t>(kb0) * 16u + n_lane];
-    #pragma unroll
-    for (int it = 0; it < ITERS_CAP; ++it) {
+    auto body = [&](int it, uint32_t xq_word) {
         const uint32_t kb_base =
             (static_cast<uint32_t>(it) * static_cast<uint32_t>(NWAVES) + wave_id) * 4u;
-        if (kb_base >= k_blocks) break;
         uint32_t r01, r23;
-        srd_unpack_xq_chunk(my_xq[it], sub_half, r01, r23);
+        srd_unpack_xq_chunk(xq_word, sub_half, r01, r23);
 
         {
             uint4 w_nxt;
@@ -1272,6 +1378,25 @@ __device__ __forceinline__ int32_t srd_m1_rd4vq_tile_dot(
             }
             acc = srd_rd4vq_step_vgpr<DMODE, 8u>(w_cur, r23, s_tp, sub_half, acc);
             w_cur = w_nxt;
+        }
+    };
+    if constexpr (ITERS_CAP <= 3) {
+        #pragma unroll
+        for (int it = 0; it < ITERS_CAP; ++it) {
+            const uint32_t kb_base =
+                (static_cast<uint32_t>(it) * static_cast<uint32_t>(NWAVES) + wave_id) * 4u;
+            if (kb_base >= k_blocks) break;
+            body(it, srd_load_xq_reg<ITERS_CAP>(my_xq, it));
+        }
+    } else {
+        #pragma nounroll
+        for (int it = 0; it < ITERS_CAP; ++it) {
+            const uint32_t xq_word = srd_rotate_pop_xq<ITERS_CAP>(my_xq);
+            const uint32_t kb_base =
+                (static_cast<uint32_t>(it) * static_cast<uint32_t>(NWAVES) + wave_id) * 4u;
+            if (kb_base < k_blocks) {
+                body(it, xq_word);
+            }
         }
     }
     return acc;
@@ -1334,7 +1459,7 @@ __global__ void __launch_bounds__(NWAVES * 32) srd_fused_decode_m1_kernel(
         }
     }
 
-    uint32_t my_xq[ITERS_CAP];
+    SrdXqRegs my_xq{};
     float local_amax = 0.0f;
 
     if constexpr (IN_MODE == 4) {
@@ -1442,7 +1567,7 @@ __global__ void __launch_bounds__(NWAVES * 32) srd_fused_decode_m1_kernel(
                     static_cast<uint32_t>(it_even) * kNormIterElems + wave_id * 128u + lane * 4u;
                 const uint32_t raw_even =
                     (k_even < K) ? pack_i8x4(r0[it_even], r1[it_even], r2[it_even], r3[it_even], inv_s) : 0u;
-                my_xq[g] = srd_preperm_xq(raw_even, sub_half);
+                srd_store_xq_reg<ITERS_CAP>(my_xq, g, srd_preperm_xq(raw_even, sub_half));
 
                 const int it_odd = g * 2 + 1;
                 const uint32_t k_odd =
@@ -1456,10 +1581,10 @@ __global__ void __launch_bounds__(NWAVES * 32) srd_fused_decode_m1_kernel(
         if (wave_id >= kNormWaves) {
             #pragma unroll
             for (int g = 0; g < 3; ++g) {
-                my_xq[g] = s_xfer.words[g][wave_id - kNormWaves][lane];
+                srd_store_xq_reg<ITERS_CAP>(my_xq, g, s_xfer.words[g][wave_id - kNormWaves][lane]);
             }
         }
-    } else {
+    } else if constexpr (ITERS_CAP <= 3) {
         float r0[ITERS_CAP];
         float r1[ITERS_CAP];
         float r2[ITERS_CAP];
@@ -1507,7 +1632,53 @@ __global__ void __launch_bounds__(NWAVES * 32) srd_fused_decode_m1_kernel(
         for (int it = 0; it < ITERS_CAP; ++it) {
             const uint32_t k = static_cast<uint32_t>(it) * kIterElems + wave_id * 128u + lane * 4u;
             const uint32_t raw_xq = (k < K) ? pack_i8x4(r0[it], r1[it], r2[it], r3[it], inv_s) : 0u;
-            my_xq[it] = srd_preperm_xq(raw_xq, sub_half);
+            srd_store_xq_reg<ITERS_CAP>(my_xq, it, srd_preperm_xq(raw_xq, sub_half));
+        }
+    } else {
+        #pragma nounroll
+        for (int it = 0; it < ITERS_CAP; ++it) {
+            const uint32_t k = static_cast<uint32_t>(it) * kIterElems + wave_id * 128u + lane * 4u;
+            if (k < K) {
+                float v0, v1, v2, v3;
+                load_and_rotate_4<IN_MODE>(x, aux, gdn_norm_weight, gdn_norm_eps, aux_flag, su, k, had_k, lane, v0, v1, v2, v3);
+                local_amax = fmaxf(local_amax, fmaxf(fmaxf(fabsf(v0), fabsf(v1)),
+                                                     fmaxf(fabsf(v2), fabsf(v3))));
+            }
+        }
+
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            local_amax = fmaxf(local_amax, __shfl_xor(local_amax, d, 32));
+        }
+        if (lane == 0u) s_amax[wave_id] = local_amax;
+        detail::lds_barrier();
+
+        if (wave_id == 0u) {
+            float bmax = (lane < static_cast<uint32_t>(NWAVES)) ? s_amax[lane] : 0.0f;
+            #pragma unroll
+            for (int d = (NWAVES >> 1); d > 0; d >>= 1) {
+                bmax = fmaxf(bmax, __shfl_xor(bmax, d, NWAVES));
+            }
+            if (lane == 0u) {
+                const float amax = fmaxf(bmax * inv_sqrt, 1e-8f);
+                const float sa = amax * (1.0f / 127.0f);
+                s_scale_a = sa;
+                s_inv_scale = inv_sqrt / sa;
+            }
+        }
+        detail::lds_barrier();
+
+        const float inv_s = s_inv_scale;
+        #pragma nounroll
+        for (int it = 0; it < ITERS_CAP; ++it) {
+            const uint32_t k = static_cast<uint32_t>(it) * kIterElems + wave_id * 128u + lane * 4u;
+            uint32_t raw_xq = 0u;
+            if (k < K) {
+                float v0, v1, v2, v3;
+                load_and_rotate_4<IN_MODE>(x, aux, gdn_norm_weight, gdn_norm_eps, aux_flag, su, k, had_k, lane, v0, v1, v2, v3);
+                raw_xq = pack_i8x4(v0, v1, v2, v3, inv_s);
+            }
+            srd_shift_in_xq<ITERS_CAP>(my_xq, srd_preperm_xq(raw_xq, sub_half));
         }
     }
 
@@ -1771,7 +1942,7 @@ __global__ void __launch_bounds__(512) srd_fused_decode_m1_multi_kernel(
         }
         detail::lds_barrier();
 
-        uint32_t my_xq[kItersCap];
+        SrdXqRegs my_xq{};
         const float inv_s = s_inv_scale;
         if (wave_id < kNormWaves) {
             #pragma unroll
@@ -1781,7 +1952,7 @@ __global__ void __launch_bounds__(512) srd_fused_decode_m1_multi_kernel(
                     static_cast<uint32_t>(it_even) * kNormIterElems + wave_id * 128u + lane * 4u;
                 const uint32_t raw_even =
                     (k_even < K) ? pack_i8x4(t0[it_even], t1[it_even], t2[it_even], t3[it_even], inv_s) : 0u;
-                my_xq[g] = srd_preperm_xq(raw_even, sub_half);
+                srd_store_xq_reg<kItersCap>(my_xq, g, srd_preperm_xq(raw_even, sub_half));
 
                 const int it_odd = g * 2 + 1;
                 const uint32_t k_odd =
@@ -1795,7 +1966,7 @@ __global__ void __launch_bounds__(512) srd_fused_decode_m1_multi_kernel(
         if (wave_id >= kNormWaves) {
             #pragma unroll
             for (int g = 0; g < kItersCap; ++g) {
-                my_xq[g] = s_xfer[g][wave_id - kNormWaves][lane];
+                srd_store_xq_reg<kItersCap>(my_xq, g, s_xfer[g][wave_id - kNormWaves][lane]);
             }
         }
 
@@ -2498,41 +2669,43 @@ __global__ void __launch_bounds__(kSuperThreads) srd_prefill_super64_kernel(
         }
     }
 
-    #pragma unroll
-    for (uint32_t mt = 0u; mt < kTilesM; ++mt) {
-        #pragma unroll
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            const uint32_t m_row = m0 + wm * (kTilesM * 16u) + mt * 16u + (half << 3u) + i;
-            const bool m_ok = FULL_M || (m_row < rows);
-            const float sa = m_ok ? scale_a[m_row] : 0.0f;
+    auto emit_val = [&](uint32_t m_row, bool m_ok, float sa, uint32_t nt, int32_t acc_val) {
+        if (!FULL_N && (ntile + nt >= total_n_tiles)) return;
+        float val = m_ok ? (static_cast<float>(acc_val) * sa * scale_w[nt]) : 0.0f;
+        if (had_n_mode == 1u) {
             #pragma unroll
-            for (uint32_t nt = 0u; nt < kTilesN; ++nt) {
-                if (!FULL_N && (ntile + nt >= total_n_tiles)) continue;
-                float val = m_ok ? (static_cast<float>(acc[mt][nt][i]) * sa * scale_w[nt]) : 0.0f;
-                if (had_n_mode == 1u) {
-                    #pragma unroll
-                    for (int d = 1; d < 16; d <<= 1) {
-                        const float peer = __shfl_xor(val, d, 16);
-                        val = (row & static_cast<uint32_t>(d)) ? (peer - val) : (val + peer);
-                    }
-                    val = val * 0.25f * sv_val[nt];
-                    if (m_ok) {
-                        store_output(output, static_cast<uint64_t>(m_row) * output_row_stride + out_col[nt],
-                                     val, out_bf16);
-                    }
-                } else if (had_n_mode == 0u) {
-                    if (m_ok) {
-                        store_output(output, static_cast<uint64_t>(m_row) * output_row_stride + out_col[nt],
-                                     val, out_bf16);
-                    }
-                } else {
-                    if (m_ok) {
-                        tmp_accum[static_cast<uint64_t>(m_row) * N + n_idx_arr[nt]] = val;
-                    }
-                }
+            for (int d = 1; d < 16; d <<= 1) {
+                const float peer = __shfl_xor(val, d, 16);
+                val = (row & static_cast<uint32_t>(d)) ? (peer - val) : (val + peer);
+            }
+            val = val * 0.25f * sv_val[nt];
+        }
+        if (m_ok) {
+            if (had_n_mode <= 1u) {
+                store_output(output, static_cast<uint64_t>(m_row) * output_row_stride + out_col[nt],
+                             val, out_bf16);
+            } else {
+                tmp_accum[static_cast<uint64_t>(m_row) * N + n_idx_arr[nt]] = val;
             }
         }
-    }
+    };
+    auto emit_mt = [&](auto mt_tag) {
+        constexpr uint32_t MT_IDX = decltype(mt_tag)::value;
+        #pragma clang loop unroll(full)
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            const uint32_t m_row = m0 + wm * (kTilesM * 16u) + MT_IDX * 16u + (half << 3u) + i;
+            const bool m_ok = FULL_M || (m_row < rows);
+            const float sa = m_ok ? scale_a[m_row] : 0.0f;
+            emit_val(m_row, m_ok, sa, 0u, acc[MT_IDX][0u][i]);
+            emit_val(m_row, m_ok, sa, 1u, acc[MT_IDX][1u][i]);
+            emit_val(m_row, m_ok, sa, 2u, acc[MT_IDX][2u][i]);
+            emit_val(m_row, m_ok, sa, 3u, acc[MT_IDX][3u][i]);
+        }
+    };
+    emit_mt(std::integral_constant<uint32_t, 0u>{});
+    emit_mt(std::integral_constant<uint32_t, 1u>{});
+    emit_mt(std::integral_constant<uint32_t, 2u>{});
+    emit_mt(std::integral_constant<uint32_t, 3u>{});
 }
 
 template <int DMODE, int MT, int NWAVES>
