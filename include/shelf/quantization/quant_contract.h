@@ -39,6 +39,8 @@ inline const char* canonical_layout_name(manifest::QuantizedEncoding enc) {
             return manifest::kFp8PerChannelLayoutName;
         case manifest::QuantizedEncoding::Int8W32:
             return manifest::kInt8W32LayoutName;
+        case manifest::QuantizedEncoding::Srd:
+            return manifest::kSrdLayoutName;
     }
     return "";
 }
@@ -217,6 +219,10 @@ inline Status validate_payload_contract(const QuantizedTensorDescriptor& desc) {
         return Status::make_ok();
     }
 
+    if (desc.quant.encoding == manifest::QuantizedEncoding::Srd) {
+        return Status::unsupported("srd manifest v4 serialization is not supported", __FILE__, __LINE__);
+    }
+
     const QuantFormatDesc* format = quant_format_desc(manifest::quant_format_id(desc.quant.encoding));
     if (format == nullptr) {
         return Status::invalid_argument("unknown quantized tensor encoding", __FILE__, __LINE__);
@@ -310,6 +316,8 @@ inline bool weight_block_supported(
         case manifest::QuantizedEncoding::Int8W32:
             return block.k == kInt8W32ScaleBlockK;
         case manifest::QuantizedEncoding::Exl3:
+            return false;
+        case manifest::QuantizedEncoding::Srd:
             return false;
         case manifest::QuantizedEncoding::Fp8PerChannel:
             return block.n == 1u;

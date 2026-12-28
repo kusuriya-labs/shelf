@@ -11,6 +11,7 @@
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/fp8.h>
 #include <shelf/kernels/optimized/linear/fp8_ptpc.h>
+#include <shelf/kernels/optimized/linear/srd.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/optimized/sampling.h>
@@ -871,6 +872,62 @@ Status direct_linear(const weights::MatrixWeight& w, const bf16_t* input, void* 
                                                w.scales.data<fp16_t>(), output, output_row_stride,
                                                out_dt, rows, n, k, stream, w.prefill_w8a8),
                 "direct_ops: linear_int8_w32", __FILE__, __LINE__);
+        }
+        case weights::MatrixEncoding::Srd: {
+            const bool need_tmp = w.srd_had_n > 16u;
+            const uint64_t max_rows_xrot = ws.act_codes.allocation_bytes() / k_padded;
+            const uint64_t max_rows_scale = ws.act_scales.allocation_bytes() / sizeof(float);
+            uint64_t chunk64 = std::min<uint64_t>(rows, std::min(max_rows_xrot, max_rows_scale));
+            if (need_tmp) {
+                const uint64_t max_rows_tmp =
+                    ws.exl3_accum.allocation_bytes() / (static_cast<uint64_t>(n) * sizeof(float));
+                chunk64 = std::min(chunk64, max_rows_tmp);
+            }
+            if (chunk64 == 0u) {
+                return Status::insufficient_memory(
+                    "direct_ops: srd workspace smaller than one row", __FILE__, __LINE__);
+            }
+            const uint32_t chunk = static_cast<uint32_t>(chunk64);
+            const uint64_t out_elem_bytes = output_f32 ? sizeof(float) : sizeof(bf16_t);
+            for (uint32_t r0 = 0u; r0 < rows; r0 += chunk) {
+                const uint32_t cur = std::min(chunk, rows - r0);
+                kernel::SrdLinearParams params{};
+                params.input = input + static_cast<uint64_t>(r0) * input_row_stride;
+                params.codes = w.codes.ndim() != 0 ? w.codes.data<void>() : nullptr;
+                params.dense_codes =
+                    w.srd_dense_codes.ndim() != 0 ? w.srd_dense_codes.data<void>() : nullptr;
+                params.scales = w.scales.ndim() != 0 ? w.scales.data<uint16_t>() : nullptr;
+                params.su = w.srd_su.ndim() != 0 ? w.srd_su.data<uint16_t>() : nullptr;
+                params.sv = w.srd_sv.ndim() != 0 ? w.srd_sv.data<uint16_t>() : nullptr;
+                params.row_perm =
+                    w.srd_row_perm.ndim() != 0 ? w.srd_row_perm.data<int32_t>() : nullptr;
+                params.tp_biased =
+                    w.srd_tp_biased.ndim() != 0 ? w.srd_tp_biased.data<int32_t>() : nullptr;
+                params.output = static_cast<uint8_t*>(output) +
+                                static_cast<uint64_t>(r0) * output_row_stride * out_elem_bytes;
+                params.x_q_scratch = reinterpret_cast<int8_t*>(ws.act_codes.data<uint8_t>());
+                params.scale_a_scratch = ws.act_scales.data<float>();
+                params.tmp_accum_scratch =
+                    need_tmp ? reinterpret_cast<float*>(ws.exl3_accum.data<uint8_t>()) : nullptr;
+                params.gemmd_ctl_scratch =
+                    need_tmp ? nullptr : reinterpret_cast<uint32_t*>(ws.exl3_accum.data<uint8_t>());
+                params.gemmd_ctl_scratch_bytes = need_tmp ? 0u : ws.exl3_accum.allocation_bytes();
+                params.rows = cur;
+                params.out_features = n;
+                params.in_features = k_padded;
+                params.dense_rows = w.srd_dense_rows;
+                params.had_k = w.srd_had_k;
+                params.had_n = w.srd_had_n;
+                params.dmode = w.srd_dmode;
+                params.input_row_stride = input_row_stride;
+                params.output_row_stride = output_row_stride;
+                params.output_dtype =
+                    output_f32 ? kernel::SrdOutputDType::F32 : kernel::SrdOutputDType::BF16;
+                Status st = hip_status(kernel::launch_linear_srd(params, stream),
+                                       "direct_ops: linear_srd", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+            }
+            return Status::make_ok();
         }
     }
     return Status::unsupported("direct_ops: unsupported linear encoding", __FILE__, __LINE__);

@@ -29,6 +29,10 @@ struct QuantizedTensorView {
     uint32_t scale_block_k = 0;
     uint32_t exl3_ka = 0;
     bool exl3_half = false;
+    uint32_t srd_dense_rows = 0;
+    uint32_t srd_had_k = 1;
+    uint32_t srd_had_n = 1;
+    uint32_t srd_dmode = 0;
     std::vector<::shelf::quantization::exl3::RateBlock> row_blocks;
     ByteSpan data;
     ByteSpan codes;
@@ -41,9 +45,6 @@ struct QuantizedTensorView {
     ByteSpan marker;
 };
 
-// Output-only reader for a self-contained Shelf quantized safetensors
-// model directory. The input is the finished model directory alone; no source
-// BF16 model path, bundle dir, or manifest is required.
 class QuantizedModelReader {
  public:
     static Result<QuantizedModelReader> open(
@@ -60,18 +61,14 @@ class QuantizedModelReader {
 
     const QuantizedManifest& manifest() const;
 
-    // Resolves a logical tensor (after alias resolution) to its physical bytes.
     Result<QuantizedTensorView> resolve(const std::string& logical_name) const;
 
     bool has_tensor(const std::string& logical_name) const;
 
-    // Enumerates all logical tensor names in stable (lexical) order.
     Result<std::vector<std::string>> list_logical_tensors() const;
 
-    // Resolves an alias target (follows aliases to the canonical tensor name).
     Result<std::string> resolve_alias(const std::string& name) const;
 
-    // Total payload bytes across all shards referenced by the manifest.
     uint64_t payload_bytes() const;
 
  private:

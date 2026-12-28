@@ -57,6 +57,22 @@ RT::WeightSlot make_weight_slot(const W::MatrixWeight& w) {
         s.payload.exl3 = exl3;
         return s;
     }
+    if (s.format == Q::WeightFormat::Srd) {
+        W::SrdPayloadView srd{};
+        srd.codes = w.codes.ndim() != 0 ? w.codes.data<void>() : nullptr;
+        srd.dense_codes = w.srd_dense_codes.ndim() != 0 ? w.srd_dense_codes.data<void>() : nullptr;
+        srd.scales = w.scales.ndim() != 0 ? w.scales.data<void>() : nullptr;
+        srd.su = w.srd_su.ndim() != 0 ? w.srd_su.data<void>() : nullptr;
+        srd.sv = w.srd_sv.ndim() != 0 ? w.srd_sv.data<void>() : nullptr;
+        srd.row_perm = w.srd_row_perm.ndim() != 0 ? w.srd_row_perm.data<void>() : nullptr;
+        srd.tp_biased = w.srd_tp_biased.ndim() != 0 ? w.srd_tp_biased.data<void>() : nullptr;
+        srd.dense_rows = w.srd_dense_rows;
+        srd.had_k = w.srd_had_k;
+        srd.had_n = w.srd_had_n;
+        srd.dmode = w.srd_dmode;
+        s.payload.srd = srd;
+        return s;
+    }
     W::BlockQuantPayloadView block{};
     if (w.host_resident) {
         block.codes = w.host_codes;

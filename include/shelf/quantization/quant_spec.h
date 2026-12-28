@@ -82,6 +82,8 @@ constexpr WeightBlockShape default_weight_block(manifest::QuantizedEncoding enc)
             return WeightBlockShape{1u, kInt8W32ScaleBlockK};
         case manifest::QuantizedEncoding::Exl3:
             return WeightBlockShape{1u, 1u};
+        case manifest::QuantizedEncoding::Srd:
+            return WeightBlockShape{1u, 0u};
         case manifest::QuantizedEncoding::Fp8PerChannel:
             return WeightBlockShape{1u, 0u};
         case manifest::QuantizedEncoding::Bf16:
@@ -104,6 +106,8 @@ inline std::optional<WeightScaleSpec> default_weight_scale_spec(
         case manifest::QuantizedEncoding::Bf16:
             return std::nullopt;
         case manifest::QuantizedEncoding::Exl3:
+            return std::nullopt;
+        case manifest::QuantizedEncoding::Srd:
             return std::nullopt;
         case manifest::QuantizedEncoding::Fp8PerChannel:
             return WeightScaleSpec{ScaleGranularity::PerRow, default_weight_block(enc), QuantScalarType::F32,
@@ -166,7 +170,6 @@ struct KVQuantSpec {
 constexpr ActivationQuantSpec kFp8FinegrainedActivationQuantSpec{
     QuantScalarType::FP8E4M3, 128, QuantScalarType::F32};
 
-
 inline Status validate_activation_quant_spec(const ActivationQuantSpec& spec) {
     if (spec.scale_dtype != QuantScalarType::F32) {
         return Status::invalid_argument("activation scale must be F32", __FILE__, __LINE__);
@@ -196,6 +199,8 @@ inline KVQuantSpec kv_quant_spec(manifest::QuantizedEncoding enc, uint32_t head_
         case manifest::QuantizedEncoding::Mxfp4:
             break;
         case manifest::QuantizedEncoding::Exl3:
+            break;
+        case manifest::QuantizedEncoding::Srd:
             break;
         case manifest::QuantizedEncoding::Fp8PerChannel:
             break;
@@ -239,6 +244,8 @@ inline Status validate_kv_quant_spec(const KVQuantSpec& spec) {
         case manifest::QuantizedEncoding::Int8W32:
             break;
         case manifest::QuantizedEncoding::Exl3:
+            break;
+        case manifest::QuantizedEncoding::Srd:
             break;
         case manifest::QuantizedEncoding::Fp8PerChannel:
             break;

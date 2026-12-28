@@ -189,8 +189,12 @@ private:
 
 public:
     bool uses_exl3_linear() const override {
-        return model_.weights().lm_head.encoding == shelf::weights::MatrixEncoding::Exl3 ||
-               model_.weights().mtp.fc_hidden.encoding == shelf::weights::MatrixEncoding::Exl3;
+        auto is_rot = [](shelf::weights::MatrixEncoding enc) noexcept {
+            return enc == shelf::weights::MatrixEncoding::Exl3 ||
+                   enc == shelf::weights::MatrixEncoding::Srd;
+        };
+        return is_rot(model_.weights().lm_head.encoding) ||
+               is_rot(model_.weights().mtp.fc_hidden.encoding);
     }
 
     std::size_t mtp_grouped_reserve_bytes(std::size_t rows,

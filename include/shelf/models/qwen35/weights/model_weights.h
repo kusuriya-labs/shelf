@@ -75,7 +75,8 @@ inline bool layer_uses_exl3_linear(const Qwen35LayerWeights& layer) noexcept {
         &layer.attn_o_proj, &layer.attn_in_proj_a, &layer.attn_in_proj_b,
         &layer.attn_in_proj_qkv, &layer.attn_in_proj_z, &layer.attn_out_proj};
     for (const shelf::weights::MatrixWeight* w : projections) {
-        if (w->encoding == shelf::weights::MatrixEncoding::Exl3) return true;
+        if (w->encoding == shelf::weights::MatrixEncoding::Exl3 ||
+            w->encoding == shelf::weights::MatrixEncoding::Srd) return true;
     }
     return false;
 }
@@ -92,9 +93,12 @@ inline void note_layer_exl3_linear(const Qwen35LayerWeights& layer,
 }
 
 inline bool uses_exl3_linear(const Qwen35ModelWeights& weights) noexcept {
-    if (weights.lm_head.encoding == shelf::weights::MatrixEncoding::Exl3) return true;
-    if (weights.mtp.present &&
-        weights.mtp.fc.encoding == shelf::weights::MatrixEncoding::Exl3)
+    auto is_rotated = [](shelf::weights::MatrixEncoding enc) noexcept {
+        return enc == shelf::weights::MatrixEncoding::Exl3 ||
+               enc == shelf::weights::MatrixEncoding::Srd;
+    };
+    if (is_rotated(weights.lm_head.encoding)) return true;
+    if (weights.mtp.present && is_rotated(weights.mtp.fc.encoding))
         return true;
     if (weights.mtp.present &&
         (layer_uses_exl3_linear(weights.mtp.layer) ||
@@ -114,6 +118,11 @@ inline shelf::weights::Exl3LinearShape exl3_linear_shape(
     for (const Qwen35LayerWeights& layer : weights.layers) {
         note_layer_exl3_linear(layer, shape);
         note_ffn_exl3_linear(layer.ffn, shape);
+    }
+    if (weights.mtp.present) {
+        shelf::weights::note_exl3_linear(weights.mtp.fc, shape);
+        note_layer_exl3_linear(weights.mtp.layer, shape);
+        note_ffn_exl3_linear(weights.mtp.layer.ffn, shape);
     }
     shelf::weights::note_exl3_int8_decode_accum(
         weights.lm_head_tied ? weights.embed_tokens : weights.lm_head, shape);

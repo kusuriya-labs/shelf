@@ -51,6 +51,20 @@ struct Exl3PayloadView {
     uint32_t exl3_mod4_packed;
 };
 
+struct SrdPayloadView {
+    const void* codes;
+    const void* dense_codes;
+    const void* scales;
+    const void* su;
+    const void* sv;
+    const void* row_perm;
+    const void* tp_biased;
+    uint32_t dense_rows;
+    uint32_t had_k;
+    uint32_t had_n;
+    uint32_t dmode;
+};
+
 enum class MatrixEncoding : uint8_t {
     Bf16 = 0,
     Fp8Finegrained = 1,
@@ -58,6 +72,7 @@ enum class MatrixEncoding : uint8_t {
     Exl3 = 4,
     Fp8PerChannel = 5,
     Int8W32 = 6,
+    Srd = 7,
 };
 
 inline constexpr quantization::WeightFormat to_weight_format(MatrixEncoding enc) noexcept {
@@ -68,6 +83,7 @@ inline constexpr quantization::WeightFormat to_weight_format(MatrixEncoding enc)
         case MatrixEncoding::Mxfp4: return quantization::WeightFormat::Mxfp4G32;
         case MatrixEncoding::Exl3: return quantization::WeightFormat::Exl3Mul24;
         case MatrixEncoding::Int8W32: return quantization::WeightFormat::Int8W32;
+        case MatrixEncoding::Srd: return quantization::WeightFormat::Srd;
     }
     return quantization::WeightFormat::Bf16;
 }
@@ -80,6 +96,7 @@ inline constexpr MatrixEncoding to_matrix_encoding(quantization::WeightFormat fm
         case quantization::WeightFormat::Mxfp4G32: return MatrixEncoding::Mxfp4;
         case quantization::WeightFormat::Exl3Mul24: return MatrixEncoding::Exl3;
         case quantization::WeightFormat::Int8W32: return MatrixEncoding::Int8W32;
+        case quantization::WeightFormat::Srd: return MatrixEncoding::Srd;
     }
     return MatrixEncoding::Bf16;
 }
@@ -107,9 +124,18 @@ struct MatrixWeight {
     gpu::Tensor exl3_svh;
     gpu::Tensor exl3_marker;
     gpu::Tensor exl3_rate_blocks;
+    gpu::Tensor srd_dense_codes;
+    gpu::Tensor srd_su;
+    gpu::Tensor srd_sv;
+    gpu::Tensor srd_row_perm;
+    gpu::Tensor srd_tp_biased;
     uint32_t exl3_ka = 0;
     bool exl3_half = false;
     uint32_t exl3_mod4_packed = 0;
+    uint32_t srd_dense_rows = 0;
+    uint32_t srd_had_k = 1;
+    uint32_t srd_had_n = 1;
+    uint32_t srd_dmode = 0;
     uint32_t experts = 1;
     uint64_t codes_batch_stride_bytes = 0;
     uint64_t scales_batch_stride_bytes = 0;
@@ -153,6 +179,7 @@ inline quantization::QuantSpecId encoding_to_quant_spec(MatrixEncoding enc) noex
         case MatrixEncoding::Exl3: return quantization::QuantSpecId::EXL3_MUL24_INT8_V1;
         case MatrixEncoding::Fp8PerChannel: return quantization::QuantSpecId::FP8_PERTokenChannel_V1;
         case MatrixEncoding::Int8W32: return quantization::QuantSpecId::BF16_V1;
+        case MatrixEncoding::Srd: return quantization::QuantSpecId::SRD_V1;
     }
     return quantization::QuantSpecId::BF16_V1;
 }
@@ -165,6 +192,7 @@ inline quantization::ComputeSpecId encoding_to_compute_spec(MatrixEncoding enc) 
         case MatrixEncoding::Exl3: return quantization::ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
         case MatrixEncoding::Fp8PerChannel: return quantization::ComputeSpecId::FP8_PERTokenChannel_W8A8_F32_BF16;
         case MatrixEncoding::Int8W32: return quantization::ComputeSpecId::BF16_F32_BF16;
+        case MatrixEncoding::Srd: return quantization::ComputeSpecId::SRD_INT8_W8A8_F32_BF16;
     }
     return quantization::ComputeSpecId::BF16_F32_BF16;
 }
@@ -181,6 +209,7 @@ inline MatrixEncoding quant_spec_to_encoding(quantization::QuantSpecId id) noexc
         case quantization::QuantSpecId::FP8_PERTokenChannel_V1: return MatrixEncoding::Fp8PerChannel;
         case quantization::QuantSpecId::MXFP4_E8M0_G32_V1: return MatrixEncoding::Mxfp4;
         case quantization::QuantSpecId::EXL3_MUL24_INT8_V1: return MatrixEncoding::Exl3;
+        case quantization::QuantSpecId::SRD_V1: return MatrixEncoding::Srd;
     }
     return MatrixEncoding::Bf16;
 }
@@ -206,6 +235,14 @@ inline void note_exl3_int8_decode_accum(const MatrixWeight& w, Exl3LinearShape& 
 }
 
 inline void note_exl3_linear(const MatrixWeight& w, Exl3LinearShape& shape) noexcept {
+    if (w.encoding == MatrixEncoding::Srd) {
+        const std::size_t k = w.k_padded > w.cols ? w.k_padded : w.cols;
+        if (k > shape.max_k) shape.max_k = k;
+        if (w.rows > shape.max_out_features) shape.max_out_features = w.rows;
+        const std::size_t dense = k * static_cast<std::size_t>(w.rows);
+        if (dense > shape.max_dense_bytes) shape.max_dense_bytes = dense;
+        return;
+    }
     if (w.encoding != MatrixEncoding::Exl3) return;
     note_exl3_int8_decode_accum(w, shape);
     const std::size_t k = w.k_padded > w.cols ? w.k_padded : w.cols;

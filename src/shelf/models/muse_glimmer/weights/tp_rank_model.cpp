@@ -90,10 +90,13 @@ public:
     }
 
     bool uses_exl3_linear() const override {
-        if (model_.weights.lm_head.format() == quantization::WeightFormat::Exl3Mul24) return true;
+        auto is_rot = [](quantization::WeightFormat fmt) noexcept {
+            return fmt == quantization::WeightFormat::Exl3Mul24 ||
+                   fmt == quantization::WeightFormat::Srd;
+        };
+        if (is_rot(model_.weights.lm_head.format())) return true;
         for (const auto& l : model_.weights.layers) {
-            if (l.q_proj.format() == quantization::WeightFormat::Exl3Mul24 ||
-                l.mlp_down_proj.format() == quantization::WeightFormat::Exl3Mul24) {
+            if (is_rot(l.q_proj.format()) || is_rot(l.mlp_down_proj.format())) {
                 return true;
             }
         }

@@ -28,6 +28,7 @@ enum class QuantLayout : uint8_t {
     EXL3_TRELLIS_V1,
     INT8_W32_ROW_MAJOR_V1,
     INT8_W32_SCALE_FP16_PER_ROW_BLOCK32_V1,
+    SRD_V1,
 };
 
 struct QuantDescriptor {
@@ -45,6 +46,7 @@ enum class QuantSpecId : uint8_t {
     MXFP4_E8M0_G32_V1 = 2,
     FP8_PERTokenChannel_V1 = 4,
     EXL3_MUL24_INT8_V1 = 5,
+    SRD_V1 = 6,
 };
 
 enum class ComputeSpecId : uint8_t {
@@ -53,6 +55,7 @@ enum class ComputeSpecId : uint8_t {
     MXFP4_W4A8_F32_BF16 = 2,
     FP8_PERTokenChannel_W8A8_F32_BF16 = 4,
     EXL3_MUL24_INT8_W8A8_F32_BF16 = 5,
+    SRD_INT8_W8A8_F32_BF16 = 6,
 };
 
 inline constexpr ComputePolicy to_compute_policy(ComputeSpecId id) noexcept {
@@ -62,6 +65,7 @@ inline constexpr ComputePolicy to_compute_policy(ComputeSpecId id) noexcept {
         case ComputeSpecId::FP8_PERTokenChannel_W8A8_F32_BF16: return ComputePolicy::W8A8AccumF32;
         case ComputeSpecId::MXFP4_W4A8_F32_BF16: return ComputePolicy::W4A8AccumF32;
         case ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16: return ComputePolicy::Int8AccumI32;
+        case ComputeSpecId::SRD_INT8_W8A8_F32_BF16: return ComputePolicy::Int8AccumI32;
     }
     return ComputePolicy::Default;
 }
@@ -74,6 +78,7 @@ inline constexpr ComputeSpecId to_compute_spec_id(WeightFormat fmt) noexcept {
         case WeightFormat::Mxfp4G32: return ComputeSpecId::MXFP4_W4A8_F32_BF16;
         case WeightFormat::Exl3Mul24: return ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
         case WeightFormat::Int8W32: return ComputeSpecId::BF16_F32_BF16;
+        case WeightFormat::Srd: return ComputeSpecId::SRD_INT8_W8A8_F32_BF16;
     }
     return ComputeSpecId::BF16_F32_BF16;
 }
@@ -95,6 +100,8 @@ inline Result<ComputeSpecId> preferred_gemm_compute_spec(QuantSpecId quant_spec)
             return ComputeSpecId::MXFP4_W4A8_F32_BF16;
         case QuantSpecId::EXL3_MUL24_INT8_V1:
             return ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
+        case QuantSpecId::SRD_V1:
+            return ComputeSpecId::SRD_INT8_W8A8_F32_BF16;
     }
     return Status::invalid_argument("unknown quant spec id", __FILE__, __LINE__);
 }
@@ -113,6 +120,8 @@ inline bool is_gemm_compute_compatible(
             return compute_spec == ComputeSpecId::MXFP4_W4A8_F32_BF16;
         case QuantSpecId::EXL3_MUL24_INT8_V1:
             return compute_spec == ComputeSpecId::EXL3_MUL24_INT8_W8A8_F32_BF16;
+        case QuantSpecId::SRD_V1:
+            return compute_spec == ComputeSpecId::SRD_INT8_W8A8_F32_BF16;
     }
     return false;
 }

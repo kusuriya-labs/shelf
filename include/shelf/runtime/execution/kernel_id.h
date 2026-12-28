@@ -50,6 +50,7 @@ enum class KernelId : uint32_t {
     ACTIVATION_QUANTIZE_FP8_PERTOKEN,
     LINEAR_FP8_PTPC,
     LINEAR_EXL3_INT8,
+    LINEAR_SRD,
     LINEAR_INT8_W32,
     LINEAR_BF16_GROUPED,
     COUNT,
@@ -109,6 +110,7 @@ inline const char* kernel_to_name(KernelId id) noexcept {
         case KernelId::ACTIVATION_QUANTIZE_FP8_PERTOKEN: return "ACTIVATION_QUANTIZE_FP8_PERTOKEN";
         case KernelId::LINEAR_FP8_PTPC: return "LINEAR_FP8_PTPC";
         case KernelId::LINEAR_EXL3_INT8: return "LINEAR_EXL3_INT8";
+        case KernelId::LINEAR_SRD: return "LINEAR_SRD";
         default: return "UNKNOWN";
     }
 }

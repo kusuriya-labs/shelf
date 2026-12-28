@@ -6,6 +6,7 @@
 #include <shelf/quantization/manifest/runtime_resolution.h>
 #include <shelf/quantization/quant_format.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/quantization/srd/srd.h>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -376,6 +377,71 @@ struct QuantizedModelReader::Impl {
                 continue;
             }
 
+            if (tensor.encoding == QuantizedEncoding::Srd) {
+                if (tensor.logical_shape.size() != 2 || !tensor.marker) {
+                    return Status::invalid_argument(
+                        "srd quantized tensor payload is incomplete", __FILE__, __LINE__);
+                }
+                const uint64_t n = static_cast<uint64_t>(tensor.logical_shape[0]);
+                const uint64_t dense_rows = tensor.srd_dense_rows;
+                const uint64_t n_srd = n - dense_rows;
+                const uint64_t k_blocks = k / shelf::quantization::srd::kSrdBlockWeights;
+                if (n_srd > 0u) {
+                    if (!tensor.codes || !tensor.metadata1) {
+                        return Status::invalid_argument(
+                            "srd tensor missing codes or scales", __FILE__, __LINE__);
+                    }
+                    Status st = validate_ref_exact(
+                        *tensor.codes, shelf::io::SType::I32,
+                        {static_cast<std::size_t>(n_srd), static_cast<std::size_t>(k_blocks), 4u},
+                        n_srd * k_blocks * 16u);
+                    if (!st.ok()) return st;
+                    st = validate_ref_exact(
+                        *tensor.metadata1, shelf::io::SType::F16,
+                        {static_cast<std::size_t>(n_srd)}, n_srd * 2u);
+                    if (!st.ok()) return st;
+                }
+                if (dense_rows > 0u) {
+                    if (!tensor.metadata2 || !tensor.metadata3) {
+                        return Status::invalid_argument(
+                            "srd tensor missing dense rows or dense scales", __FILE__, __LINE__);
+                    }
+                    Status st = validate_ref_exact(
+                        *tensor.metadata2, shelf::io::SType::I8,
+                        {static_cast<std::size_t>(dense_rows), static_cast<std::size_t>(k)},
+                        dense_rows * k);
+                    if (!st.ok()) return st;
+                    st = validate_ref_exact(
+                        *tensor.metadata3, shelf::io::SType::F16,
+                        {static_cast<std::size_t>(dense_rows)}, dense_rows * 2u);
+                    if (!st.ok()) return st;
+                }
+                if (tensor.metadata4) {
+                    Status st = validate_ref_exact(
+                        *tensor.metadata4, shelf::io::SType::I64,
+                        {static_cast<std::size_t>(n)}, n * 8u);
+                    if (!st.ok()) return st;
+                }
+                if (tensor.suh) {
+                    Status st = validate_ref_exact(
+                        *tensor.suh, shelf::io::SType::F16,
+                        {static_cast<std::size_t>(k)}, k * 2u);
+                    if (!st.ok()) return st;
+                }
+                if (tensor.svh) {
+                    Status st = validate_ref_exact(
+                        *tensor.svh, shelf::io::SType::F16,
+                        {static_cast<std::size_t>(n)}, n * 2u);
+                    if (!st.ok()) return st;
+                }
+                Status st = validate_ref_exact(
+                    *tensor.marker, shelf::io::SType::I32,
+                    {static_cast<std::size_t>(shelf::quantization::srd::kSrdCodebookSize)},
+                    shelf::quantization::srd::kSrdCodebookSize * 4u);
+                if (!st.ok()) return st;
+                continue;
+            }
+
             const shelf::quantization::QuantFormatDesc* desc =
                 shelf::quantization::quant_format_desc(quant_format_id(tensor.encoding));
             if (desc == nullptr)
@@ -695,6 +761,10 @@ Result<QuantizedTensorView> QuantizedModelReader::resolve(const std::string& log
     view.scale_block_k = t.scale_block_k;
     view.exl3_ka = t.exl3_ka;
     view.exl3_half = t.exl3_half;
+    view.srd_dense_rows = t.srd_dense_rows;
+    view.srd_had_k = t.srd_had_k;
+    view.srd_had_n = t.srd_had_n;
+    view.srd_dmode = t.srd_dmode;
     view.row_blocks = t.row_blocks;
 
     auto fetch = [&](const std::string& physical, std::size_t& out_bytes)

@@ -102,6 +102,13 @@ struct DirectLinearOptions {
     uint32_t act_quant_max_rows = 0u;
     bool act_quant_prequantized = false;
     uint32_t output_slot = UINT32_MAX;
+    bool skip_row_perm = false;
+    const int32_t* swiglu_gate_perm = nullptr;
+    const int32_t* swiglu_up_perm = nullptr;
+    const int32_t* gdn_z_perm = nullptr;
+    const SrdRmsNormProducer* srd_rms_norm = nullptr;
+    const SrdPrequantOverride* srd_prequant = nullptr;
+    const SrdM1ResidualEpilogue* srd_m1_res_epi = nullptr;
 };
 
 Status direct_embedding(

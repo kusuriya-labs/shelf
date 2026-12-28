@@ -17,6 +17,7 @@ enum class HfQuantMethod : uint8_t {
     Fp8 = 1,
     QuarkMxfp4 = 2,
     Exl3 = 3,
+    Srd = 4,
 };
 
 struct HfQuantizedSource {

@@ -328,6 +328,9 @@ Status normalize_descriptor(
         }
         return Status::make_ok();
     }
+    if (desc.quant.encoding == QuantizedEncoding::Srd) {
+        return Status::unsupported("srd manifest v4 normalization is not supported", __FILE__, __LINE__);
+    }
     const QuantPayloadRef* codes = shelf::quantization::find_payload(desc, QuantPayloadRole::Codes);
     const QuantPayloadRef* scale = shelf::quantization::find_payload(desc, QuantPayloadRole::Scale);
     out.codes = QuantizedTensorRef{
@@ -344,7 +347,7 @@ nlohmann::json tensor_to_v4(const QuantizedTensorMetadata& t) {
     tj["logical_shape"] = t.logical_shape;
     nlohmann::json qj;
     qj["encoding"] = v4_encoding_name(enc);
-    if (enc != QuantizedEncoding::Bf16 && enc != QuantizedEncoding::Exl3) {
+    if (enc != QuantizedEncoding::Bf16 && enc != QuantizedEncoding::Exl3 && enc != QuantizedEncoding::Srd) {
         const WeightBlockShape block = WeightBlockShape{
             t.scale_block_n != 0 ? t.scale_block_n : default_weight_block(enc).n,
             t.scale_block_k != 0 ? t.scale_block_k : default_weight_block(enc).k};
@@ -477,6 +480,7 @@ const char* v4_encoding_name(QuantizedEncoding enc) {
         case QuantizedEncoding::Exl3: return "exl3_trellis";
         case QuantizedEncoding::Fp8PerChannel: return kFp8PerChannelEncodingName;
         case QuantizedEncoding::Int8W32: return kInt8W32EncodingName;
+        case QuantizedEncoding::Srd: return kSrdEncodingName;
     }
     return "unknown";
 }
@@ -488,6 +492,7 @@ Result<QuantizedEncoding> parse_v4_encoding(const std::string& name) {
     if (name == kMxfp4V4EncodingName) return QuantizedEncoding::Mxfp4;
     if (name == "exl3_trellis") return QuantizedEncoding::Exl3;
     if (name == kInt8W32EncodingName) return QuantizedEncoding::Int8W32;
+    if (name == kSrdEncodingName) return QuantizedEncoding::Srd;
     return Status::invalid_argument("unsupported quantized tensor encoding", __FILE__, __LINE__);
 }
 

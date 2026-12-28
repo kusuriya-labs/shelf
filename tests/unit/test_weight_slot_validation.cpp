@@ -222,6 +222,33 @@ int main() {
         bad.payload.block.scale_row_stride_bytes = 2u;
         rejected(bad, "int8_w32 slot with bad scale stride rejected");
     }
+    {
+        RT::WeightSlot ks{};
+        ks.rows = 128u;
+        ks.cols = 128u;
+        ks.k_padded = 128u;
+        ks.format = Quant::WeightFormat::Srd;
+        ks.compute = Quant::ComputePolicy::Int8AccumI32;
+        ks.payload.srd.codes = g_ptr;
+        ks.payload.srd.scales = g_ptr;
+        ks.payload.srd.tp_biased = g_ptr;
+        ks.payload.srd.dense_rows = 0u;
+        ks.payload.srd.had_k = 64u;
+        ks.payload.srd.had_n = 16u;
+        ks.payload.srd.dmode = 0u;
+        ok_slot(ks, "srd slot accepted");
+        RT::WeightSlot ks_nohad = ks;
+        ks_nohad.cols = 96u;
+        ks_nohad.k_padded = 96u;
+        ks_nohad.payload.srd.had_k = 1u;
+        ok_slot(ks_nohad, "srd slot with cols=96 had_k=1 accepted");
+        RT::WeightSlot bad_ks = ks;
+        bad_ks.payload.srd.tp_biased = nullptr;
+        rejected(bad_ks, "srd slot without tp_biased rejected");
+        bad_ks = ks;
+        bad_ks.payload.srd.dmode = 2u;
+        rejected(bad_ks, "srd slot with invalid dmode rejected");
+    }
 
     if (g_fail != 0) {
         std::printf("FAILED %d checks\n", g_fail);

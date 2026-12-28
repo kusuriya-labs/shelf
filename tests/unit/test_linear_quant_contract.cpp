@@ -100,6 +100,22 @@ int main() {
             check(c.activation_k_alignment == 128u, "exl3 int8: activation alignment");
         }
     }
+    {
+        auto resolved = rt::resolve_linear_quant_contract(
+            quant::WeightFormat::Srd,
+            quant::ComputePolicy::Int8AccumI32);
+        check(resolved.ok(), "srd: contract resolves");
+        if (resolved.ok()) {
+            const rt::ResolvedLinearQuantContract& c = resolved.value();
+            check(c.linear_kernel == rt::KernelId::LINEAR_SRD, "srd: linear kernel");
+            check(!c.requires_activation_quant, "srd: quantizes inside the kernel");
+            check(c.activation_k_alignment == 32u, "srd: activation alignment");
+        }
+    }
+    expect_error(
+        quant::WeightFormat::Srd,
+        quant::ComputePolicy::Bf16AccumF32,
+        "linear weight format and compute policy mismatch", "srd bf16 spec");
     expect_error(
         quant::WeightFormat::Exl3Mul24,
         quant::ComputePolicy::Bf16AccumF32,

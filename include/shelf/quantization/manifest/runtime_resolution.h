@@ -2,6 +2,7 @@
 
 #include <shelf/core/status.h>
 #include <shelf/quantization/exl3/exl3.h>
+#include <shelf/quantization/srd/srd.h>
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/quantization/quant_format.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
@@ -243,6 +244,51 @@ inline Result<shelf::quantization::ResolvedQuantSpec> resolve_quant_spec(
         return resolved;
     }
 
+    if (tensor.encoding == QuantizedEncoding::Srd) {
+        if (!tensor.marker) {
+            return Status::invalid_argument("srd quantized tensor missing codebook ref", __FILE__, __LINE__);
+        }
+        if (tensor.data) {
+            return Status::invalid_argument("srd quantized tensor must not carry data ref", __FILE__, __LINE__);
+        }
+        if (!tensor.layout.empty() && tensor.layout != kSrdLayoutName) {
+            return Status::invalid_argument("srd layout mismatch", __FILE__, __LINE__);
+        }
+        if (tensor.logical_shape.size() != 2) {
+            return Status::invalid_argument("srd tensor must be 2D matrix", __FILE__, __LINE__);
+        }
+        const uint64_t n = static_cast<uint64_t>(tensor.logical_shape[0]);
+        if (tensor.k_padded != logical_k ||
+            (logical_k % shelf::quantization::srd::kSrdBlockWeights) != 0u ||
+            (n % shelf::quantization::srd::kSrdTileN) != 0u) {
+            return Status::invalid_argument("srd tensor shape alignment invalid", __FILE__, __LINE__);
+        }
+        if (!shelf::quantization::srd::srd_valid_had_k(tensor.srd_had_k) ||
+            !shelf::quantization::srd::srd_valid_had_n(tensor.srd_had_n) ||
+            tensor.srd_dmode > 1u ||
+            (logical_k % tensor.srd_had_k) != 0u ||
+            (n % tensor.srd_had_n) != 0u ||
+            tensor.srd_dense_rows > n ||
+            (tensor.srd_dense_rows % shelf::quantization::srd::kSrdTileN) != 0u) {
+            return Status::invalid_argument("srd tensor parameters invalid", __FILE__, __LINE__);
+        }
+        const uint64_t n_srd = n - tensor.srd_dense_rows;
+        if (n_srd > 0u && (!tensor.codes || !tensor.metadata1)) {
+            return Status::invalid_argument("srd quantized tensor missing payload or scales", __FILE__, __LINE__);
+        }
+        if (tensor.srd_dense_rows > 0u && (!tensor.metadata2 || !tensor.metadata3)) {
+            return Status::invalid_argument("srd quantized tensor missing dense rows or dense scales", __FILE__, __LINE__);
+        }
+        d.group_size = shelf::quantization::srd::kSrdBlockWeights;
+        d.block_size = shelf::quantization::srd::kSrdBlockWeights;
+        d.storage_type = StorageDType::U8;
+        d.scale_type = StorageDType::FP16;
+        d.weight_layout = QuantLayout::SRD_V1;
+        d.scale_layout = QuantLayout::NONE;
+        resolved.spec_id = QuantSpecId::SRD_V1;
+        return resolved;
+    }
+
     return Status::invalid_argument("unsupported quantized tensor encoding", __FILE__, __LINE__);
 }
 
@@ -266,4 +312,4 @@ inline Status validate_quantized_manifest_contract(const QuantizedManifest& mani
     return Status::make_ok();
 }
 
-} // namespace shelf::quantization::manifest
+}

@@ -1,0 +1,1633 @@
+#include <shelf/core/memory/types.h>
+#include <shelf/kernels/optimized/linear/srd.h>
+#include <shelf/quantization/srd/srd.h>
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <vector>
+
+namespace {
+
+int failed = 0;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::printf("FAIL: %s\n", msg);
+        ++failed;
+    }
+}
+
+bool hip_ok(hipError_t err, const char* what) {
+    if (err == hipSuccess) return true;
+    std::printf("FAIL %s: %s\n", what, hipGetErrorString(err));
+    ++failed;
+    return false;
+}
+
+float bf16_to_f32(uint16_t bits) {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16u;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+uint16_t f32_to_fp16(float x) {
+    const __half h = __float2half(x);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+float fp16_to_f32(uint16_t bits) {
+    __half h;
+    std::memcpy(&h, &bits, sizeof(bits));
+    return __half2float(h);
+}
+
+void fwht_sylvester(float* x, uint32_t n) {
+    for (uint32_t step = 1u; step < n; step <<= 1u) {
+        for (uint32_t i = 0u; i < n; i += (step << 1u)) {
+            for (uint32_t j = 0u; j < step; ++j) {
+                const float a = x[i + j];
+                const float b = x[i + j + step];
+                x[i + j] = a + b;
+                x[i + j + step] = a - b;
+            }
+        }
+    }
+    const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(n));
+    for (uint32_t i = 0u; i < n; ++i) x[i] *= inv_sqrt;
+}
+
+void cpu_reference(
+    const std::vector<uint16_t>& x_bf16,
+    const std::vector<uint32_t>& raw_codes,
+    const std::vector<int8_t>& raw_dense,
+    const std::vector<uint16_t>& scales_fp16,
+    const std::vector<uint16_t>& su_fp16,
+    const std::vector<uint16_t>& sv_fp16,
+    const std::vector<int64_t>& inv_row_perm,
+    const std::vector<int32_t>& tp_biased,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t dense_rows,
+    uint32_t had_k,
+    uint32_t had_n,
+    uint32_t dmode,
+    uint32_t in_stride,
+    std::vector<float>& out_f32) {
+    using namespace shelf::quantization::srd;
+    out_f32.assign(static_cast<size_t>(M) * N, 0.0f);
+    const uint32_t k_blocks = K / 32u;
+
+    std::vector<int8_t> w_i8(static_cast<size_t>(N) * K);
+    for (uint32_t p = 0u; p < dense_rows; ++p) {
+        std::memcpy(w_i8.data() + static_cast<size_t>(p) * K,
+                    raw_dense.data() + static_cast<size_t>(p) * K, K);
+    }
+    for (uint32_t r = 0u; r < N - dense_rows; ++r) {
+        for (uint32_t kb = 0u; kb < k_blocks; ++kb) {
+            const uint32_t* w4 =
+                raw_codes.data() + (static_cast<size_t>(r) * k_blocks + kb) * 4u;
+            int8_t blk[32];
+            srd_decode_block_cpu(w4, tp_biased.data(), dmode, blk);
+            std::memcpy(w_i8.data() + static_cast<size_t>(dense_rows + r) * K + kb * 32u,
+                        blk, 32u);
+        }
+    }
+
+    std::vector<float> x_rot(K);
+    std::vector<int8_t> x_q(K);
+    std::vector<float> y_perm(N);
+
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            float v = bf16_to_f32(x_bf16[static_cast<size_t>(m) * in_stride + k]);
+            if (had_k > 1u && !su_fp16.empty()) v *= fp16_to_f32(su_fp16[k]);
+            x_rot[k] = v;
+        }
+        if (had_k > 1u) {
+            for (uint32_t b = 0u; b < K; b += had_k) {
+                fwht_sylvester(x_rot.data() + b, had_k);
+            }
+        }
+        float amax = 0.0f;
+        for (uint32_t k = 0u; k < K; ++k) amax = std::max(amax, std::fabs(x_rot[k]));
+        amax = std::max(amax, 1e-8f);
+        const float scale_a = amax / 127.0f;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float qf = std::clamp(x_rot[k] / scale_a, -127.0f, 127.0f);
+            x_q[k] = static_cast<int8_t>(std::nearbyint(qf));
+        }
+
+        for (uint32_t p = 0u; p < N; ++p) {
+            int32_t acc = 0;
+            const int8_t* wp = w_i8.data() + static_cast<size_t>(p) * K;
+            for (uint32_t k = 0u; k < K; ++k) {
+                acc += static_cast<int32_t>(x_q[k]) * static_cast<int32_t>(wp[k]);
+            }
+            y_perm[p] = static_cast<float>(acc) * scale_a * fp16_to_f32(scales_fp16[p]);
+        }
+
+        if (had_n > 1u) {
+            for (uint32_t b = 0u; b < N; b += had_n) {
+                fwht_sylvester(y_perm.data() + b, had_n);
+            }
+            if (!sv_fp16.empty()) {
+                for (uint32_t p = 0u; p < N; ++p) y_perm[p] *= fp16_to_f32(sv_fp16[p]);
+            }
+        }
+
+        for (uint32_t orig_n = 0u; orig_n < N; ++orig_n) {
+            const uint32_t src_p =
+                inv_row_perm.empty() ? orig_n : static_cast<uint32_t>(inv_row_perm[orig_n]);
+            out_f32[static_cast<size_t>(m) * N + orig_n] = y_perm[src_p];
+        }
+    }
+}
+
+void run_case(
+    const char* name,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t dense_rows,
+    uint32_t had_k,
+    uint32_t had_n,
+    uint32_t dmode,
+    bool with_perm,
+    bool out_bf16,
+    uint32_t seed,
+    bool with_wshuf = false,
+    int gemmd_mode = 0) {
+    using namespace shelf::quantization::srd;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> x_dist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> scale_dist(0.0005f, 0.003f);
+    std::uniform_int_distribution<int> sign_dist(0, 1);
+    std::uniform_int_distribution<int> i8_dist(-127, 127);
+    std::uniform_int_distribution<int> tp_dist(-64, 63);
+    std::uniform_int_distribution<uint32_t> u32_dist(0u, 0xFFFFFFFFu);
+
+    const uint32_t in_stride = K + 16u;
+    const uint32_t out_stride = N + 16u;
+    const uint32_t k_blocks = K / 32u;
+    const uint32_t n_rd = N - dense_rows;
+
+    std::vector<uint16_t> x_bf16(static_cast<size_t>(M) * in_stride, 0u);
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            x_bf16[static_cast<size_t>(m) * in_stride + k] = shelf::f32_to_bf16_rne(x_dist(rng));
+        }
+    }
+
+    std::vector<int32_t> tp_biased(kSrdCodebookSize);
+    for (uint32_t i = 0u; i < kSrdCodebookSize; ++i) {
+        uint32_t packed = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            const uint32_t v = static_cast<uint32_t>(tp_dist(rng) + 128);
+            packed |= (v & 0xFFu) << (b * 8u);
+        }
+        tp_biased[i] = static_cast<int32_t>(packed);
+    }
+
+    std::vector<uint32_t> raw_codes(static_cast<size_t>(n_rd) * k_blocks * 4u);
+    for (auto& v : raw_codes) v = u32_dist(rng);
+
+    std::vector<int8_t> raw_dense(static_cast<size_t>(dense_rows) * K);
+    for (auto& v : raw_dense) v = static_cast<int8_t>(i8_dist(rng));
+
+    std::vector<uint16_t> scales_fp16(N);
+    for (uint32_t i = 0u; i < N; ++i) scales_fp16[i] = f32_to_fp16(scale_dist(rng));
+
+    std::vector<uint16_t> su_fp16;
+    if (had_k > 1u) {
+        su_fp16.resize(K);
+        for (uint32_t k = 0u; k < K; ++k) {
+            su_fp16[k] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+        }
+    }
+
+    std::vector<uint16_t> sv_fp16;
+    if (had_n > 1u) {
+        sv_fp16.resize(N);
+        for (uint32_t n = 0u; n < N; ++n) {
+            sv_fp16[n] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+        }
+    }
+
+    std::vector<int64_t> inv_row_perm;
+    std::vector<int32_t> row_perm;
+    if (with_perm) {
+        inv_row_perm.resize(N);
+        std::iota(inv_row_perm.begin(), inv_row_perm.end(), 0);
+        std::shuffle(inv_row_perm.begin(), inv_row_perm.end(), rng);
+        row_perm.resize(N);
+        check(srd_invert_row_perm(inv_row_perm.data(), row_perm.data(), N),
+              "invert_row_perm succeeded");
+    }
+
+    std::vector<uint32_t> tiled_codes(raw_codes.size());
+    if (n_rd > 0u) {
+        srd_repack_payload_to_tiles(raw_codes.data(), tiled_codes.data(), n_rd, k_blocks);
+    }
+    std::vector<uint8_t> tiled_dense(raw_dense.size());
+    if (dense_rows > 0u) {
+        srd_repack_dense_to_tiles(raw_dense.data(), tiled_dense.data(), dense_rows, K);
+    }
+
+    std::vector<float> ref_f32;
+    cpu_reference(x_bf16, raw_codes, raw_dense, scales_fp16, su_fp16, sv_fp16, inv_row_perm,
+                  tp_biased, M, N, K, dense_rows, had_k, had_n, dmode, in_stride, ref_f32);
+
+    uint16_t* d_x = nullptr;
+    uint32_t* d_codes = nullptr;
+    uint8_t* d_dense = nullptr;
+    uint16_t* d_scales = nullptr;
+    uint16_t* d_su = nullptr;
+    uint16_t* d_sv = nullptr;
+    int32_t* d_perm = nullptr;
+    int32_t* d_tp = nullptr;
+    void* d_out = nullptr;
+    int8_t* d_xq = nullptr;
+    float* d_sa = nullptr;
+    float* d_tmp = nullptr;
+    int8_t* d_wshuf = nullptr;
+    uint32_t* d_ctl = nullptr;
+
+    const size_t out_elem = out_bf16 ? 2u : 4u;
+    const uint64_t wshuf_bytes = with_wshuf ? static_cast<uint64_t>(N) * K : 0u;
+    const uint64_t base_ctl_bytes = static_cast<uint64_t>((N + 127u) / 128u) * 3u * sizeof(uint32_t);
+    const uint64_t aligned_ctl_bytes = (base_ctl_bytes + 255ull) & ~255ull;
+    const uint64_t ctl_bytes =
+        (gemmd_mode == 2) ? (aligned_ctl_bytes + static_cast<uint64_t>(M) * N * out_elem)
+                          : ((gemmd_mode == 1) ? base_ctl_bytes : 0u);
+    bool ok = true;
+    ok = ok && hip_ok(hipMalloc(&d_x, x_bf16.size() * sizeof(uint16_t)), "malloc x");
+    if (!tiled_codes.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_codes, tiled_codes.size() * sizeof(uint32_t)), "malloc codes");
+    }
+    if (!tiled_dense.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_dense, tiled_dense.size()), "malloc dense");
+    }
+    ok = ok && hip_ok(hipMalloc(&d_scales, scales_fp16.size() * sizeof(uint16_t)), "malloc scales");
+    if (!su_fp16.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_su, su_fp16.size() * sizeof(uint16_t)), "malloc su");
+    }
+    if (!sv_fp16.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_sv, sv_fp16.size() * sizeof(uint16_t)), "malloc sv");
+    }
+    if (!row_perm.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_perm, row_perm.size() * sizeof(int32_t)), "malloc perm");
+    }
+    ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * sizeof(int32_t)), "malloc tp");
+    ok = ok && hip_ok(hipMalloc(&d_out, static_cast<size_t>(M) * out_stride * out_elem), "malloc out");
+    ok = ok && hip_ok(hipMalloc(&d_xq, static_cast<size_t>(M) * K), "malloc xq");
+    ok = ok && hip_ok(hipMalloc(&d_sa, static_cast<size_t>(M) * sizeof(float)), "malloc sa");
+    if (had_n > 16u) {
+        ok = ok && hip_ok(hipMalloc(&d_tmp, static_cast<size_t>(M) * N * sizeof(float)), "malloc tmp");
+    }
+    if (wshuf_bytes > 0u) {
+        ok = ok && hip_ok(hipMalloc(&d_wshuf, wshuf_bytes), "malloc wshuf");
+    }
+    if (ctl_bytes > 0u) {
+        ok = ok && hip_ok(hipMalloc(&d_ctl, ctl_bytes), "malloc ctl");
+        ok = ok && hip_ok(hipMemset(d_ctl, 0xA5, ctl_bytes), "poison ctl");
+    }
+
+    if (ok) {
+        ok = ok && hip_ok(hipMemcpy(d_x, x_bf16.data(), x_bf16.size() * sizeof(uint16_t),
+                                    hipMemcpyHostToDevice), "copy x");
+        if (d_codes) {
+            ok = ok && hip_ok(hipMemcpy(d_codes, tiled_codes.data(),
+                                        tiled_codes.size() * sizeof(uint32_t),
+                                        hipMemcpyHostToDevice), "copy codes");
+        }
+        if (d_dense) {
+            ok = ok && hip_ok(hipMemcpy(d_dense, tiled_dense.data(), tiled_dense.size(),
+                                        hipMemcpyHostToDevice), "copy dense");
+        }
+        ok = ok && hip_ok(hipMemcpy(d_scales, scales_fp16.data(),
+                                    scales_fp16.size() * sizeof(uint16_t),
+                                    hipMemcpyHostToDevice), "copy scales");
+        if (d_su) {
+            ok = ok && hip_ok(hipMemcpy(d_su, su_fp16.data(), su_fp16.size() * sizeof(uint16_t),
+                                        hipMemcpyHostToDevice), "copy su");
+        }
+        if (d_sv) {
+            ok = ok && hip_ok(hipMemcpy(d_sv, sv_fp16.data(), sv_fp16.size() * sizeof(uint16_t),
+                                        hipMemcpyHostToDevice), "copy sv");
+        }
+        if (d_perm) {
+            ok = ok && hip_ok(hipMemcpy(d_perm, row_perm.data(), row_perm.size() * sizeof(int32_t),
+                                        hipMemcpyHostToDevice), "copy perm");
+        }
+        ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t),
+                                    hipMemcpyHostToDevice), "copy tp");
+        ok = ok && hip_ok(hipMemset(d_out, 0, static_cast<size_t>(M) * out_stride * out_elem),
+                          "zero out");
+
+        shelf::kernel::SrdLinearParams params{};
+        params.input = d_x;
+        params.codes = d_codes;
+        params.dense_codes = d_dense;
+        params.scales = d_scales;
+        params.su = d_su;
+        params.sv = d_sv;
+        params.row_perm = d_perm;
+        params.tp_biased = d_tp;
+        params.output = d_out;
+        params.x_q_scratch = d_xq;
+        params.scale_a_scratch = d_sa;
+        params.tmp_accum_scratch = d_tmp;
+        params.wshuf_scratch = d_wshuf;
+        params.wshuf_scratch_bytes = wshuf_bytes;
+        params.gemmd_ctl_scratch = d_ctl;
+        params.gemmd_ctl_scratch_bytes = ctl_bytes;
+        params.rows = M;
+        params.out_features = N;
+        params.in_features = K;
+        params.dense_rows = dense_rows;
+        params.had_k = had_k;
+        params.had_n = had_n;
+        params.dmode = dmode;
+        params.input_row_stride = in_stride;
+        params.output_row_stride = out_stride;
+        params.output_dtype = out_bf16 ? shelf::kernel::SrdOutputDType::BF16
+                                       : shelf::kernel::SrdOutputDType::F32;
+
+        check(shelf::kernel::srd_launch_count(params) >= 1u, "launch count >= 1");
+        ok = ok && hip_ok(shelf::kernel::launch_linear_srd(params, nullptr), name);
+        ok = ok && hip_ok(hipDeviceSynchronize(), "sync");
+    }
+
+    if (ok) {
+        std::vector<float> got(static_cast<size_t>(M) * N);
+        if (out_bf16) {
+            std::vector<uint16_t> tmp(static_cast<size_t>(M) * out_stride);
+            ok = ok && hip_ok(hipMemcpy(tmp.data(), d_out, tmp.size() * sizeof(uint16_t),
+                                        hipMemcpyDeviceToHost), "d2h bf16");
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t n = 0u; n < N; ++n) {
+                    got[static_cast<size_t>(m) * N + n] =
+                        bf16_to_f32(tmp[static_cast<size_t>(m) * out_stride + n]);
+                }
+            }
+        } else {
+            std::vector<float> tmp(static_cast<size_t>(M) * out_stride);
+            ok = ok && hip_ok(hipMemcpy(tmp.data(), d_out, tmp.size() * sizeof(float),
+                                        hipMemcpyDeviceToHost), "d2h f32");
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t n = 0u; n < N; ++n) {
+                    got[static_cast<size_t>(m) * N + n] =
+                        tmp[static_cast<size_t>(m) * out_stride + n];
+                }
+            }
+        }
+
+        double max_abs = 0.0;
+        double sum_sq_err = 0.0;
+        double sum_sq_ref = 0.0;
+        for (size_t i = 0u; i < got.size(); ++i) {
+            const float ref_v = out_bf16 ? bf16_to_f32(shelf::f32_to_bf16_rne(ref_f32[i]))
+                                         : ref_f32[i];
+            const double diff = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref_v));
+            max_abs = std::max(max_abs, diff);
+            sum_sq_err += diff * diff;
+            sum_sq_ref += static_cast<double>(ref_v) * static_cast<double>(ref_v);
+        }
+        const double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
+        const double tol = out_bf16 ? 1.5e-2 : 2e-3;
+        if (rel_l2 > tol || !std::isfinite(rel_l2)) {
+            std::printf("FAIL %s: rel_l2=%.6g max_abs=%.6g (tol=%.6g)\n",
+                        name, rel_l2, max_abs, tol);
+            ++failed;
+        } else {
+            std::printf("PASS %s: rel_l2=%.3e max_abs=%.3e\n", name, rel_l2, max_abs);
+        }
+    }
+
+    if (d_x) (void)hipFree(d_x);
+    if (d_codes) (void)hipFree(d_codes);
+    if (d_dense) (void)hipFree(d_dense);
+    if (d_scales) (void)hipFree(d_scales);
+    if (d_su) (void)hipFree(d_su);
+    if (d_sv) (void)hipFree(d_sv);
+    if (d_perm) (void)hipFree(d_perm);
+    if (d_tp) (void)hipFree(d_tp);
+    if (d_out) (void)hipFree(d_out);
+    if (d_xq) (void)hipFree(d_xq);
+    if (d_sa) (void)hipFree(d_sa);
+    if (d_tmp) (void)hipFree(d_tmp);
+    if (d_wshuf) (void)hipFree(d_wshuf);
+    if (d_ctl) (void)hipFree(d_ctl);
+}
+
+void run_producer_case(
+    const char* name,
+    shelf::kernel::SrdInputMode mode,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t dense_rows,
+    bool aux_flag,
+    bool with_swiglu_perm,
+    bool out_bf16,
+    uint32_t seed,
+    bool with_m1_res_add = false) {
+    using namespace shelf::quantization::srd;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> x_dist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> scale_dist(0.0005f, 0.003f);
+    std::uniform_real_distribution<float> w_dist(0.5f, 1.5f);
+    std::uniform_int_distribution<int> sign_dist(0, 1);
+    std::uniform_int_distribution<int> i8_dist(-127, 127);
+    std::uniform_int_distribution<int> tp_dist(-64, 63);
+    std::uniform_int_distribution<uint32_t> u32_dist(0u, 0xFFFFFFFFu);
+
+    const uint32_t in_stride = K + 16u;
+    const uint32_t aux_stride = K + 24u;
+    const uint32_t out_stride = N + 16u;
+    const uint32_t k_blocks = K / 32u;
+    const uint32_t n_rd = N - dense_rows;
+    const float gdn_eps = 1e-6f;
+
+    std::vector<uint16_t> x_bf16_raw(static_cast<size_t>(M) * in_stride, 0u);
+    std::vector<float> x_f32_raw(static_cast<size_t>(M) * in_stride, 0.0f);
+    std::vector<uint16_t> aux_bf16_raw(static_cast<size_t>(M) * aux_stride, 0u);
+    std::vector<uint16_t> gdn_w_bf16(128u, 0u);
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        gdn_w_bf16[i] = shelf::f32_to_bf16_rne(w_dist(rng));
+    }
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float xv = x_dist(rng);
+            x_bf16_raw[static_cast<size_t>(m) * in_stride + k] = shelf::f32_to_bf16_rne(xv);
+            x_f32_raw[static_cast<size_t>(m) * in_stride + k] = xv;
+            aux_bf16_raw[static_cast<size_t>(m) * aux_stride + k] = shelf::f32_to_bf16_rne(x_dist(rng));
+        }
+    }
+
+    std::vector<int32_t> gate_perm;
+    std::vector<int32_t> up_perm;
+    if (with_swiglu_perm) {
+        gate_perm.resize(K);
+        up_perm.resize(K);
+        std::iota(gate_perm.begin(), gate_perm.end(), 0);
+        std::iota(up_perm.begin(), up_perm.end(), 0);
+        std::shuffle(gate_perm.begin(), gate_perm.end(), rng);
+        std::shuffle(up_perm.begin(), up_perm.end(), rng);
+    }
+
+    std::vector<uint16_t> materialized_bf16(static_cast<size_t>(M) * K, 0u);
+    std::vector<uint16_t> tmp_gate(K);
+    std::vector<uint16_t> tmp_up(K);
+    for (uint32_t m = 0u; m < M; ++m) {
+        if (mode == shelf::kernel::SrdInputMode::Swiglu) {
+            if (with_swiglu_perm) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    tmp_gate[static_cast<size_t>(gate_perm[k])] =
+                        x_bf16_raw[static_cast<size_t>(m) * in_stride + k];
+                    tmp_up[static_cast<size_t>(up_perm[k])] =
+                        aux_bf16_raw[static_cast<size_t>(m) * aux_stride + k];
+                }
+            }
+            for (uint32_t k = 0u; k < K; ++k) {
+                const float g = bf16_to_f32(
+                    with_swiglu_perm ? tmp_gate[k] : x_bf16_raw[static_cast<size_t>(m) * in_stride + k]);
+                const float u = bf16_to_f32(
+                    with_swiglu_perm ? tmp_up[k] : aux_bf16_raw[static_cast<size_t>(m) * aux_stride + k]);
+                float act = g / (1.0f + std::exp(-g));
+                if (aux_flag) act = bf16_to_f32(shelf::f32_to_bf16_rne(act));
+                materialized_bf16[static_cast<size_t>(m) * K + k] = shelf::f32_to_bf16_rne(u * act);
+            }
+        } else if (mode == shelf::kernel::SrdInputMode::AttnGate) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                const float v = x_f32_raw[static_cast<size_t>(m) * in_stride + k];
+                const float g = bf16_to_f32(aux_bf16_raw[static_cast<size_t>(m) * aux_stride + k]);
+                const float s = 1.0f / (1.0f + std::exp(-g));
+                materialized_bf16[static_cast<size_t>(m) * K + k] = shelf::f32_to_bf16_rne(v * s);
+            }
+        } else {
+            if (with_swiglu_perm) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    tmp_up[static_cast<size_t>(up_perm[k])] =
+                        aux_bf16_raw[static_cast<size_t>(m) * aux_stride + k];
+                }
+            }
+            for (uint32_t g0 = 0u; g0 < K; g0 += 128u) {
+                double sum_sq = 0.0;
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    const double v = x_f32_raw[static_cast<size_t>(m) * in_stride + g0 + j];
+                    sum_sq += v * v;
+                }
+                const float inv = 1.0f / std::sqrt(static_cast<float>(sum_sq / 128.0) + gdn_eps);
+                for (uint32_t j = 0u; j < 128u; ++j) {
+                    const float v = x_f32_raw[static_cast<size_t>(m) * in_stride + g0 + j];
+                    const float n = bf16_to_f32(shelf::f32_to_bf16_rne(v * inv)) * bf16_to_f32(gdn_w_bf16[j]);
+                    const float z = bf16_to_f32(with_swiglu_perm ? tmp_up[g0 + j]
+                                                                 : aux_bf16_raw[static_cast<size_t>(m) * aux_stride + g0 + j]);
+                    const float gv = aux_flag ? (1.0f / (1.0f + std::exp(-z))) : (z / (1.0f + std::exp(-z)));
+                    materialized_bf16[static_cast<size_t>(m) * K + g0 + j] = shelf::f32_to_bf16_rne(n * gv);
+                }
+            }
+        }
+    }
+
+    std::vector<int32_t> tp_biased(kSrdCodebookSize);
+    for (uint32_t i = 0u; i < kSrdCodebookSize; ++i) {
+        uint32_t packed = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            const uint32_t v = static_cast<uint32_t>(tp_dist(rng) + 128);
+            packed |= (v & 0xFFu) << (b * 8u);
+        }
+        tp_biased[i] = static_cast<int32_t>(packed);
+    }
+
+    std::vector<uint32_t> raw_codes(static_cast<size_t>(n_rd) * k_blocks * 4u);
+    for (auto& v : raw_codes) v = u32_dist(rng);
+    std::vector<int8_t> raw_dense(static_cast<size_t>(dense_rows) * K);
+    for (auto& v : raw_dense) v = static_cast<int8_t>(i8_dist(rng));
+    std::vector<uint16_t> scales_fp16(N);
+    for (uint32_t i = 0u; i < N; ++i) scales_fp16[i] = f32_to_fp16(scale_dist(rng));
+    std::vector<uint16_t> su_fp16(K);
+    for (uint32_t k = 0u; k < K; ++k) su_fp16[k] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+    std::vector<uint16_t> sv_fp16(N);
+    for (uint32_t n = 0u; n < N; ++n) sv_fp16[n] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+
+    std::vector<int64_t> inv_row_perm(N);
+    std::iota(inv_row_perm.begin(), inv_row_perm.end(), 0);
+    std::shuffle(inv_row_perm.begin(), inv_row_perm.end(), rng);
+    std::vector<int32_t> row_perm(N);
+    check(srd_invert_row_perm(inv_row_perm.data(), row_perm.data(), N), "invert_row_perm");
+
+    std::vector<uint32_t> tiled_codes(raw_codes.size());
+    if (n_rd > 0u) srd_repack_payload_to_tiles(raw_codes.data(), tiled_codes.data(), n_rd, k_blocks);
+    std::vector<uint8_t> tiled_dense(raw_dense.size());
+    if (dense_rows > 0u) srd_repack_dense_to_tiles(raw_dense.data(), tiled_dense.data(), dense_rows, K);
+
+    std::vector<float> ref_f32;
+    cpu_reference(materialized_bf16, raw_codes, raw_dense, scales_fp16, su_fp16, sv_fp16,
+                  inv_row_perm, tp_biased, M, N, K, dense_rows, 128u, 16u, 0u, K, ref_f32);
+    std::vector<uint16_t> res_init_bf16;
+    if (with_m1_res_add) {
+        res_init_bf16.resize(static_cast<size_t>(M) * out_stride, 0u);
+        for (uint32_t n = 0u; n < N; ++n) {
+            res_init_bf16[n] = shelf::f32_to_bf16_rne(x_dist(rng));
+            const float lin_v = bf16_to_f32(shelf::f32_to_bf16_rne(ref_f32[n]));
+            ref_f32[n] = bf16_to_f32(shelf::f32_to_bf16_rne(bf16_to_f32(res_init_bf16[n]) + lin_v));
+        }
+    }
+
+    void* d_x = nullptr;
+    uint16_t* d_aux = nullptr;
+    uint16_t* d_gdn_w = nullptr;
+    int32_t* d_gperm = nullptr;
+    int32_t* d_uperm = nullptr;
+    uint32_t* d_codes = nullptr;
+    uint8_t* d_dense = nullptr;
+    uint16_t* d_scales = nullptr;
+    uint16_t* d_su = nullptr;
+    uint16_t* d_sv = nullptr;
+    int32_t* d_perm = nullptr;
+    int32_t* d_tp = nullptr;
+    void* d_out = nullptr;
+    int8_t* d_xq = nullptr;
+    float* d_sa = nullptr;
+    int8_t* d_wshuf = nullptr;
+    uint32_t* d_ctl = nullptr;
+
+    const bool f32_in = (mode == shelf::kernel::SrdInputMode::AttnGate ||
+                         mode == shelf::kernel::SrdInputMode::GdnNormGate);
+    const size_t x_bytes = f32_in ? (x_f32_raw.size() * sizeof(float))
+                                  : (x_bf16_raw.size() * sizeof(uint16_t));
+    const size_t out_elem = out_bf16 ? 2u : 4u;
+    const uint64_t wshuf_bytes = (M >= 64u) ? (static_cast<uint64_t>(N) * K) : 0u;
+    const uint64_t base_ctl = static_cast<uint64_t>((N + 127u) / 128u) * 3u * sizeof(uint32_t);
+    const uint64_t aligned_ctl = (base_ctl + 255ull) & ~255ull;
+    const uint64_t ctl_bytes =
+        (M >= 64u) ? (aligned_ctl + static_cast<uint64_t>(M) * N * out_elem) : 0u;
+
+    bool ok = true;
+    ok = ok && hip_ok(hipMalloc(&d_x, x_bytes), "malloc x");
+    ok = ok && hip_ok(hipMalloc(&d_aux, aux_bf16_raw.size() * sizeof(uint16_t)), "malloc aux");
+    if (mode == shelf::kernel::SrdInputMode::GdnNormGate) {
+        ok = ok && hip_ok(hipMalloc(&d_gdn_w, gdn_w_bf16.size() * sizeof(uint16_t)), "malloc gdn_w");
+    }
+    if (with_swiglu_perm) {
+        ok = ok && hip_ok(hipMalloc(&d_gperm, gate_perm.size() * sizeof(int32_t)), "malloc gperm");
+        ok = ok && hip_ok(hipMalloc(&d_uperm, up_perm.size() * sizeof(int32_t)), "malloc uperm");
+    }
+    if (!tiled_codes.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_codes, tiled_codes.size() * sizeof(uint32_t)), "malloc codes");
+    }
+    if (!tiled_dense.empty()) {
+        ok = ok && hip_ok(hipMalloc(&d_dense, tiled_dense.size()), "malloc dense");
+    }
+    ok = ok && hip_ok(hipMalloc(&d_scales, scales_fp16.size() * sizeof(uint16_t)), "malloc scales");
+    ok = ok && hip_ok(hipMalloc(&d_su, su_fp16.size() * sizeof(uint16_t)), "malloc su");
+    ok = ok && hip_ok(hipMalloc(&d_sv, sv_fp16.size() * sizeof(uint16_t)), "malloc sv");
+    ok = ok && hip_ok(hipMalloc(&d_perm, row_perm.size() * sizeof(int32_t)), "malloc perm");
+    ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * sizeof(int32_t)), "malloc tp");
+    ok = ok && hip_ok(hipMalloc(&d_out, static_cast<size_t>(M) * out_stride * out_elem), "malloc out");
+    ok = ok && hip_ok(hipMalloc(&d_xq, static_cast<size_t>(M) * K), "malloc xq");
+    ok = ok && hip_ok(hipMalloc(&d_sa, static_cast<size_t>(M) * sizeof(float)), "malloc sa");
+    if (wshuf_bytes > 0u) ok = ok && hip_ok(hipMalloc(&d_wshuf, wshuf_bytes), "malloc wshuf");
+    if (ctl_bytes > 0u) {
+        ok = ok && hip_ok(hipMalloc(&d_ctl, ctl_bytes), "malloc ctl");
+        ok = ok && hip_ok(hipMemset(d_ctl, 0xA5, ctl_bytes), "poison ctl");
+    }
+
+    if (ok) {
+        ok = ok && hip_ok(hipMemcpy(d_x, f32_in ? static_cast<const void*>(x_f32_raw.data())
+                                                : static_cast<const void*>(x_bf16_raw.data()),
+                                    x_bytes, hipMemcpyHostToDevice), "copy x");
+        ok = ok && hip_ok(hipMemcpy(d_aux, aux_bf16_raw.data(),
+                                    aux_bf16_raw.size() * sizeof(uint16_t), hipMemcpyHostToDevice),
+                          "copy aux");
+        if (d_gdn_w) {
+            ok = ok && hip_ok(hipMemcpy(d_gdn_w, gdn_w_bf16.data(),
+                                        gdn_w_bf16.size() * sizeof(uint16_t), hipMemcpyHostToDevice),
+                              "copy gdn_w");
+        }
+        if (d_gperm) {
+            ok = ok && hip_ok(hipMemcpy(d_gperm, gate_perm.data(),
+                                        gate_perm.size() * sizeof(int32_t), hipMemcpyHostToDevice),
+                              "copy gperm");
+            ok = ok && hip_ok(hipMemcpy(d_uperm, up_perm.data(),
+                                        up_perm.size() * sizeof(int32_t), hipMemcpyHostToDevice),
+                              "copy uperm");
+        }
+        if (d_codes) {
+            ok = ok && hip_ok(hipMemcpy(d_codes, tiled_codes.data(),
+                                        tiled_codes.size() * sizeof(uint32_t), hipMemcpyHostToDevice),
+                              "copy codes");
+        }
+        if (d_dense) {
+            ok = ok && hip_ok(hipMemcpy(d_dense, tiled_dense.data(), tiled_dense.size(),
+                                        hipMemcpyHostToDevice), "copy dense");
+        }
+        ok = ok && hip_ok(hipMemcpy(d_scales, scales_fp16.data(),
+                                    scales_fp16.size() * sizeof(uint16_t), hipMemcpyHostToDevice),
+                          "copy scales");
+        ok = ok && hip_ok(hipMemcpy(d_su, su_fp16.data(), su_fp16.size() * sizeof(uint16_t),
+                                    hipMemcpyHostToDevice), "copy su");
+        ok = ok && hip_ok(hipMemcpy(d_sv, sv_fp16.data(), sv_fp16.size() * sizeof(uint16_t),
+                                    hipMemcpyHostToDevice), "copy sv");
+        ok = ok && hip_ok(hipMemcpy(d_perm, row_perm.data(), row_perm.size() * sizeof(int32_t),
+                                    hipMemcpyHostToDevice), "copy perm");
+        ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t),
+                                    hipMemcpyHostToDevice), "copy tp");
+        if (with_m1_res_add) {
+            ok = ok && hip_ok(hipMemcpy(d_out, res_init_bf16.data(),
+                                        res_init_bf16.size() * sizeof(uint16_t),
+                                        hipMemcpyHostToDevice), "copy res_init");
+        } else {
+            ok = ok && hip_ok(hipMemset(d_out, 0, static_cast<size_t>(M) * out_stride * out_elem),
+                              "zero out");
+        }
+
+        shelf::kernel::SrdLinearParams params{};
+        params.input = d_x;
+        params.codes = d_codes;
+        params.dense_codes = d_dense;
+        params.scales = d_scales;
+        params.su = d_su;
+        params.sv = d_sv;
+        params.row_perm = d_perm;
+        params.tp_biased = d_tp;
+        params.output = d_out;
+        params.residual_add_input = with_m1_res_add ? d_out : nullptr;
+        params.x_q_scratch = d_xq;
+        params.scale_a_scratch = d_sa;
+        params.tmp_accum_scratch = nullptr;
+        params.wshuf_scratch = d_wshuf;
+        params.wshuf_scratch_bytes = wshuf_bytes;
+        params.gemmd_ctl_scratch = d_ctl;
+        params.gemmd_ctl_scratch_bytes = ctl_bytes;
+        params.swiglu_up = d_aux;
+        params.swiglu_up_row_stride = aux_stride;
+        params.swiglu_bf16_intermediate = aux_flag;
+        params.input_mode = mode;
+        params.gdn_norm_weight = d_gdn_w;
+        params.gdn_norm_eps = gdn_eps;
+        if (mode == shelf::kernel::SrdInputMode::GdnNormGate) {
+            params.gdn_z_perm = d_uperm;
+        } else {
+            params.swiglu_gate_perm = d_gperm;
+            params.swiglu_up_perm = d_uperm;
+        }
+        params.rows = M;
+        params.out_features = N;
+        params.in_features = K;
+        params.dense_rows = dense_rows;
+        params.had_k = 128u;
+        params.had_n = 16u;
+        params.dmode = 0u;
+        params.input_row_stride = in_stride;
+        params.output_row_stride = out_stride;
+        params.output_dtype = out_bf16 ? shelf::kernel::SrdOutputDType::BF16
+                                       : shelf::kernel::SrdOutputDType::F32;
+
+        ok = ok && hip_ok(shelf::kernel::launch_linear_srd(params, nullptr), name);
+        ok = ok && hip_ok(hipDeviceSynchronize(), "sync");
+    }
+
+    if (ok) {
+        std::vector<float> got(static_cast<size_t>(M) * N);
+        if (out_bf16) {
+            std::vector<uint16_t> tmp(static_cast<size_t>(M) * out_stride);
+            ok = ok && hip_ok(hipMemcpy(tmp.data(), d_out, tmp.size() * sizeof(uint16_t),
+                                        hipMemcpyDeviceToHost), "d2h bf16");
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t n = 0u; n < N; ++n) {
+                    got[static_cast<size_t>(m) * N + n] =
+                        bf16_to_f32(tmp[static_cast<size_t>(m) * out_stride + n]);
+                }
+            }
+        } else {
+            std::vector<float> tmp(static_cast<size_t>(M) * out_stride);
+            ok = ok && hip_ok(hipMemcpy(tmp.data(), d_out, tmp.size() * sizeof(float),
+                                        hipMemcpyDeviceToHost), "d2h f32");
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t n = 0u; n < N; ++n) {
+                    got[static_cast<size_t>(m) * N + n] =
+                        tmp[static_cast<size_t>(m) * out_stride + n];
+                }
+            }
+        }
+
+        double max_abs = 0.0;
+        double sum_sq_err = 0.0;
+        double sum_sq_ref = 0.0;
+        for (size_t i = 0u; i < got.size(); ++i) {
+            const float ref_v = out_bf16 ? bf16_to_f32(shelf::f32_to_bf16_rne(ref_f32[i]))
+                                         : ref_f32[i];
+            const double diff = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref_v));
+            max_abs = std::max(max_abs, diff);
+            sum_sq_err += diff * diff;
+            sum_sq_ref += static_cast<double>(ref_v) * static_cast<double>(ref_v);
+        }
+        const double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
+        const double tol = out_bf16 ? 1.5e-2 : 2e-3;
+        if (rel_l2 > tol || !std::isfinite(rel_l2)) {
+            std::printf("FAIL %s: rel_l2=%.6g max_abs=%.6g (tol=%.6g)\n",
+                        name, rel_l2, max_abs, tol);
+            ++failed;
+        } else {
+            std::printf("PASS %s: rel_l2=%.3e max_abs=%.3e\n", name, rel_l2, max_abs);
+        }
+    }
+
+    if (d_x) (void)hipFree(d_x);
+    if (d_aux) (void)hipFree(d_aux);
+    if (d_gdn_w) (void)hipFree(d_gdn_w);
+    if (d_gperm) (void)hipFree(d_gperm);
+    if (d_uperm) (void)hipFree(d_uperm);
+    if (d_codes) (void)hipFree(d_codes);
+    if (d_dense) (void)hipFree(d_dense);
+    if (d_scales) (void)hipFree(d_scales);
+    if (d_su) (void)hipFree(d_su);
+    if (d_sv) (void)hipFree(d_sv);
+    if (d_perm) (void)hipFree(d_perm);
+    if (d_tp) (void)hipFree(d_tp);
+    if (d_out) (void)hipFree(d_out);
+    if (d_xq) (void)hipFree(d_xq);
+    if (d_sa) (void)hipFree(d_sa);
+    if (d_wshuf) (void)hipFree(d_wshuf);
+    if (d_ctl) (void)hipFree(d_ctl);
+}
+
+
+void run_rms_m1_case(
+    const char* name,
+    uint32_t N,
+    uint32_t K,
+    uint32_t dense_rows,
+    bool with_residual,
+    bool with_norm_out,
+    bool out_bf16,
+    uint32_t seed,
+    float input_scale = 1.0f) {
+    using namespace shelf::quantization::srd;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> x_dist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> scale_dist(0.0005f, 0.003f);
+    std::uniform_real_distribution<float> w_dist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> sign_dist(0, 1);
+    std::uniform_int_distribution<int> i8_dist(-127, 127);
+    std::uniform_int_distribution<int> tp_dist(-64, 63);
+    std::uniform_int_distribution<uint32_t> u32_dist(0u, 0xFFFFFFFFu);
+
+    const uint32_t k_blocks = K / 32u;
+    const uint32_t n_rd = N - dense_rows;
+    const float eps = 1e-6f;
+
+    std::vector<uint16_t> a_bf16(K), b_bf16(K), nw_bf16(K);
+    for (uint32_t k = 0u; k < K; ++k) {
+        a_bf16[k] = shelf::f32_to_bf16_rne(x_dist(rng) * input_scale);
+        b_bf16[k] = shelf::f32_to_bf16_rne(x_dist(rng) * input_scale);
+        nw_bf16[k] = shelf::f32_to_bf16_rne(w_dist(rng));
+    }
+
+    std::vector<uint16_t> ref_res(K), ref_norm(K);
+    double sum_sq = 0.0;
+    for (uint32_t k = 0u; k < K; ++k) {
+        float v = bf16_to_f32(a_bf16[k]);
+        if (with_residual) {
+            const uint16_t rv = shelf::f32_to_bf16_rne(v + bf16_to_f32(b_bf16[k]));
+            ref_res[k] = rv;
+            v = bf16_to_f32(rv);
+        }
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const float inv_rms = static_cast<float>(1.0 / std::sqrt(sum_sq / static_cast<double>(K) + static_cast<double>(eps)));
+    for (uint32_t k = 0u; k < K; ++k) {
+        const float v = bf16_to_f32(with_residual ? ref_res[k] : a_bf16[k]);
+        const float w = bf16_to_f32(nw_bf16[k]);
+        ref_norm[k] = shelf::f32_to_bf16_rne((v * inv_rms) * (1.0f + w));
+    }
+
+    std::vector<int32_t> tp_biased(kSrdCodebookSize);
+    for (uint32_t i = 0u; i < kSrdCodebookSize; ++i) {
+        uint32_t packed = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            packed |= (static_cast<uint32_t>(tp_dist(rng) + 128) & 0xFFu) << (b * 8u);
+        }
+        tp_biased[i] = static_cast<int32_t>(packed);
+    }
+    std::vector<uint32_t> raw_codes(static_cast<size_t>(n_rd) * k_blocks * 4u);
+    for (auto& v : raw_codes) v = u32_dist(rng);
+    std::vector<int8_t> raw_dense(static_cast<size_t>(dense_rows) * K);
+    for (auto& v : raw_dense) v = static_cast<int8_t>(i8_dist(rng));
+    std::vector<uint16_t> scales_fp16(N), su_fp16(K), sv_fp16(N);
+    for (uint32_t i = 0u; i < N; ++i) scales_fp16[i] = f32_to_fp16(scale_dist(rng));
+    for (uint32_t k = 0u; k < K; ++k) su_fp16[k] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+    for (uint32_t n = 0u; n < N; ++n) sv_fp16[n] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+
+    std::vector<int64_t> inv_row_perm(N);
+    std::iota(inv_row_perm.begin(), inv_row_perm.end(), 0);
+    std::shuffle(inv_row_perm.begin(), inv_row_perm.end(), rng);
+    std::vector<int32_t> row_perm(N);
+    for (uint32_t orig_n = 0u; orig_n < N; ++orig_n) {
+        row_perm[static_cast<size_t>(inv_row_perm[orig_n])] = static_cast<int32_t>(orig_n);
+    }
+
+    std::vector<float> ref_f32;
+    cpu_reference(ref_norm, raw_codes, raw_dense, scales_fp16, su_fp16, sv_fp16,
+                  inv_row_perm, tp_biased, 1u, N, K, dense_rows, 128u, 16u, 0u, K, ref_f32);
+
+    std::vector<uint32_t> tiled_codes(raw_codes.size());
+    if (n_rd > 0u) srd_repack_payload_to_tiles(raw_codes.data(), tiled_codes.data(), n_rd, k_blocks);
+    std::vector<uint8_t> tiled_dense(raw_dense.size());
+    if (dense_rows > 0u) srd_repack_dense_to_tiles(raw_dense.data(), tiled_dense.data(), dense_rows, K);
+
+    uint16_t *d_a = nullptr, *d_b = nullptr, *d_nw = nullptr, *d_res = nullptr, *d_no = nullptr;
+    uint16_t *d_scales = nullptr, *d_su = nullptr, *d_sv = nullptr;
+    int32_t *d_perm = nullptr, *d_tp = nullptr;
+    uint32_t* d_codes = nullptr;
+    int8_t* d_dense = nullptr;
+    void* d_out = nullptr;
+    const size_t out_elem = out_bf16 ? sizeof(uint16_t) : sizeof(float);
+
+    bool ok = true;
+    ok = ok && hip_ok(hipMalloc(&d_a, K * sizeof(uint16_t)), "malloc a");
+    if (with_residual) {
+        ok = ok && hip_ok(hipMalloc(&d_b, K * sizeof(uint16_t)), "malloc b");
+        ok = ok && hip_ok(hipMalloc(&d_res, K * sizeof(uint16_t)), "malloc res");
+    }
+    if (with_norm_out) ok = ok && hip_ok(hipMalloc(&d_no, K * sizeof(uint16_t)), "malloc no");
+    ok = ok && hip_ok(hipMalloc(&d_nw, K * sizeof(uint16_t)), "malloc nw");
+    if (!tiled_codes.empty()) ok = ok && hip_ok(hipMalloc(&d_codes, tiled_codes.size() * sizeof(uint32_t)), "malloc codes");
+    if (!tiled_dense.empty()) ok = ok && hip_ok(hipMalloc(&d_dense, tiled_dense.size()), "malloc dense");
+    ok = ok && hip_ok(hipMalloc(&d_scales, N * sizeof(uint16_t)), "malloc scales");
+    ok = ok && hip_ok(hipMalloc(&d_su, K * sizeof(uint16_t)), "malloc su");
+    ok = ok && hip_ok(hipMalloc(&d_sv, N * sizeof(uint16_t)), "malloc sv");
+    ok = ok && hip_ok(hipMalloc(&d_perm, N * sizeof(int32_t)), "malloc perm");
+    ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * sizeof(int32_t)), "malloc tp");
+    ok = ok && hip_ok(hipMalloc(&d_out, N * out_elem), "malloc out");
+
+    if (ok) {
+        ok = ok && hip_ok(hipMemcpy(d_a, a_bf16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp a");
+        if (with_residual) ok = ok && hip_ok(hipMemcpy(d_b, b_bf16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp b");
+        ok = ok && hip_ok(hipMemcpy(d_nw, nw_bf16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp nw");
+        if (d_codes) ok = ok && hip_ok(hipMemcpy(d_codes, tiled_codes.data(), tiled_codes.size() * sizeof(uint32_t), hipMemcpyHostToDevice), "cp codes");
+        if (d_dense) ok = ok && hip_ok(hipMemcpy(d_dense, tiled_dense.data(), tiled_dense.size(), hipMemcpyHostToDevice), "cp dense");
+        ok = ok && hip_ok(hipMemcpy(d_scales, scales_fp16.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp scales");
+        ok = ok && hip_ok(hipMemcpy(d_su, su_fp16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp su");
+        ok = ok && hip_ok(hipMemcpy(d_sv, sv_fp16.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp sv");
+        ok = ok && hip_ok(hipMemcpy(d_perm, row_perm.data(), N * sizeof(int32_t), hipMemcpyHostToDevice), "cp perm");
+        ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t), hipMemcpyHostToDevice), "cp tp");
+
+        shelf::kernel::SrdLinearParams params{};
+        params.input = d_a;
+        params.swiglu_up = d_b;
+        params.gdn_norm_weight = d_nw;
+        params.gdn_norm_eps = eps;
+        params.residual_output = d_res;
+        params.norm_output = d_no;
+        params.input_mode = shelf::kernel::SrdInputMode::RmsNorm;
+        params.codes = d_codes;
+        params.dense_codes = d_dense;
+        params.scales = d_scales;
+        params.su = d_su;
+        params.sv = d_sv;
+        params.row_perm = d_perm;
+        params.tp_biased = d_tp;
+        params.output = d_out;
+        params.rows = 1u;
+        params.out_features = N;
+        params.in_features = K;
+        params.dense_rows = dense_rows;
+        params.had_k = 128u;
+        params.had_n = 16u;
+        params.dmode = 0u;
+        params.input_row_stride = K;
+        params.swiglu_up_row_stride = K;
+        params.output_row_stride = N;
+        params.output_dtype = out_bf16 ? shelf::kernel::SrdOutputDType::BF16
+                                       : shelf::kernel::SrdOutputDType::F32;
+
+        ok = ok && hip_ok(shelf::kernel::launch_linear_srd(params, nullptr), name);
+        ok = ok && hip_ok(hipDeviceSynchronize(), "sync");
+    }
+
+    if (ok) {
+        if (with_residual) {
+            std::vector<uint16_t> got_res(K);
+            ok = ok && hip_ok(hipMemcpy(got_res.data(), d_res, K * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h res");
+            check(got_res == ref_res, "rms_m1 residual exact match");
+        }
+        if (with_norm_out) {
+            std::vector<uint16_t> got_no(K);
+            ok = ok && hip_ok(hipMemcpy(got_no.data(), d_no, K * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h norm_out");
+            double max_n = 0.0;
+            for (uint32_t k = 0u; k < K; ++k) {
+                max_n = std::max(max_n, std::fabs(static_cast<double>(bf16_to_f32(got_no[k])) -
+                                                  static_cast<double>(bf16_to_f32(ref_norm[k]))));
+            }
+            check(max_n <= 0.02, "rms_m1 norm_out match");
+        }
+        std::vector<float> got(N);
+        if (out_bf16) {
+            std::vector<uint16_t> tmp(N);
+            ok = ok && hip_ok(hipMemcpy(tmp.data(), d_out, N * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h out");
+            for (uint32_t n = 0u; n < N; ++n) got[n] = bf16_to_f32(tmp[n]);
+        } else {
+            ok = ok && hip_ok(hipMemcpy(got.data(), d_out, N * sizeof(float), hipMemcpyDeviceToHost), "d2h out");
+        }
+        double max_abs = 0.0, sum_sq_err = 0.0, sum_sq_ref = 0.0;
+        for (uint32_t n = 0u; n < N; ++n) {
+            const float ref_v = out_bf16 ? bf16_to_f32(shelf::f32_to_bf16_rne(ref_f32[n])) : ref_f32[n];
+            const double diff = std::fabs(static_cast<double>(got[n]) - static_cast<double>(ref_v));
+            max_abs = std::max(max_abs, diff);
+            sum_sq_err += diff * diff;
+            sum_sq_ref += static_cast<double>(ref_v) * static_cast<double>(ref_v);
+        }
+        const double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
+        const double tol = out_bf16 ? 1.5e-2 : 2e-3;
+        if (rel_l2 > tol || !std::isfinite(rel_l2)) {
+            std::printf("FAIL %s: rel_l2=%.6g max_abs=%.6g (tol=%.6g)\n", name, rel_l2, max_abs, tol);
+            ++failed;
+        } else {
+            std::printf("PASS %s: rel_l2=%.3e max_abs=%.3e\n", name, rel_l2, max_abs);
+        }
+    }
+
+    if (d_a) (void)hipFree(d_a);
+    if (d_b) (void)hipFree(d_b);
+    if (d_nw) (void)hipFree(d_nw);
+    if (d_res) (void)hipFree(d_res);
+    if (d_no) (void)hipFree(d_no);
+    if (d_codes) (void)hipFree(d_codes);
+    if (d_dense) (void)hipFree(d_dense);
+    if (d_scales) (void)hipFree(d_scales);
+    if (d_su) (void)hipFree(d_su);
+    if (d_sv) (void)hipFree(d_sv);
+    if (d_perm) (void)hipFree(d_perm);
+    if (d_tp) (void)hipFree(d_tp);
+    if (d_out) (void)hipFree(d_out);
+}
+
+void run_norm_multi_case(
+    const char* name,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t count,
+    bool with_residual,
+    bool with_b_perm,
+    bool with_norm_out,
+    uint32_t seed,
+    float input_scale = 1.0f) {
+    using namespace shelf::quantization::srd;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> x_dist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> scale_dist(0.0005f, 0.003f);
+    std::uniform_real_distribution<float> w_dist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> sign_dist(0, 1);
+    std::uniform_int_distribution<int> i8_dist(-127, 127);
+    std::uniform_int_distribution<int> tp_dist(-64, 63);
+    std::uniform_int_distribution<uint32_t> u32_dist(0u, 0xFFFFFFFFu);
+
+    const uint32_t a_stride = K + 16u;
+    const uint32_t b_stride = K + 24u;
+    const uint32_t res_stride = K + 8u;
+    const uint32_t no_stride = K + 16u;
+    const uint32_t out_stride = N + 16u;
+    const uint32_t dense_rows = 32u;
+    const uint32_t k_blocks = K / 32u;
+    const uint32_t n_rd = N - dense_rows;
+    const float eps = 1e-6f;
+
+    std::vector<uint16_t> a_bf16(static_cast<size_t>(M) * a_stride, 0u);
+    std::vector<uint16_t> b_bf16(static_cast<size_t>(M) * b_stride, 0u);
+    std::vector<uint16_t> nw_bf16(K, 0u);
+    for (uint32_t k = 0u; k < K; ++k) nw_bf16[k] = shelf::f32_to_bf16_rne(w_dist(rng));
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            a_bf16[static_cast<size_t>(m) * a_stride + k] = shelf::f32_to_bf16_rne(x_dist(rng) * input_scale);
+            b_bf16[static_cast<size_t>(m) * b_stride + k] = shelf::f32_to_bf16_rne(x_dist(rng) * input_scale);
+        }
+    }
+    std::vector<int32_t> b_perm;
+    if (with_b_perm) {
+        b_perm.resize(K);
+        std::iota(b_perm.begin(), b_perm.end(), 0);
+        std::shuffle(b_perm.begin(), b_perm.end(), rng);
+    }
+
+    std::vector<uint16_t> ref_res(static_cast<size_t>(M) * K, 0u);
+    std::vector<uint16_t> ref_norm(static_cast<size_t>(M) * K, 0u);
+    std::vector<uint16_t> b_perm_row(K);
+    for (uint32_t m = 0u; m < M; ++m) {
+        if (with_residual && with_b_perm) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                b_perm_row[static_cast<size_t>(b_perm[k])] = b_bf16[static_cast<size_t>(m) * b_stride + k];
+            }
+        }
+        double sum_sq = 0.0;
+        for (uint32_t k = 0u; k < K; ++k) {
+            float v = bf16_to_f32(a_bf16[static_cast<size_t>(m) * a_stride + k]);
+            if (with_residual) {
+                const float bv = bf16_to_f32(with_b_perm ? b_perm_row[k] : b_bf16[static_cast<size_t>(m) * b_stride + k]);
+                const uint16_t rv = shelf::f32_to_bf16_rne(v + bv);
+                ref_res[static_cast<size_t>(m) * K + k] = rv;
+                v = bf16_to_f32(rv);
+            }
+            sum_sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float inv = static_cast<float>(1.0 / std::sqrt(sum_sq / static_cast<double>(K) + static_cast<double>(eps)));
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float v = bf16_to_f32(with_residual ? ref_res[static_cast<size_t>(m) * K + k]
+                                                      : a_bf16[static_cast<size_t>(m) * a_stride + k]);
+            ref_norm[static_cast<size_t>(m) * K + k] =
+                shelf::f32_to_bf16_rne((v * inv) * (1.0f + bf16_to_f32(nw_bf16[k])));
+        }
+    }
+
+    std::vector<int32_t> tp_biased(kSrdCodebookSize);
+    for (uint32_t i = 0u; i < kSrdCodebookSize; ++i) {
+        uint32_t packed = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            packed |= (static_cast<uint32_t>(tp_dist(rng) + 128) & 0xFFu) << (b * 8u);
+        }
+        tp_biased[i] = static_cast<int32_t>(packed);
+    }
+
+    std::vector<uint32_t> raw_codes(static_cast<size_t>(n_rd) * k_blocks * 4u);
+    for (auto& v : raw_codes) v = u32_dist(rng);
+    std::vector<int8_t> raw_dense(static_cast<size_t>(dense_rows) * K);
+    for (auto& v : raw_dense) v = static_cast<int8_t>(i8_dist(rng));
+    std::vector<uint16_t> scales_fp16(N), sv_fp16(N);
+    for (uint32_t i = 0u; i < N; ++i) scales_fp16[i] = f32_to_fp16(scale_dist(rng));
+    for (uint32_t n = 0u; n < N; ++n) sv_fp16[n] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+    std::vector<int64_t> inv_row_perm(N);
+    std::iota(inv_row_perm.begin(), inv_row_perm.end(), 0);
+    std::shuffle(inv_row_perm.begin(), inv_row_perm.end(), rng);
+    std::vector<int32_t> row_perm(N);
+    for (uint32_t orig_n = 0u; orig_n < N; ++orig_n) {
+        row_perm[static_cast<size_t>(inv_row_perm[orig_n])] = static_cast<int32_t>(orig_n);
+    }
+    std::vector<uint32_t> tiled_codes(raw_codes.size());
+    if (n_rd > 0u) srd_repack_payload_to_tiles(raw_codes.data(), tiled_codes.data(), n_rd, k_blocks);
+    std::vector<uint8_t> tiled_dense(raw_dense.size());
+    if (dense_rows > 0u) srd_repack_dense_to_tiles(raw_dense.data(), tiled_dense.data(), dense_rows, K);
+
+    std::vector<uint16_t> su_planes[3];
+    std::vector<float> ref_planes[3];
+    for (uint32_t p = 0u; p < count; ++p) {
+        su_planes[p].resize(K);
+        for (uint32_t k = 0u; k < K; ++k) su_planes[p][k] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+        cpu_reference(ref_norm, raw_codes, raw_dense, scales_fp16, su_planes[p], sv_fp16,
+                      inv_row_perm, tp_biased, M, N, K, dense_rows, 128u, 16u, 0u, K, ref_planes[p]);
+    }
+
+    uint16_t *d_a = nullptr, *d_b = nullptr, *d_nw = nullptr, *d_res = nullptr, *d_no = nullptr;
+    int32_t* d_bperm = nullptr;
+    uint16_t *d_su[3] = {nullptr, nullptr, nullptr};
+    int8_t* d_xq[3] = {nullptr, nullptr, nullptr};
+    float* d_sa[3] = {nullptr, nullptr, nullptr};
+    uint16_t* d_out[3] = {nullptr, nullptr, nullptr};
+    uint32_t* d_codes = nullptr;
+    int8_t *d_dense = nullptr, *d_wshuf = nullptr;
+    uint16_t *d_scales = nullptr, *d_sv = nullptr;
+    int32_t *d_perm = nullptr, *d_tp = nullptr;
+    uint8_t* d_accum = nullptr;
+
+    const uint64_t ctl_stride = ((static_cast<uint64_t>(N / 128u) * 3ull * 4ull) + 255ull) & ~255ull;
+    const uint64_t total_ctl = static_cast<uint64_t>(count) * ctl_stride;
+    const uint64_t accum_bytes = total_ctl + static_cast<uint64_t>(M) * N * sizeof(uint16_t) + 4096ull;
+    const uint64_t wshuf_bytes = static_cast<uint64_t>(N) * K;
+
+    bool ok = true;
+    ok = ok && hip_ok(hipMalloc(&d_a, a_bf16.size() * sizeof(uint16_t)), "malloc a");
+    if (with_residual) {
+        ok = ok && hip_ok(hipMalloc(&d_b, b_bf16.size() * sizeof(uint16_t)), "malloc b");
+        ok = ok && hip_ok(hipMalloc(&d_res, static_cast<size_t>(M) * res_stride * sizeof(uint16_t)), "malloc res");
+    }
+    if (with_b_perm) ok = ok && hip_ok(hipMalloc(&d_bperm, K * sizeof(int32_t)), "malloc bperm");
+    if (with_norm_out) ok = ok && hip_ok(hipMalloc(&d_no, static_cast<size_t>(M) * no_stride * sizeof(uint16_t)), "malloc no");
+    ok = ok && hip_ok(hipMalloc(&d_nw, K * sizeof(uint16_t)), "malloc nw");
+    ok = ok && hip_ok(hipMalloc(&d_codes, tiled_codes.size() * sizeof(uint32_t)), "malloc codes");
+    ok = ok && hip_ok(hipMalloc(&d_dense, tiled_dense.size()), "malloc dense");
+    ok = ok && hip_ok(hipMalloc(&d_scales, N * sizeof(uint16_t)), "malloc scales");
+    ok = ok && hip_ok(hipMalloc(&d_sv, N * sizeof(uint16_t)), "malloc sv");
+    ok = ok && hip_ok(hipMalloc(&d_perm, N * sizeof(int32_t)), "malloc perm");
+    ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * sizeof(int32_t)), "malloc tp");
+    ok = ok && hip_ok(hipMalloc(&d_wshuf, wshuf_bytes), "malloc wshuf");
+    ok = ok && hip_ok(hipMalloc(&d_accum, accum_bytes), "malloc accum");
+    ok = ok && hip_ok(hipMemset(d_accum, 0xA5, accum_bytes), "poison accum");
+    for (uint32_t p = 0u; p < count; ++p) {
+        ok = ok && hip_ok(hipMalloc(&d_su[p], K * sizeof(uint16_t)), "malloc su");
+        ok = ok && hip_ok(hipMalloc(&d_xq[p], static_cast<size_t>(M) * K), "malloc xq");
+        ok = ok && hip_ok(hipMalloc(&d_sa[p], static_cast<size_t>(M) * sizeof(float)), "malloc sa");
+        ok = ok && hip_ok(hipMalloc(&d_out[p], static_cast<size_t>(M) * out_stride * sizeof(uint16_t)), "malloc out");
+    }
+
+    if (ok) {
+        ok = ok && hip_ok(hipMemcpy(d_a, a_bf16.data(), a_bf16.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "cp a");
+        if (with_residual) ok = ok && hip_ok(hipMemcpy(d_b, b_bf16.data(), b_bf16.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "cp b");
+        if (with_b_perm) ok = ok && hip_ok(hipMemcpy(d_bperm, b_perm.data(), K * sizeof(int32_t), hipMemcpyHostToDevice), "cp bperm");
+        ok = ok && hip_ok(hipMemcpy(d_nw, nw_bf16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp nw");
+        ok = ok && hip_ok(hipMemcpy(d_codes, tiled_codes.data(), tiled_codes.size() * sizeof(uint32_t), hipMemcpyHostToDevice), "cp codes");
+        ok = ok && hip_ok(hipMemcpy(d_dense, tiled_dense.data(), tiled_dense.size(), hipMemcpyHostToDevice), "cp dense");
+        ok = ok && hip_ok(hipMemcpy(d_scales, scales_fp16.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp scales");
+        ok = ok && hip_ok(hipMemcpy(d_sv, sv_fp16.data(), N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp sv");
+        ok = ok && hip_ok(hipMemcpy(d_perm, row_perm.data(), N * sizeof(int32_t), hipMemcpyHostToDevice), "cp perm");
+        ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t), hipMemcpyHostToDevice), "cp tp");
+        for (uint32_t p = 0u; p < count; ++p) {
+            ok = ok && hip_ok(hipMemcpy(d_su[p], su_planes[p].data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp su");
+        }
+
+        shelf::kernel::SrdMultiNormParams mp{};
+        mp.input_a = d_a;
+        mp.input_b = d_b;
+        mp.b_row_perm = d_bperm;
+        mp.residual_output = d_res;
+        mp.norm_weight = d_nw;
+        mp.norm_output = d_no;
+        mp.eps = eps;
+        mp.a_row_stride = a_stride;
+        mp.b_row_stride = b_stride;
+        mp.residual_row_stride = res_stride;
+        mp.norm_out_row_stride = no_stride;
+        mp.rows = M;
+        mp.features = K;
+        mp.plane_count = count;
+        mp.reset_ctl = reinterpret_cast<uint32_t*>(d_accum);
+        mp.reset_ctl_words = static_cast<uint32_t>(total_ctl / sizeof(uint32_t));
+        for (uint32_t p = 0u; p < count; ++p) {
+            mp.planes[p] = {d_su[p], 128u, d_xq[p], d_sa[p]};
+        }
+        ok = ok && hip_ok(shelf::kernel::launch_srd_norm_rotate_quant_multi(mp, nullptr), name);
+
+        for (uint32_t p = 0u; p < count && ok; ++p) {
+            shelf::kernel::SrdLinearParams lp{};
+            lp.input = d_a;
+            lp.codes = d_codes;
+            lp.dense_codes = d_dense;
+            lp.scales = d_scales;
+            lp.su = d_su[p];
+            lp.sv = d_sv;
+            lp.row_perm = d_perm;
+            lp.tp_biased = d_tp;
+            lp.output = d_out[p];
+            lp.x_q_scratch = d_xq[p];
+            lp.scale_a_scratch = d_sa[p];
+            lp.wshuf_scratch = d_wshuf;
+            lp.wshuf_scratch_bytes = wshuf_bytes;
+            const uint64_t off = static_cast<uint64_t>(p) * ctl_stride;
+            lp.gemmd_ctl_scratch = reinterpret_cast<uint32_t*>(d_accum + off);
+            lp.gemmd_ctl_scratch_bytes = accum_bytes - off;
+            lp.gemmd_ctl_reserved_bytes = static_cast<uint64_t>(count - p) * ctl_stride;
+            lp.skip_input_quant = true;
+            lp.rows = M;
+            lp.out_features = N;
+            lp.in_features = K;
+            lp.dense_rows = dense_rows;
+            lp.had_k = 128u;
+            lp.had_n = 16u;
+            lp.dmode = 0u;
+            lp.input_row_stride = a_stride;
+            lp.output_row_stride = out_stride;
+            lp.output_dtype = shelf::kernel::SrdOutputDType::BF16;
+            ok = ok && hip_ok(shelf::kernel::launch_linear_srd(lp, nullptr), name);
+        }
+        ok = ok && hip_ok(hipDeviceSynchronize(), "sync");
+    }
+
+    if (ok) {
+        if (with_residual) {
+            std::vector<uint16_t> got_res(static_cast<size_t>(M) * res_stride);
+            ok = ok && hip_ok(hipMemcpy(got_res.data(), d_res, got_res.size() * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h res");
+            bool res_eq = true;
+            for (uint32_t m = 0u; m < M && res_eq; ++m) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    if (got_res[static_cast<size_t>(m) * res_stride + k] != ref_res[static_cast<size_t>(m) * K + k]) {
+                        res_eq = false;
+                        break;
+                    }
+                }
+            }
+            check(res_eq, "norm_multi residual exact match");
+        }
+        double worst_rel = 0.0, worst_abs = 0.0;
+        for (uint32_t p = 0u; p < count; ++p) {
+            std::vector<uint16_t> tmp(static_cast<size_t>(M) * out_stride);
+            ok = ok && hip_ok(hipMemcpy(tmp.data(), d_out[p], tmp.size() * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h out");
+            double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+            for (uint32_t m = 0u; m < M; ++m) {
+                for (uint32_t n = 0u; n < N; ++n) {
+                    const float got_v = bf16_to_f32(tmp[static_cast<size_t>(m) * out_stride + n]);
+                    const float ref_v = bf16_to_f32(shelf::f32_to_bf16_rne(ref_planes[p][static_cast<size_t>(m) * N + n]));
+                    const double diff = std::fabs(static_cast<double>(got_v) - static_cast<double>(ref_v));
+                    worst_abs = std::max(worst_abs, diff);
+                    sum_sq_err += diff * diff;
+                    sum_sq_ref += static_cast<double>(ref_v) * static_cast<double>(ref_v);
+                }
+            }
+            const double rel_l2 = std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12));
+            worst_rel = std::max(worst_rel, rel_l2);
+        }
+        if (worst_rel > 1.5e-2 || !std::isfinite(worst_rel)) {
+            std::printf("FAIL %s: rel_l2=%.6g max_abs=%.6g\n", name, worst_rel, worst_abs);
+            ++failed;
+        } else {
+            std::printf("PASS %s: rel_l2=%.3e max_abs=%.3e\n", name, worst_rel, worst_abs);
+        }
+    }
+
+    if (d_a) (void)hipFree(d_a);
+    if (d_b) (void)hipFree(d_b);
+    if (d_bperm) (void)hipFree(d_bperm);
+    if (d_nw) (void)hipFree(d_nw);
+    if (d_res) (void)hipFree(d_res);
+    if (d_no) (void)hipFree(d_no);
+    if (d_codes) (void)hipFree(d_codes);
+    if (d_dense) (void)hipFree(d_dense);
+    if (d_scales) (void)hipFree(d_scales);
+    if (d_sv) (void)hipFree(d_sv);
+    if (d_perm) (void)hipFree(d_perm);
+    if (d_tp) (void)hipFree(d_tp);
+    if (d_wshuf) (void)hipFree(d_wshuf);
+    if (d_accum) (void)hipFree(d_accum);
+    for (uint32_t p = 0u; p < count; ++p) {
+        if (d_su[p]) (void)hipFree(d_su[p]);
+        if (d_xq[p]) (void)hipFree(d_xq[p]);
+        if (d_sa[p]) (void)hipFree(d_sa[p]);
+        if (d_out[p]) (void)hipFree(d_out[p]);
+    }
+}
+
+void run_rms_m1_multi_case(
+    const char* name,
+    uint32_t count,
+    const uint32_t Ns[3],
+    uint32_t K,
+    uint32_t dmode,
+    bool with_residual,
+    bool with_norm_out,
+    bool out_bf16,
+    uint32_t seed,
+    float input_scale = 1.0f) {
+    using namespace shelf::quantization::srd;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> x_dist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> scale_dist(0.0005f, 0.003f);
+    std::uniform_real_distribution<float> w_dist(-0.5f, 0.5f);
+    std::uniform_int_distribution<int> sign_dist(0, 1);
+    std::uniform_int_distribution<int> i8_dist(-127, 127);
+    std::uniform_int_distribution<int> tp_dist(-64, 63);
+    std::uniform_int_distribution<uint32_t> u32_dist(0u, 0xFFFFFFFFu);
+
+    const uint32_t k_blocks = K / 32u;
+    const float eps = 1e-6f;
+
+    std::vector<uint16_t> a_bf16(K), b_bf16(K), nw_bf16(K);
+    for (uint32_t k = 0u; k < K; ++k) {
+        a_bf16[k] = shelf::f32_to_bf16_rne(x_dist(rng) * input_scale);
+        b_bf16[k] = shelf::f32_to_bf16_rne(x_dist(rng) * input_scale);
+        nw_bf16[k] = shelf::f32_to_bf16_rne(w_dist(rng));
+    }
+
+    std::vector<uint16_t> ref_res(K), ref_norm(K);
+    double sum_sq = 0.0;
+    for (uint32_t k = 0u; k < K; ++k) {
+        float v = bf16_to_f32(a_bf16[k]);
+        if (with_residual) {
+            const uint16_t rv = shelf::f32_to_bf16_rne(v + bf16_to_f32(b_bf16[k]));
+            ref_res[k] = rv;
+            v = bf16_to_f32(rv);
+        }
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+    }
+    const float inv_rms = static_cast<float>(
+        1.0 / std::sqrt(sum_sq / static_cast<double>(K) + static_cast<double>(eps)));
+    for (uint32_t k = 0u; k < K; ++k) {
+        const float v = bf16_to_f32(with_residual ? ref_res[k] : a_bf16[k]);
+        ref_norm[k] = shelf::f32_to_bf16_rne((v * inv_rms) * (1.0f + bf16_to_f32(nw_bf16[k])));
+    }
+
+    std::vector<int32_t> tp_biased(kSrdCodebookSize);
+    for (uint32_t i = 0u; i < kSrdCodebookSize; ++i) {
+        uint32_t packed = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            packed |= (static_cast<uint32_t>(tp_dist(rng) + 128) & 0xFFu) << (b * 8u);
+        }
+        tp_biased[i] = static_cast<int32_t>(packed);
+    }
+
+    struct ProjData {
+        uint32_t N = 0u;
+        uint32_t dense_rows = 0u;
+        std::vector<uint32_t> tiled_codes;
+        std::vector<uint8_t> tiled_dense;
+        std::vector<uint16_t> scales, su, sv;
+        std::vector<int32_t> perm;
+        std::vector<float> ref_f32;
+        uint32_t* d_codes = nullptr;
+        int8_t* d_dense = nullptr;
+        uint16_t *d_scales = nullptr, *d_su = nullptr, *d_sv = nullptr;
+        int32_t* d_perm = nullptr;
+        void* d_out = nullptr;
+    };
+    ProjData pd[3]{};
+    const size_t out_elem = out_bf16 ? sizeof(uint16_t) : sizeof(float);
+
+    for (uint32_t p = 0u; p < count; ++p) {
+        pd[p].N = Ns[p];
+        pd[p].dense_rows = (Ns[p] >= 64u) ? 32u : 0u;
+        const uint32_t n_rd = pd[p].N - pd[p].dense_rows;
+        std::vector<uint32_t> raw_codes(static_cast<size_t>(n_rd) * k_blocks * 4u);
+        for (auto& v : raw_codes) v = u32_dist(rng);
+        std::vector<int8_t> raw_dense(static_cast<size_t>(pd[p].dense_rows) * K);
+        for (auto& v : raw_dense) v = static_cast<int8_t>(i8_dist(rng));
+        pd[p].scales.resize(pd[p].N);
+        pd[p].su.resize(K);
+        pd[p].sv.resize(pd[p].N);
+        for (uint32_t i = 0u; i < pd[p].N; ++i) pd[p].scales[i] = f32_to_fp16(scale_dist(rng));
+        for (uint32_t k = 0u; k < K; ++k) pd[p].su[k] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+        for (uint32_t n = 0u; n < pd[p].N; ++n) pd[p].sv[n] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+        std::vector<int64_t> inv_perm(pd[p].N);
+        std::iota(inv_perm.begin(), inv_perm.end(), 0);
+        std::shuffle(inv_perm.begin(), inv_perm.end(), rng);
+        pd[p].perm.resize(pd[p].N);
+        for (uint32_t orig_n = 0u; orig_n < pd[p].N; ++orig_n) {
+            pd[p].perm[static_cast<size_t>(inv_perm[orig_n])] = static_cast<int32_t>(orig_n);
+        }
+        cpu_reference(ref_norm, raw_codes, raw_dense, pd[p].scales, pd[p].su, pd[p].sv,
+                      inv_perm, tp_biased, 1u, pd[p].N, K, pd[p].dense_rows, 128u, 16u, dmode, K,
+                      pd[p].ref_f32);
+        pd[p].tiled_codes.resize(raw_codes.size());
+        if (n_rd > 0u) srd_repack_payload_to_tiles(raw_codes.data(), pd[p].tiled_codes.data(), n_rd, k_blocks);
+        pd[p].tiled_dense.resize(raw_dense.size());
+        if (pd[p].dense_rows > 0u) srd_repack_dense_to_tiles(raw_dense.data(), pd[p].tiled_dense.data(), pd[p].dense_rows, K);
+    }
+
+    uint16_t *d_a = nullptr, *d_b = nullptr, *d_nw = nullptr, *d_res = nullptr, *d_no = nullptr;
+    int32_t* d_tp = nullptr;
+    bool ok = true;
+    ok = ok && hip_ok(hipMalloc(&d_a, K * sizeof(uint16_t)), "malloc a");
+    if (with_residual) {
+        ok = ok && hip_ok(hipMalloc(&d_b, K * sizeof(uint16_t)), "malloc b");
+        ok = ok && hip_ok(hipMalloc(&d_res, K * sizeof(uint16_t)), "malloc res");
+    }
+    if (with_norm_out) ok = ok && hip_ok(hipMalloc(&d_no, K * sizeof(uint16_t)), "malloc no");
+    ok = ok && hip_ok(hipMalloc(&d_nw, K * sizeof(uint16_t)), "malloc nw");
+    ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * sizeof(int32_t)), "malloc tp");
+    for (uint32_t p = 0u; p < count; ++p) {
+        if (!pd[p].tiled_codes.empty())
+            ok = ok && hip_ok(hipMalloc(&pd[p].d_codes, pd[p].tiled_codes.size() * sizeof(uint32_t)), "malloc codes");
+        if (!pd[p].tiled_dense.empty())
+            ok = ok && hip_ok(hipMalloc(&pd[p].d_dense, pd[p].tiled_dense.size()), "malloc dense");
+        ok = ok && hip_ok(hipMalloc(&pd[p].d_scales, pd[p].N * sizeof(uint16_t)), "malloc scales");
+        ok = ok && hip_ok(hipMalloc(&pd[p].d_su, K * sizeof(uint16_t)), "malloc su");
+        ok = ok && hip_ok(hipMalloc(&pd[p].d_sv, pd[p].N * sizeof(uint16_t)), "malloc sv");
+        ok = ok && hip_ok(hipMalloc(&pd[p].d_perm, pd[p].N * sizeof(int32_t)), "malloc perm");
+        ok = ok && hip_ok(hipMalloc(&pd[p].d_out, pd[p].N * out_elem), "malloc out");
+    }
+
+    if (ok) {
+        ok = ok && hip_ok(hipMemcpy(d_a, a_bf16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp a");
+        if (with_residual) ok = ok && hip_ok(hipMemcpy(d_b, b_bf16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp b");
+        ok = ok && hip_ok(hipMemcpy(d_nw, nw_bf16.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp nw");
+        ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t), hipMemcpyHostToDevice), "cp tp");
+        shelf::kernel::SrdM1MultiParams mp{};
+        mp.input_a = d_a;
+        mp.input_b = d_b;
+        mp.residual_output = d_res;
+        mp.norm_weight = d_nw;
+        mp.norm_output = d_no;
+        mp.eps = eps;
+        mp.tp_biased = d_tp;
+        mp.in_features = K;
+        mp.dmode = dmode;
+        mp.proj_count = count;
+        for (uint32_t p = 0u; p < count; ++p) {
+            if (pd[p].d_codes)
+                ok = ok && hip_ok(hipMemcpy(pd[p].d_codes, pd[p].tiled_codes.data(), pd[p].tiled_codes.size() * sizeof(uint32_t), hipMemcpyHostToDevice), "cp codes");
+            if (pd[p].d_dense)
+                ok = ok && hip_ok(hipMemcpy(pd[p].d_dense, pd[p].tiled_dense.data(), pd[p].tiled_dense.size(), hipMemcpyHostToDevice), "cp dense");
+            ok = ok && hip_ok(hipMemcpy(pd[p].d_scales, pd[p].scales.data(), pd[p].N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp scales");
+            ok = ok && hip_ok(hipMemcpy(pd[p].d_su, pd[p].su.data(), K * sizeof(uint16_t), hipMemcpyHostToDevice), "cp su");
+            ok = ok && hip_ok(hipMemcpy(pd[p].d_sv, pd[p].sv.data(), pd[p].N * sizeof(uint16_t), hipMemcpyHostToDevice), "cp sv");
+            ok = ok && hip_ok(hipMemcpy(pd[p].d_perm, pd[p].perm.data(), pd[p].N * sizeof(int32_t), hipMemcpyHostToDevice), "cp perm");
+            mp.projs[p].codes = pd[p].d_codes;
+            mp.projs[p].dense_codes = pd[p].d_dense;
+            mp.projs[p].scales = pd[p].d_scales;
+            mp.projs[p].su = pd[p].d_su;
+            mp.projs[p].sv = pd[p].d_sv;
+            mp.projs[p].row_perm = pd[p].d_perm;
+            mp.projs[p].output = pd[p].d_out;
+            mp.projs[p].out_features = pd[p].N;
+            mp.projs[p].dense_rows = pd[p].dense_rows;
+            mp.projs[p].had_k = 128u;
+            mp.projs[p].had_n = 16u;
+            mp.projs[p].output_dtype = out_bf16 ? shelf::kernel::SrdOutputDType::BF16
+                                                : shelf::kernel::SrdOutputDType::F32;
+        }
+        ok = ok && hip_ok(shelf::kernel::launch_srd_norm_decode_m1_multi(mp, nullptr), name);
+        ok = ok && hip_ok(hipDeviceSynchronize(), "sync");
+    }
+
+    if (ok) {
+        if (with_residual) {
+            std::vector<uint16_t> got_res(K);
+            ok = ok && hip_ok(hipMemcpy(got_res.data(), d_res, K * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h res");
+            check(got_res == ref_res, "rms_m1_multi residual exact match");
+        }
+        if (with_norm_out) {
+            std::vector<uint16_t> got_no(K);
+            ok = ok && hip_ok(hipMemcpy(got_no.data(), d_no, K * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h norm_out");
+            double max_n = 0.0;
+            for (uint32_t k = 0u; k < K; ++k) {
+                max_n = std::max(max_n, std::fabs(static_cast<double>(bf16_to_f32(got_no[k])) -
+                                                  static_cast<double>(bf16_to_f32(ref_norm[k]))));
+            }
+            check(max_n <= 0.02, "rms_m1_multi norm_out match");
+        }
+        double worst_rel = 0.0, worst_abs = 0.0;
+        for (uint32_t p = 0u; p < count; ++p) {
+            std::vector<float> got(pd[p].N);
+            if (out_bf16) {
+                std::vector<uint16_t> tmp(pd[p].N);
+                ok = ok && hip_ok(hipMemcpy(tmp.data(), pd[p].d_out, pd[p].N * sizeof(uint16_t), hipMemcpyDeviceToHost), "d2h out");
+                for (uint32_t n = 0u; n < pd[p].N; ++n) got[n] = bf16_to_f32(tmp[n]);
+            } else {
+                ok = ok && hip_ok(hipMemcpy(got.data(), pd[p].d_out, pd[p].N * sizeof(float), hipMemcpyDeviceToHost), "d2h out");
+            }
+            double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+            for (uint32_t n = 0u; n < pd[p].N; ++n) {
+                const float ref_v = out_bf16 ? bf16_to_f32(shelf::f32_to_bf16_rne(pd[p].ref_f32[n])) : pd[p].ref_f32[n];
+                const double diff = std::fabs(static_cast<double>(got[n]) - static_cast<double>(ref_v));
+                worst_abs = std::max(worst_abs, diff);
+                sum_sq_err += diff * diff;
+                sum_sq_ref += static_cast<double>(ref_v) * static_cast<double>(ref_v);
+            }
+            worst_rel = std::max(worst_rel, std::sqrt(sum_sq_err / std::max(sum_sq_ref, 1e-12)));
+        }
+        const double tol = out_bf16 ? 1.5e-2 : 2e-3;
+        if (worst_rel > tol || !std::isfinite(worst_rel)) {
+            std::printf("FAIL %s: rel_l2=%.6g max_abs=%.6g (tol=%.6g)\n", name, worst_rel, worst_abs, tol);
+            ++failed;
+        } else {
+            std::printf("PASS %s: rel_l2=%.3e max_abs=%.3e\n", name, worst_rel, worst_abs);
+        }
+    }
+
+    if (d_a) (void)hipFree(d_a);
+    if (d_b) (void)hipFree(d_b);
+    if (d_nw) (void)hipFree(d_nw);
+    if (d_res) (void)hipFree(d_res);
+    if (d_no) (void)hipFree(d_no);
+    if (d_tp) (void)hipFree(d_tp);
+    for (uint32_t p = 0u; p < count; ++p) {
+        if (pd[p].d_codes) (void)hipFree(pd[p].d_codes);
+        if (pd[p].d_dense) (void)hipFree(pd[p].d_dense);
+        if (pd[p].d_scales) (void)hipFree(pd[p].d_scales);
+        if (pd[p].d_su) (void)hipFree(pd[p].d_su);
+        if (pd[p].d_sv) (void)hipFree(pd[p].d_sv);
+        if (pd[p].d_perm) (void)hipFree(pd[p].d_perm);
+        if (pd[p].d_out) (void)hipFree(pd[p].d_out);
+    }
+}
+
+}
+
+int main() {
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
+        std::printf("SKIP: no HIP device\n");
+        return 77;
+    }
+
+    run_case("decode_m1_dmode0_f32", 1, 128, 256, 32, 128, 16, 0, true, false, 101);
+    run_case("decode_m1_dmode1_bf16", 1, 512, 512, 64, 128, 16, 1, true, true, 121);
+    run_case("decode_m1_all_dense_noperm", 1, 256, 512, 256, 128, 16, 0, false, false, 122);
+    run_case("decode_m1_hadn64", 1, 256, 256, 32, 128, 64, 0, true, false, 123);
+    run_case("decode_m1_no_rot", 1, 256, 256, 32, 1, 1, 0, false, false, 124);
+    run_case("decode_m2_dmode1_f32", 2, 128, 256, 32, 128, 16, 1, true, false, 102);
+    run_case("decode_m4_hadk64_nodense_bf16", 4, 192, 384, 0, 64, 16, 0, true, true, 103);
+    run_case("decode_m8_all_dense_noperm", 8, 160, 256, 160, 128, 16, 0, false, false, 104);
+    run_case("wmma_m9_dmode0_f32", 9, 128, 256, 32, 128, 16, 0, true, false, 105);
+    run_case("wmma_m16_dmode1_f32", 16, 128, 256, 32, 128, 16, 1, true, false, 106);
+    run_case("wmma_m25_bf16", 25, 192, 384, 48, 128, 16, 0, true, true, 107);
+    run_case("wmma_m73_f32_nowshuf", 73, 256, 512, 64, 128, 16, 0, true, false, 108, false, 0);
+    run_case("super64_m73_f32_fulln", 73, 256, 512, 64, 128, 16, 0, true, false, 108, true, 0);
+    run_case("super64_m128_bf16_dmode1", 128, 512, 512, 64, 128, 16, 1, true, true, 125, true, 0);
+    run_case("super64_m277_bf16_tailm_tailn", 277, 304, 384, 48, 128, 16, 0, true, true, 126, true, 0);
+    run_case("super64_m160_all_dense_noperm", 160, 512, 256, 512, 1, 1, 0, false, false, 127, true, 0);
+    run_case("super64_m140_hadn64_f32", 140, 256, 256, 32, 128, 64, 0, true, false, 128, true, 0);
+    run_case("gemmd_direct_m73_f32_dmode0", 73, 256, 512, 64, 128, 16, 0, true, false, 108, true, 1);
+    run_case("gemmd_direct_m128_bf16_dmode1", 128, 512, 512, 64, 128, 16, 1, true, true, 130, true, 1);
+    run_case("gemmd_ldsperm_m73_f32_dmode0", 73, 256, 512, 64, 128, 16, 0, true, false, 108, true, 2);
+    run_case("gemmd_ldsperm_m128_bf16_dmode1", 128, 512, 512, 64, 128, 16, 1, true, true, 130, true, 2);
+    run_case("gemmd_ldsperm_m277_bf16_tailm", 277, 384, 384, 48, 128, 16, 0, true, true, 131, true, 2);
+    run_case("gemmd_noperm_m160_all_dense", 160, 512, 256, 512, 1, 1, 0, false, false, 132, true, 2);
+    run_case("gemmd_ldsperm_qwen27b_1024x5120_m512", 512, 1024, 5120, 64, 128, 16, 0, true, true, 129, true, 2);
+    run_case("gemmd_ldsperm_qwen27b_17408x512_m64", 64, 17408, 512, 64, 128, 16, 0, true, true, 133, true, 2);
+    run_case("no_rot_no_perm", 3, 256, 256, 32, 1, 1, 0, false, false, 109);
+    run_case("hadn64_wmma", 17, 256, 256, 32, 128, 64, 0, true, false, 110);
+    run_case("hadn128_decode", 3, 256, 256, 32, 128, 128, 0, true, false, 111);
+    run_case("qwen27b_1024x5120_m1", 1, 1024, 5120, 32, 128, 16, 0, true, false, 112);
+    run_case("qwen27b_5120x6144_m1", 1, 5120, 6144, 128, 128, 16, 0, true, false, 113);
+    run_case("qwen27b_5120x17408_m1", 1, 5120, 17408, 128, 128, 16, 0, true, false, 114);
+    run_case("qwen27b_5120x17408_m32", 32, 5120, 17408, 128, 128, 16, 0, true, true, 115);
+    run_case("qwen27b_1024x5120_m512_super64", 512, 1024, 5120, 64, 128, 16, 0, true, true, 129, true);
+    run_producer_case("swiglu_m1_k512_f32", shelf::kernel::SrdInputMode::Swiglu, 1, 256, 512, 32, false, false, false, 201);
+    run_producer_case("swiglu_m1_k17408_bf16_inter", shelf::kernel::SrdInputMode::Swiglu, 1, 256, 17408, 32, true, false, true, 202);
+    run_producer_case("swiglu_gemmd_m64_k512_bf16", shelf::kernel::SrdInputMode::Swiglu, 64, 256, 512, 32, false, false, true, 203);
+    run_producer_case("swiglu_perm_gemmd_m64_k512_bf16", shelf::kernel::SrdInputMode::Swiglu, 64, 256, 512, 32, false, true, true, 204);
+    run_producer_case("swiglu_perm_gemmd_m64_k17408_bf16", shelf::kernel::SrdInputMode::Swiglu, 64, 256, 17408, 32, false, true, true, 205);
+    run_producer_case("attn_gate_m1_k6144_f32", shelf::kernel::SrdInputMode::AttnGate, 1, 256, 6144, 32, false, false, false, 206);
+    run_producer_case("attn_gate_gemmd_m128_k6144_bf16", shelf::kernel::SrdInputMode::AttnGate, 128, 256, 6144, 32, false, false, true, 207);
+    run_producer_case("gdn_silu_m1_k6144_f32", shelf::kernel::SrdInputMode::GdnNormGate, 1, 256, 6144, 32, false, false, false, 208);
+    run_producer_case("gdn_sigmoid_gemmd_m128_k6144_bf16", shelf::kernel::SrdInputMode::GdnNormGate, 128, 256, 6144, 32, true, false, true, 209);
+
+    run_rms_m1_case("rms_m1_nores_k5120_bf16", 256, 5120, 32, false, true, true, 301);
+    run_rms_m1_case("rms_m1_res_k5120_f32", 256, 5120, 32, true, true, false, 302);
+    run_norm_multi_case("norm_multi_m128_c1_nores_k5120", 128, 256, 5120, 1, false, false, true, 303);
+    run_norm_multi_case("norm_multi_m128_c2_res_bperm_k5120", 128, 256, 5120, 2, true, true, false, 304);
+    run_norm_multi_case("norm_multi_m128_c3_res_no_k5120", 128, 256, 5120, 3, true, false, true, 305);
+    run_rms_m1_case("rms_m1_overflow_k5120", 256, 5120, 32, true, true, false, 306, 1.0e20f);
+    run_norm_multi_case("norm_multi_overflow_k5120", 128, 256, 5120, 2, true, true, true, 307, 1.0e20f);
+    run_producer_case("gdn_zperm_silu_gemmd_m128_k6144_bf16", shelf::kernel::SrdInputMode::GdnNormGate, 128, 256, 6144, 32, false, true, true, 308);
+    run_producer_case("gdn_zperm_sigmoid_gemmd_m128_k6144_bf16", shelf::kernel::SrdInputMode::GdnNormGate, 128, 256, 6144, 32, true, true, true, 309);
+    {
+        const uint32_t ns2[3] = {3072u, 3072u, 0u};
+        run_rms_m1_multi_case("rms_m1_multi2_gateup_k5120_bf16", 2u, ns2, 5120u, 0u, false, false, true, 310);
+    }
+    {
+        const uint32_t ns3[3] = {3072u, 1024u, 1024u};
+        run_rms_m1_multi_case("rms_m1_multi3_qkv_res_no_k5120_f32", 3u, ns3, 5120u, 1u, true, true, false, 311);
+    }
+    {
+        const uint32_t ns3s[3] = {256u, 128u, 128u};
+        run_rms_m1_multi_case("rms_m1_multi3_small_overflow_k5120", 3u, ns3s, 5120u, 0u, true, true, false, 312, 1.0e20f);
+    }
+
+    run_producer_case("swiglu_m1_res_epi_inplace_k17408_bf16", shelf::kernel::SrdInputMode::Swiglu, 1, 512, 17408, 32, false, false, true, 313, true);
+    run_producer_case("gdn_m1_res_epi_inplace_k6144_bf16", shelf::kernel::SrdInputMode::GdnNormGate, 1, 512, 6144, 32, false, false, true, 314, true);
+    run_producer_case("gdn_m1_res_epi_5120x6144", shelf::kernel::SrdInputMode::GdnNormGate, 1, 5120, 6144, 128, false, false, true, 315, true);
+    run_producer_case("attn_m1_res_epi_5120x6144", shelf::kernel::SrdInputMode::AttnGate, 1, 5120, 6144, 128, false, false, true, 316, true);
+    run_case("decode_m1_tail_k96_no_rot", 1, 128, 96, 16, 1, 1, 0, true, false, 317);
+    run_case("decode_m1_large_k24576_bf16", 1, 512, 24576, 64, 128, 16, 0, true, true, 318);
+    run_producer_case("swiglu_m1_res_epi_large_k24576_bf16", shelf::kernel::SrdInputMode::Swiglu, 1, 512, 24576, 64, false, false, true, 319, true);
+
+    if (failed != 0) {
+        std::printf("FAILED: %d assertions\n", failed);
+        return 1;
+    }
+    std::printf("ALL SRD LINEAR TESTS PASSED\n");
+    return 0;
+}

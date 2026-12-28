@@ -30,7 +30,6 @@ public:
     Result<io::StTensorSpec> tensor_spec(const std::string& name) const;
     Result<const void*> tensor_data(const std::string& name, std::size_t& out_bytes) const;
 
-    // Enumerates all logical tensor names across the referenced shards.
     Result<std::vector<std::string>> tensor_names() const;
 
     Result<std::string> tensor_shard(const std::string& name) const;
@@ -57,24 +56,15 @@ bool is_quantized_model_dir(const std::string& model_dir);
 
 Status validate_quantized_model(const quantization::bundle::QuantizedModelReader& reader);
 
-// Options for loading matrix weights from disk. Preshuffle converts the
-// canonical payload to the GPU-native WMMA layout at load time; it is a
-// property of the weight loading layer, not of any model family.
-// `partition_plan` selects an optional logical TP partition that is
-// materialized before any preshuffle; nullptr keeps the global load path.
 class PinnedHostArena;
 
 struct WeightLoadOptions {
     bool preshuffle = true;
-    // Converts a BF16 matrix to INT8 codes with one FP16 scale per 32-element block.
-    // The row-major payload feeds the lm_head FP8 kernel, so the BF16 copy is never
-    // uploaded and the arena keeps only the quantized form.
     bool quantize_int8_w32 = false;
-    // Places a BF16 payload in page-locked host memory instead of VRAM. Only the
-    // embedding table uses it, and never when it is tied to the lm_head.
     PinnedHostArena* pinned_host = nullptr;
     const TensorPartitionPlan* partition_plan = nullptr;
     bool allow_int8_w32_k32 = false;
+    gpu::Tensor* shared_srd_tp_biased = nullptr;
 };
 
 Result<gpu::Tensor> load_bf16_tensor(
@@ -133,4 +123,4 @@ Result<MatrixWeight> load_fp8_matrix_axis_slice(
     hipStream_t stream,
     const WeightLoadOptions& options = {});
 
-}  // namespace shelf::weights
+}

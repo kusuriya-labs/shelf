@@ -1,6 +1,7 @@
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/quantization/exl3/exl3_mod4.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
+#include <shelf/quantization/srd/srd.h>
 #include <shelf/quantization/weight_format.h>
 
 #include <cstddef>
@@ -237,6 +238,45 @@ Status validate_host_weight_slot(const ::shelf::runtime::WeightSlot& s, size_t i
                             .c_str(),
                         __FILE__, __LINE__);
                 }
+            }
+            return Status::make_ok();
+        }
+        case Q::WeightFormat::Srd: {
+            const auto& p = s.payload.srd;
+            if (p.scales == nullptr || p.tp_biased == nullptr) {
+                return Status::invalid_argument(
+                    ("srd weight table slot needs scales and tp_biased: index " +
+                     std::to_string(index))
+                        .c_str(),
+                    __FILE__, __LINE__);
+            }
+            if (s.k_padded != s.cols || (s.cols % Q::srd::kSrdBlockWeights) != 0u ||
+                (s.rows % Q::srd::kSrdTileN) != 0u) {
+                return Status::invalid_argument(
+                    ("srd weight table slot shape invalid: index " + std::to_string(index))
+                        .c_str(),
+                    __FILE__, __LINE__);
+            }
+            if (p.dense_rows > s.rows || (p.dense_rows % Q::srd::kSrdTileN) != 0u ||
+                p.dmode > 1u || !Q::srd::srd_valid_had_k(p.had_k) ||
+                !Q::srd::srd_valid_had_n(p.had_n) ||
+                (s.cols % p.had_k) != 0u || (s.rows % p.had_n) != 0u) {
+                return Status::invalid_argument(
+                    ("srd weight table slot metadata invalid: index " + std::to_string(index))
+                        .c_str(),
+                    __FILE__, __LINE__);
+            }
+            if (p.dense_rows < s.rows && p.codes == nullptr) {
+                return Status::invalid_argument(
+                    ("srd weight table slot missing codes: index " + std::to_string(index))
+                        .c_str(),
+                    __FILE__, __LINE__);
+            }
+            if (p.dense_rows > 0u && p.dense_codes == nullptr) {
+                return Status::invalid_argument(
+                    ("srd weight table slot missing dense_codes: index " + std::to_string(index))
+                        .c_str(),
+                    __FILE__, __LINE__);
             }
             return Status::make_ok();
         }

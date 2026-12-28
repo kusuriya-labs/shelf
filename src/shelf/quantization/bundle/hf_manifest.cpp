@@ -3,6 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/quantization/exl3/exl3.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
+#include <shelf/quantization/srd/srd.h>
 #include <shelf/quantization/manifest/crc32.h>
 #include <shelf/quantization/quant_format.h>
 #include <shelf/quantization/manifest/runtime_resolution.h>
@@ -43,6 +44,30 @@ Result<nlohmann::json> read_config_json(const std::string& model_dir) {
         return Status::invalid_argument(
             ("bad config.json: " + std::string(e.what())).c_str(), __FILE__, __LINE__);
     }
+}
+
+Result<nlohmann::json> read_srd_config_json(const std::string& model_dir) {
+    const fs::path config_path = fs::path(model_dir) / "srd_config.json";
+    if (!fs::exists(config_path)) {
+        return Status::invalid_argument("srd_config.json not found", __FILE__, __LINE__);
+    }
+    std::string text;
+    Status st = read_file_text(config_path.string(), text);
+    if (!st.ok()) return st;
+    try {
+        nlohmann::json config = nlohmann::json::parse(text);
+        if (!config.is_object()) {
+            return Status::invalid_argument("srd_config.json is not an object", __FILE__, __LINE__);
+        }
+        return config;
+    } catch (const nlohmann::json::exception& e) {
+        return Status::invalid_argument(
+            ("bad srd_config.json: " + std::string(e.what())).c_str(), __FILE__, __LINE__);
+    }
+}
+
+bool has_srd_config_file(const std::string& model_dir) {
+    return fs::exists(fs::path(model_dir) / "srd_config.json");
 }
 
 Result<const nlohmann::json*> resolve_quantization_config(const nlohmann::json& config) {
@@ -94,8 +119,21 @@ bool json_string_equals(const nlohmann::json& object, const char* key, const cha
     return it != object.end() && it->is_string() && it->get<std::string>() == expected;
 }
 
-// Quark `mxfp4` is accepted only as real-quantized OCP MX FP4 weights:
-// fp4 codes, per-group of 32, static, E8M0 scales.
+Status validate_srd_config_root(const nlohmann::json& cfg) {
+    if (!json_string_equals(cfg, "format_version", "srd_v1")) {
+        return Status::unsupported("srd_config.json requires format_version srd_v1", __FILE__, __LINE__);
+    }
+    auto cb = cfg.find("codebook_size");
+    if (cb == cfg.end() || !json_int_equals(*cb, quantization::srd::kSrdCodebookSize)) {
+        return Status::unsupported("srd_config.json requires codebook_size 4096", __FILE__, __LINE__);
+    }
+    auto ql = cfg.find("quantized_layers");
+    if (ql == cfg.end() || !ql->is_object()) {
+        return Status::invalid_argument("srd_config.json missing quantized_layers", __FILE__, __LINE__);
+    }
+    return Status::make_ok();
+}
+
 Status validate_quark_mxfp4_scheme(const nlohmann::json& qc) {
     auto global = qc.find("global_quant_config");
     if (global == qc.end() || !global->is_object()) {
@@ -187,10 +225,27 @@ struct HfShardSet {
     }
 };
 
-Result<std::unique_ptr<HfShardSet>> open_shard_set(const std::string& model_dir) {
+Result<std::unique_ptr<HfShardSet>> open_shard_list(
+    const std::string& model_dir, const std::vector<std::string>& shards) {
     auto set = std::make_unique<HfShardSet>();
     set->model_dir = model_dir;
+    for (const std::string& shard : shards) {
+        auto reader_result = set->reader_for_shard(shard);
+        if (!reader_result.ok()) return reader_result.status();
+        auto names = reader_result.value()->list_tensors();
+        if (!names.ok()) return names.status();
+        for (const std::string& name : names.value()) {
+            auto inserted = set->shard_for_tensor.emplace(name, shard);
+            if (!inserted.second && inserted.first->second != shard) {
+                return Status::invalid_argument(
+                    ("hf tensor appears in multiple shards: " + name).c_str(), __FILE__, __LINE__);
+            }
+        }
+    }
+    return set;
+}
 
+Result<std::unique_ptr<HfShardSet>> open_shard_set(const std::string& model_dir) {
     std::vector<std::string> shards;
     const fs::path index_path = fs::path(model_dir) / "model.safetensors.index.json";
     if (fs::exists(index_path)) {
@@ -221,21 +276,29 @@ Result<std::unique_ptr<HfShardSet>> open_shard_set(const std::string& model_dir)
     } else {
         shards.push_back("model.safetensors");
     }
+    return open_shard_list(model_dir, shards);
+}
 
-    for (const std::string& shard : shards) {
-        auto reader_result = set->reader_for_shard(shard);
-        if (!reader_result.ok()) return reader_result.status();
-        auto names = reader_result.value()->list_tensors();
-        if (!names.ok()) return names.status();
-        for (const std::string& name : names.value()) {
-            auto inserted = set->shard_for_tensor.emplace(name, shard);
-            if (!inserted.second && inserted.first->second != shard) {
-                return Status::invalid_argument(
-                    ("hf tensor appears in multiple shards: " + name).c_str(), __FILE__, __LINE__);
+Result<std::unique_ptr<HfShardSet>> open_srd_shard_set(
+    const std::string& model_dir, const nlohmann::json& srd_cfg) {
+    std::vector<std::string> shards;
+    const fs::path srd_main = fs::path(model_dir) / "srd_model.safetensors";
+    if (!fs::exists(srd_main)) {
+        return Status::invalid_argument("srd_model.safetensors not found", __FILE__, __LINE__);
+    }
+    shards.push_back("srd_model.safetensors");
+    auto mtp_it = srd_cfg.find("mtp_file");
+    if (mtp_it != srd_cfg.end() && mtp_it->is_string()) {
+        const std::string mtp_file = mtp_it->get<std::string>();
+        if (!mtp_file.empty()) {
+            Status path_status = validate_shard_path(mtp_file);
+            if (!path_status.ok()) return path_status;
+            if (fs::exists(fs::path(model_dir) / mtp_file)) {
+                shards.push_back(mtp_file);
             }
         }
     }
-    return set;
+    return open_shard_list(model_dir, shards);
 }
 
 QuantizedTensorRef make_ref(const std::string& physical, const std::string& dtype,
@@ -269,7 +332,6 @@ Status load_hf_tensor(HfShardSet& shards, const std::string& name, LoadedHfTenso
     out.data = data_result.value();
     return Status::make_ok();
 }
-
 
 Status synthesize_fp8_tensor(
     const shelf::io::SafetensorsReader* reader,
@@ -630,6 +692,185 @@ Status synthesize_exl3_tensor(
     return Status::make_ok();
 }
 
+Status synthesize_srd_tensor(
+    HfShardSet& shards,
+    HfQuantizedSource& source,
+    const nlohmann::json& layer_cfg,
+    const std::string& canonical,
+    const std::string& prefix,
+    bool with_crc,
+    QuantizedTensorMetadata& out) {
+    if (!layer_cfg.is_object()) {
+        return Status::invalid_argument(
+            ("srd layer config is not an object: " + prefix).c_str(), __FILE__, __LINE__);
+    }
+    if (layer_cfg.value("heterogeneous_bands", false)) {
+        return Status::unsupported(
+            ("srd heterogeneous_bands is not supported: " + canonical).c_str(), __FILE__, __LINE__);
+    }
+    if (layer_cfg.value("has_s_in", false)) {
+        return Status::unsupported(
+            ("srd has_s_in is not supported: " + canonical).c_str(), __FILE__, __LINE__);
+    }
+    if (layer_cfg.value("has_bias", false)) {
+        return Status::unsupported(
+            ("srd has_bias is not supported: " + canonical).c_str(), __FILE__, __LINE__);
+    }
+    if (!json_string_equals(layer_cfg, "scale_mode", "per_channel")) {
+        return Status::unsupported(
+            ("srd requires scale_mode per_channel: " + canonical).c_str(), __FILE__, __LINE__);
+    }
+    if (!json_string_equals(layer_cfg, "scale_dtype", "fp16")) {
+        return Status::unsupported(
+            ("srd requires scale_dtype fp16: " + canonical).c_str(), __FILE__, __LINE__);
+    }
+    const bool has_su = layer_cfg.value("has_su", false);
+    const bool has_sv = layer_cfg.value("has_sv", false);
+    const bool has_inv_row_perm = layer_cfg.value("has_inv_row_perm", false);
+    if ((has_su || has_sv) && !json_string_equals(layer_cfg, "rot_scale_dtype", "fp16")) {
+        return Status::unsupported(
+            ("srd requires rot_scale_dtype fp16: " + canonical).c_str(), __FILE__, __LINE__);
+    }
+
+    const uint64_t n = layer_cfg.value("out_features", uint64_t{0});
+    const uint64_t k = layer_cfg.value("in_features", uint64_t{0});
+    const uint64_t dense_rows = layer_cfg.value("dense_rows", uint64_t{0});
+    const uint32_t had_k = layer_cfg.value("had_k", uint32_t{1});
+    const uint32_t had_n = layer_cfg.value("had_n", uint32_t{1});
+    const uint32_t dmode = layer_cfg.value("dmode", uint32_t{0});
+
+    if (n == 0u || k == 0u || n > UINT32_MAX || k > UINT32_MAX ||
+        (k % quantization::srd::kSrdBlockWeights) != 0u ||
+        (n % quantization::srd::kSrdTileN) != 0u ||
+        dense_rows > n ||
+        (dense_rows % quantization::srd::kSrdTileN) != 0u ||
+        !quantization::srd::srd_valid_had_k(had_k) ||
+        !quantization::srd::srd_valid_had_n(had_n) ||
+        (k % had_k) != 0u || (n % had_n) != 0u || dmode > 1u) {
+        return Status::unsupported(
+            ("srd layer geometry or parameters unsupported: " + canonical).c_str(),
+            __FILE__, __LINE__);
+    }
+
+    const uint64_t n_srd = n - dense_rows;
+    const uint64_t k_blocks = k / quantization::srd::kSrdBlockWeights;
+
+    const std::string codebook_name = "srd.tp_biased";
+    LoadedHfTensor codebook;
+    Status st = load_hf_tensor(shards, codebook_name, codebook);
+    if (!st.ok()) return st;
+    if (codebook.spec.dtype != shelf::io::SType::I32 || codebook.spec.shape.size() != 1u ||
+        codebook.spec.shape[0] != quantization::srd::kSrdCodebookSize ||
+        codebook.bytes != quantization::srd::kSrdCodebookSize * 4u) {
+        return Status::invalid_argument("invalid srd.tp_biased codebook tensor", __FILE__, __LINE__);
+    }
+
+    if (n_srd > 0u) {
+        const std::string payload_name = prefix + ".weight_payload";
+        const std::string scales_name = prefix + ".scales";
+        LoadedHfTensor payload, scales;
+        st = load_hf_tensor(shards, payload_name, payload);
+        if (!st.ok()) return st;
+        st = load_hf_tensor(shards, scales_name, scales);
+        if (!st.ok()) return st;
+        if (payload.spec.dtype != shelf::io::SType::I32 || payload.spec.shape.size() != 3u ||
+            payload.spec.shape[0] != n_srd || payload.spec.shape[1] != k_blocks ||
+            payload.spec.shape[2] != 4u || payload.bytes != n_srd * k_blocks * 16u) {
+            return Status::invalid_argument(
+                ("invalid srd weight_payload tensor: " + payload_name).c_str(), __FILE__, __LINE__);
+        }
+        if (scales.spec.dtype != shelf::io::SType::F16 || scales.spec.shape.size() != 1u ||
+            scales.spec.shape[0] != n_srd || scales.bytes != n_srd * 2u) {
+            return Status::invalid_argument(
+                ("invalid srd scales tensor: " + scales_name).c_str(), __FILE__, __LINE__);
+        }
+        out.codes = make_ref(payload_name, "I32", payload.data, payload.bytes, with_crc);
+        out.metadata1 = make_ref(scales_name, "FP16", scales.data, scales.bytes, with_crc);
+        source.shard_for_physical[payload_name] = shards.shard_for_tensor.at(payload_name);
+        source.shard_for_physical[scales_name] = shards.shard_for_tensor.at(scales_name);
+    }
+
+    if (dense_rows > 0u) {
+        const std::string dense_q_name = prefix + ".dense_q_i8";
+        const std::string dense_s_name = prefix + ".dense_scales";
+        LoadedHfTensor dense_q, dense_s;
+        st = load_hf_tensor(shards, dense_q_name, dense_q);
+        if (!st.ok()) return st;
+        st = load_hf_tensor(shards, dense_s_name, dense_s);
+        if (!st.ok()) return st;
+        if (dense_q.spec.dtype != shelf::io::SType::I8 || dense_q.spec.shape.size() != 2u ||
+            dense_q.spec.shape[0] != dense_rows || dense_q.spec.shape[1] != k ||
+            dense_q.bytes != dense_rows * k) {
+            return Status::invalid_argument(
+                ("invalid srd dense_q_i8 tensor: " + dense_q_name).c_str(), __FILE__, __LINE__);
+        }
+        if (dense_s.spec.dtype != shelf::io::SType::F16 || dense_s.spec.shape.size() != 1u ||
+            dense_s.spec.shape[0] != dense_rows || dense_s.bytes != dense_rows * 2u) {
+            return Status::invalid_argument(
+                ("invalid srd dense_scales tensor: " + dense_s_name).c_str(), __FILE__, __LINE__);
+        }
+        out.metadata2 = make_ref(dense_q_name, "I8", dense_q.data, dense_q.bytes, with_crc);
+        out.metadata3 = make_ref(dense_s_name, "FP16", dense_s.data, dense_s.bytes, with_crc);
+        source.shard_for_physical[dense_q_name] = shards.shard_for_tensor.at(dense_q_name);
+        source.shard_for_physical[dense_s_name] = shards.shard_for_tensor.at(dense_s_name);
+    }
+
+    if (has_inv_row_perm) {
+        const std::string perm_name = prefix + ".inv_row_perm";
+        LoadedHfTensor perm;
+        st = load_hf_tensor(shards, perm_name, perm);
+        if (!st.ok()) return st;
+        if (perm.spec.dtype != shelf::io::SType::I64 || perm.spec.shape.size() != 1u ||
+            perm.spec.shape[0] != n || perm.bytes != n * 8u) {
+            return Status::invalid_argument(
+                ("invalid srd inv_row_perm tensor: " + perm_name).c_str(), __FILE__, __LINE__);
+        }
+        out.metadata4 = make_ref(perm_name, "I64", perm.data, perm.bytes, with_crc);
+        source.shard_for_physical[perm_name] = shards.shard_for_tensor.at(perm_name);
+    }
+
+    if (has_su) {
+        const std::string su_name = prefix + ".su";
+        LoadedHfTensor su;
+        st = load_hf_tensor(shards, su_name, su);
+        if (!st.ok()) return st;
+        if (su.spec.dtype != shelf::io::SType::F16 || su.spec.shape.size() != 1u ||
+            su.spec.shape[0] != k || su.bytes != k * 2u) {
+            return Status::invalid_argument(
+                ("invalid srd su tensor: " + su_name).c_str(), __FILE__, __LINE__);
+        }
+        out.suh = make_ref(su_name, "FP16", su.data, su.bytes, with_crc);
+        source.shard_for_physical[su_name] = shards.shard_for_tensor.at(su_name);
+    }
+
+    if (has_sv) {
+        const std::string sv_name = prefix + ".sv";
+        LoadedHfTensor sv;
+        st = load_hf_tensor(shards, sv_name, sv);
+        if (!st.ok()) return st;
+        if (sv.spec.dtype != shelf::io::SType::F16 || sv.spec.shape.size() != 1u ||
+            sv.spec.shape[0] != n || sv.bytes != n * 2u) {
+            return Status::invalid_argument(
+                ("invalid srd sv tensor: " + sv_name).c_str(), __FILE__, __LINE__);
+        }
+        out.svh = make_ref(sv_name, "FP16", sv.data, sv.bytes, with_crc);
+        source.shard_for_physical[sv_name] = shards.shard_for_tensor.at(sv_name);
+    }
+
+    out.role = "weight";
+    out.encoding = QuantizedEncoding::Srd;
+    out.layout = shelf::quantization::manifest::kSrdLayoutName;
+    out.logical_shape = {static_cast<int64_t>(n), static_cast<int64_t>(k)};
+    out.k_padded = k;
+    out.srd_dense_rows = static_cast<uint32_t>(dense_rows);
+    out.srd_had_k = had_k;
+    out.srd_had_n = had_n;
+    out.srd_dmode = dmode;
+    out.marker = make_ref(codebook_name, "I32", codebook.data, codebook.bytes, with_crc);
+    source.shard_for_physical[codebook_name] = shards.shard_for_tensor.at(codebook_name);
+    return Status::make_ok();
+}
+
 bool valid_fp16_nonnegative_finite(uint16_t bits) noexcept {
     if ((bits & 0x7C00u) == 0x7C00u) return false;
     if ((bits & 0x8000u) != 0u && (bits & 0x7FFFu) != 0u) return false;
@@ -784,6 +1025,12 @@ bool has_int8_w32_tensors(const HfShardSet& shard_set) {
 }
 
 bool is_hf_quantized_model_dir(const std::string& model_dir) {
+    if (has_srd_config_file(model_dir)) {
+        auto cfg = read_srd_config_json(model_dir);
+        if (cfg.ok() && validate_srd_config_root(cfg.value()).ok()) {
+            return true;
+        }
+    }
     auto config = read_config_json(model_dir);
     if (!config.ok()) return false;
     auto qc = resolve_quantization_config(config.value());
@@ -796,6 +1043,9 @@ bool is_hf_quantized_model_dir(const std::string& model_dir) {
 }
 
 Result<bool> has_hf_quantization_config(const std::string& model_dir) {
+    if (has_srd_config_file(model_dir)) {
+        return true;
+    }
     auto config_result = read_config_json(model_dir);
     if (!config_result.ok()) return config_result.status();
     auto qc = resolve_quantization_config(config_result.value());
@@ -804,6 +1054,13 @@ Result<bool> has_hf_quantization_config(const std::string& model_dir) {
 }
 
 Result<HfQuantMethod> detect_hf_quant_method(const std::string& model_dir) {
+    if (has_srd_config_file(model_dir)) {
+        auto cfg = read_srd_config_json(model_dir);
+        if (!cfg.ok()) return cfg.status();
+        Status st = validate_srd_config_root(cfg.value());
+        if (!st.ok()) return st;
+        return HfQuantMethod::Srd;
+    }
     auto config_result = read_config_json(model_dir);
     if (!config_result.ok()) return config_result.status();
     auto qc_result = resolve_quantization_config(config_result.value());
@@ -819,8 +1076,6 @@ Result<HfQuantMethod> detect_hf_quant_method(const std::string& model_dir) {
     const std::string method = method_it->get<std::string>();
 
     if (method == "fp8") {
-        // The official Qwen4 FP8 checkpoint omits `fmt`; its payload is E4M3 and the
-        // per-tensor reader checks that dtype. An explicit non-E4M3 format is rejected.
         auto fmt = qc->find("fmt");
         if (fmt != qc->end() &&
             (!fmt->is_string() || fmt->get<std::string>() != "e4m3")) {
@@ -862,9 +1117,22 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
         if (!allow_unquantized) need_int8_w32_probe = true;
     }
 
-    auto shard_set_result = open_shard_set(model_dir);
-    if (!shard_set_result.ok()) return shard_set_result.status();
-    std::unique_ptr<HfShardSet> shard_set = shard_set_result.release();
+    nlohmann::json srd_cfg;
+    std::unique_ptr<HfShardSet> shard_set;
+    if (method == HfQuantMethod::Srd) {
+        auto cfg_res = read_srd_config_json(model_dir);
+        if (!cfg_res.ok()) return cfg_res.status();
+        srd_cfg = cfg_res.release();
+        Status st = validate_srd_config_root(srd_cfg);
+        if (!st.ok()) return st;
+        auto shard_set_result = open_srd_shard_set(model_dir, srd_cfg);
+        if (!shard_set_result.ok()) return shard_set_result.status();
+        shard_set = shard_set_result.release();
+    } else {
+        auto shard_set_result = open_shard_set(model_dir);
+        if (!shard_set_result.ok()) return shard_set_result.status();
+        shard_set = shard_set_result.release();
+    }
 
     if (need_int8_w32_probe && !has_int8_w32_tensors(*shard_set)) {
         return method_result.status();
@@ -880,6 +1148,7 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
         return it == shard_set->shard_for_tensor.end() ? nullptr : &it->second;
     };
 
+    std::set<std::string> counted_physical;
     std::set<std::string> processed;
     for (const std::string& logical : logical_names) {
         if (!processed.insert(logical).second) continue;
@@ -920,6 +1189,22 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
             Status adapter = synthesize_int8_w32_tensor(
                 *shard_set, source, canonical, prefix, with_crc, meta);
             if (!adapter.ok()) return adapter;
+        } else if (method == HfQuantMethod::Srd) {
+            const auto& qlayers = srd_cfg.at("quantized_layers");
+            auto qit = qlayers.find(prefix);
+            if (qit != qlayers.end()) {
+                Status adapter = synthesize_srd_tensor(
+                    *shard_set, source, *qit, canonical, prefix, with_crc, meta);
+                if (!adapter.ok()) return adapter;
+            } else {
+                const std::string* direct_shard = find_shard(canonical);
+                if (direct_shard == nullptr) continue;
+                auto reader_result = shard_set->reader_for_shard(*direct_shard);
+                if (!reader_result.ok()) return reader_result.status();
+                Status adapter = synthesize_bf16_tensor(
+                    reader_result.value(), source, canonical, *direct_shard, meta, with_crc);
+                if (!adapter.ok()) return adapter;
+            }
         } else if (method == HfQuantMethod::Exl3) {
             if (trellis_shard != nullptr) {
                 Status adapter = synthesize_exl3_tensor(
@@ -1011,17 +1296,19 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
         }
 
         uint64_t tensor_bytes = 0;
-        const QuantizedTensorRef* refs[8] = {
+        const QuantizedTensorRef* refs[9] = {
             meta.codes ? &*meta.codes : nullptr,
             meta.metadata1 ? &*meta.metadata1 : nullptr,
             meta.metadata2 ? &*meta.metadata2 : nullptr,
             meta.metadata3 ? &*meta.metadata3 : nullptr,
+            meta.metadata4 ? &*meta.metadata4 : nullptr,
             meta.suh ? &*meta.suh : nullptr,
             meta.svh ? &*meta.svh : nullptr,
             meta.marker ? &*meta.marker : nullptr,
             meta.data ? &*meta.data : nullptr};
         for (const QuantizedTensorRef* ref : refs) {
             if (ref == nullptr) continue;
+            if (!counted_physical.insert(ref->tensor).second) continue;
             auto ref_spec = shard_set->reader_for_shard(source.shard_for_physical.at(ref->tensor));
             if (!ref_spec.ok()) return ref_spec.status();
             auto spec_result = ref_spec.value()->tensor_spec(ref->tensor);
@@ -1038,6 +1325,7 @@ Result<HfQuantizedSource> synthesize_hf_quantized_source(
             "no requested HF tensors were found in the model dir", __FILE__, __LINE__);
     }
 
+    source.shard_readers = std::move(shard_set->readers);
     Status contract = validate_quantized_manifest_contract(source.manifest);
     if (!contract.ok()) return contract;
     return source;

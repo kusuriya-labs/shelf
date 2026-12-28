@@ -52,6 +52,7 @@ enum class QuantFormatId : uint8_t {
     Exl3Trellis = 4,
     Fp8PerChannel = 5,
     Int8W32 = 6,
+    Srd = 7,
 };
 
 static_assert(static_cast<uint8_t>(QuantFormatId::None) == 0);
@@ -61,6 +62,7 @@ static_assert(static_cast<uint8_t>(QuantFormatId::Mxfp4Finegrained) == 3);
 static_assert(static_cast<uint8_t>(QuantFormatId::Exl3Trellis) == 4);
 static_assert(static_cast<uint8_t>(QuantFormatId::Fp8PerChannel) == 5);
 static_assert(static_cast<uint8_t>(QuantFormatId::Int8W32) == 6);
+static_assert(static_cast<uint8_t>(QuantFormatId::Srd) == 7);
 
 inline constexpr WeightFormat to_weight_format(QuantFormatId id) noexcept {
     switch (id) {
@@ -70,6 +72,7 @@ inline constexpr WeightFormat to_weight_format(QuantFormatId id) noexcept {
         case QuantFormatId::Mxfp4Finegrained: return WeightFormat::Mxfp4G32;
         case QuantFormatId::Exl3Trellis: return WeightFormat::Exl3Mul24;
         case QuantFormatId::Int8W32: return WeightFormat::Int8W32;
+        case QuantFormatId::Srd: return WeightFormat::Srd;
         case QuantFormatId::None: return WeightFormat::Bf16;
     }
     return WeightFormat::Bf16;
@@ -83,6 +86,7 @@ inline constexpr QuantFormatId to_quant_format_id(WeightFormat fmt) noexcept {
         case WeightFormat::Mxfp4G32: return QuantFormatId::Mxfp4Finegrained;
         case WeightFormat::Exl3Mul24: return QuantFormatId::Exl3Trellis;
         case WeightFormat::Int8W32: return QuantFormatId::Int8W32;
+        case WeightFormat::Srd: return QuantFormatId::Srd;
     }
     return QuantFormatId::None;
 }
@@ -149,6 +153,16 @@ inline constexpr QuantFormatDesc kInt8W32FormatDesc = {
     },
 };
 
+inline constexpr QuantFormatDesc kSrdFormatDesc = {
+    32, 1, 16,
+    {
+        {0, MetaCountMode::None, MetaStorage::U8},
+        {0, MetaCountMode::None, MetaStorage::U8},
+        {0, MetaCountMode::None, MetaStorage::U8},
+        {0, MetaCountMode::None, MetaStorage::U8},
+    },
+};
+
 inline constexpr const QuantFormatDesc* quant_format_desc(QuantFormatId id) {
     switch (id) {
         case QuantFormatId::Bf16: return &kBf16FormatDesc;
@@ -157,6 +171,7 @@ inline constexpr const QuantFormatDesc* quant_format_desc(QuantFormatId id) {
         case QuantFormatId::Exl3Trellis: return &kExl3TrellisFormatDesc;
         case QuantFormatId::Fp8PerChannel: return &kFp8PerChannelFormatDesc;
         case QuantFormatId::Int8W32: return &kInt8W32FormatDesc;
+        case QuantFormatId::Srd: return &kSrdFormatDesc;
         default: return nullptr;
     }
 }
@@ -226,7 +241,7 @@ inline uint64_t quant_metadata4_bytes(uint64_t rows, uint64_t padded_k, const Qu
 inline uint64_t quant_padded_k(uint64_t k, QuantFormatId id) {
     const QuantFormatDesc* f = quant_format_desc(id);
     if (f == nullptr || id == QuantFormatId::Bf16) return k;
-    if (id == QuantFormatId::Exl3Trellis) return k;
+    if (id == QuantFormatId::Exl3Trellis || id == QuantFormatId::Srd) return k;
     return ((k + f->block_elements - 1u) / f->block_elements) * f->block_elements;
 }
 

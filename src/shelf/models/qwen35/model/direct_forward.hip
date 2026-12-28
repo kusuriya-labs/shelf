@@ -498,6 +498,31 @@ Status run_qwen35_body(
     bf16_t* deferred_prev_res = nullptr;
     bf16_t* deferred_out_buf = nullptr;
 
+    bool has_srd_deferred = false;
+    const bf16_t* srd_def_prev_res = nullptr;
+    const bf16_t* srd_def_out_buf = nullptr;
+    const int32_t* srd_def_b_perm = nullptr;
+
+    auto srd_producer_weight_ok = [&](const RT::WeightSlot& w) -> bool {
+        if (!srd_fusion_allowed(ctx) ||
+            w.format != quantization::WeightFormat::Srd ||
+            w.experts != 1u || w.k_padded != w.cols ||
+            w.output_col_total != 0u || w.output_col_offset != 0u ||
+            w.rows == 0u || w.cols == 0u ||
+            ctx.exl3_xrot == nullptr || ctx.exl3_rowsum == nullptr) {
+            return false;
+        }
+        if (w.payload.srd.had_n > 16u && ctx.exl3_accum == nullptr) return false;
+        return true;
+    };
+
+    auto srd_m1_res_epi_ok = [&](const RT::WeightSlot& w, uint32_t max_k) -> bool {
+        static const bool enabled = std::getenv("SHELF_DISABLE_SRD_M1_RES_EPI") == nullptr;
+        return enabled && !tp_on && reduce_dtype == RT::ValueDType::BF16 &&
+               rows == 1u && srd_producer_weight_ok(w) &&
+               w.payload.srd.had_n <= 16u && w.cols <= max_k;
+    };
+
     auto flush_deferred = [&](const BoundaryDeferred& def, const bf16_t* prev_res,
                               bf16_t* res_dst) -> Status {
         const hipError_t herr = ::shelf::kernel::launch_exl3_mul24_rotate_out(
@@ -530,7 +555,8 @@ Status run_qwen35_body(
         return layout.chunk_rows == rows;
     };
 
-    auto run_layer = [&](uint32_t li, bool allow_next_boundary_defer) -> Status {
+    auto run_layer = [&](uint32_t li, bool allow_next_boundary_defer,
+                         bool allow_next_srd_defer) -> Status {
         const auto& l = st.layers[li];
         DirectWorkspace::Scope layer_scope(ws);
 
@@ -541,8 +567,13 @@ Status run_qwen35_body(
 
         const RT::WeightSlot* mlp_targets_ptr[2] = {&ctx.weights[l.mlp_gate], &ctx.weights[l.mlp_up]};
         const bool can_defer_attn = exl3_boundary_group_fits(mlp_targets_ptr, 2u);
+        const bool can_srd_defer_attn_pf =
+            !tp_on && reduce_dtype == RT::ValueDType::BF16 && rows >= 64u &&
+            direct_srd_norm_prefill_multi_count(rows, h, 2u, mlp_targets_ptr, true, ctx) > 0u;
         BoundaryDeferred attn_deferred{};
         bool attn_is_deferred = false;
+        bool srd_attn_is_deferred = false;
+        const int32_t* srd_attn_b_perm = nullptr;
 
         if (l.is_gdn) {
             const uint32_t gdn_idx = next_gdn_state++;
@@ -600,9 +631,57 @@ Status run_qwen35_body(
                 ++gdn_exl3_count;
             }
 
+            const auto& w_out_ref = ctx.weights[l.gdn_out];
+            static const bool srd_c_enabled = std::getenv("SHELF_DISABLE_SRD_C") == nullptr;
+            const bool can_defer_gdn_z =
+                srd_c_enabled && !tp_on && rows >= 64u &&
+                std::getenv("SHELF_DISABLE_GDN_RQ") == nullptr &&
+                w_z.format == quantization::WeightFormat::Srd &&
+                w_z.payload.srd.row_perm != nullptr &&
+                w_z.output_col_total == 0u && w_z.rows == vfeat &&
+                vfeat <= 6144u && (vfeat & 127u) == 0u &&
+                static_cast<uint64_t>(vfeat) * 2ull <= 64512ull &&
+                st.value_head_dim == 128u &&
+                srd_producer_weight_ok(w_out_ref) && w_out_ref.cols == vfeat;
+            const int32_t* gdn_z_deferred_perm = nullptr;
+
             uint32_t gdn_done_count = 0u;
             bool norm_done = false;
-            if (gdn_exl3_count >= 2u) {
+            if (!tp_on && w_qkv.format == quantization::WeightFormat::Srd) {
+                DirectSrdGroupTarget ktargets[4] = {
+                    {&w_qkv, qkv_buf, RT::ValueDType::BF16, cfeat, false},
+                    {&w_z, z_buf, RT::ValueDType::BF16, vfeat, can_defer_gdn_z},
+                    {&w_b, b_buf, RT::ValueDType::BF16, st.value_heads, false},
+                    {&w_a, a_buf, RT::ValueDType::BF16, st.value_heads, false},
+                };
+                if (rows == 1u && !has_srd_deferred) {
+                    auto km1 = direct_srd_norm_decode_m1(
+                        cur_hidden, h, nullptr, 0u, nullptr,
+                        in_norm_w, st.eps, normed, rows, h, 4u,
+                        ktargets, gdn_done_count, ctx, stream);
+                    if (!km1.ok()) return km1.status();
+                    if (km1.value()) norm_done = true;
+                } else if (rows >= 64u) {
+                    const bf16_t* a_in = has_srd_deferred ? srd_def_prev_res : cur_hidden;
+                    const bf16_t* b_in = has_srd_deferred ? srd_def_out_buf : nullptr;
+                    const int32_t* bp_in = has_srd_deferred ? srd_def_b_perm : nullptr;
+                    bf16_t* r_out = has_srd_deferred ? cur_hidden : nullptr;
+                    auto kpf = direct_srd_norm_prefill_multi(
+                        a_in, h, b_in, h, bp_in, r_out, h,
+                        in_norm_w, st.eps, normed, h, rows, h, 4u,
+                        ktargets, gdn_done_count, ctx, stream);
+                    if (!kpf.ok()) return kpf.status();
+                    if (kpf.value()) {
+                        has_srd_deferred = false;
+                        norm_done = true;
+                        if (can_defer_gdn_z && gdn_done_count >= 2u) {
+                            gdn_z_deferred_perm =
+                                static_cast<const int32_t*>(w_z.payload.srd.row_perm);
+                        }
+                    }
+                }
+            }
+            if (!norm_done && gdn_exl3_count >= 2u) {
                 if (has_deferred) {
                     DirectExl3BoundaryFusion bf{};
                     bf.res_a = deferred_out_buf;
@@ -773,13 +852,22 @@ Status run_qwen35_body(
 
             const auto& w_out = ctx.weights[l.gdn_out];
             const auto* gdn_norm_w = static_cast<const bf16_t*>(ctx.host_parameters[l.gdn_norm].device_ptr);
+            const bool use_srd_gdn_producer =
+                !tp_on && !ctx.tp_peer_armed &&
+                std::getenv("SHELF_DISABLE_GDN_RQ") == nullptr &&
+                st.value_head_dim == 128u && (vfeat & 127u) == 0u &&
+                srd_producer_weight_ok(w_out) && w_out.cols == vfeat;
+            const bool srd_defer_gdn_out =
+                use_srd_gdn_producer && can_srd_defer_attn_pf &&
+                w_out.payload.srd.row_perm != nullptr;
+            bool srd_gdn_res_fused = false;
 
             void* block_out_ptr = nullptr;
             if (reduce_dtype == RT::ValueDType::F32) {
                 auto bo = ws.alloc<float>(static_cast<uint64_t>(rows) * h);
                 if (!bo.ok()) return bo.status();
                 block_out_ptr = bo.value();
-            } else if (can_defer_attn) {
+            } else if (can_defer_attn || srd_defer_gdn_out) {
                 block_out_ptr = deferred_out_scratch;
             } else {
                 auto bo = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * h);
@@ -806,7 +894,25 @@ Status run_qwen35_body(
                 (reinterpret_cast<uintptr_t>(rec_out) & 15u) == 0u &&
                 (reinterpret_cast<uintptr_t>(z_buf) & 7u) == 0u &&
                 (reinterpret_cast<uintptr_t>(gdn_norm_w) & 7u) == 0u;
-            if (use_exl3_gdn_producer) {
+            if (use_srd_gdn_producer) {
+                kernel::Exl3GdnProducer gdn_prod{rec_out, z_buf, gdn_norm_w, vfeat, vfeat, st.eps, false};
+                out_opts.exl3_gdn = &gdn_prod;
+                out_opts.gdn_z_perm = gdn_z_deferred_perm;
+                out_opts.skip_row_perm = srd_defer_gdn_out;
+                SrdM1ResidualEpilogue m1_epi{cur_hidden, attn_residual};
+                if (!srd_defer_gdn_out && gdn_z_deferred_perm == nullptr &&
+                    srd_m1_res_epi_ok(w_out, 32768u)) {
+                    out_opts.srd_m1_res_epi = &m1_epi;
+                    srd_gdn_res_fused = true;
+                }
+                Status os = direct_linear(
+                    w_out, nullptr, vfeat, block_out_ptr, reduce_dtype, h, rows, ctx, stream, out_opts);
+                if (!os.ok()) return os;
+                if (srd_defer_gdn_out) {
+                    srd_attn_is_deferred = true;
+                    srd_attn_b_perm = static_cast<const int32_t*>(w_out.payload.srd.row_perm);
+                }
+            } else if (use_exl3_gdn_producer) {
                 kernel::Exl3GdnProducer gdn_prod{rec_out, z_buf, gdn_norm_w, vfeat, vfeat, st.eps, false};
                 out_opts.exl3_gdn = &gdn_prod;
                 if (can_defer_attn) out_opts.boundary_deferred = &attn_deferred;
@@ -869,7 +975,7 @@ Status run_qwen35_body(
                 Status cst = tp->combine_hidden_residual(
                     block_out_ptr, h, cur_hidden, h, attn_residual, h, rows, h, reduce_dtype, stream);
                 if (!cst.ok()) return cst;
-            } else if (!attn_is_deferred) {
+            } else if (!attn_is_deferred && !srd_attn_is_deferred && !srd_gdn_res_fused) {
                 Status rst = direct_residual_add_bf16(
                     static_cast<const bf16_t*>(block_out_ptr), h, cur_hidden, h,
                     attn_residual, h, rows, h, stream);
@@ -913,7 +1019,42 @@ Status run_qwen35_body(
             const auto* in_norm_w = static_cast<const bf16_t*>(ctx.host_parameters[l.input_norm].device_ptr);
 
             bool qkv_done = false;
-            {
+            uint32_t srd_qkv_done = 0u;
+            bool srd_attn_norm_done = false;
+            if (!tp_on && w_q.format == quantization::WeightFormat::Srd) {
+                DirectSrdGroupTarget ktargets[3] = {
+                    {&w_q, qproj, RT::ValueDType::BF16, 2u * q, false},
+                    {&w_k, k_raw, RT::ValueDType::BF16, kv, false},
+                    {&w_v, v_raw, RT::ValueDType::BF16, kv, false},
+                };
+                if (rows == 1u && !has_srd_deferred) {
+                    auto km1 = direct_srd_norm_decode_m1(
+                        cur_hidden, h, nullptr, 0u, nullptr,
+                        in_norm_w, st.eps, normed, rows, h, 3u,
+                        ktargets, srd_qkv_done, ctx, stream);
+                    if (!km1.ok()) return km1.status();
+                    if (km1.value()) {
+                        srd_attn_norm_done = true;
+                        qkv_done = (srd_qkv_done == 3u);
+                    }
+                } else if (rows >= 64u) {
+                    const bf16_t* a_in = has_srd_deferred ? srd_def_prev_res : cur_hidden;
+                    const bf16_t* b_in = has_srd_deferred ? srd_def_out_buf : nullptr;
+                    const int32_t* bp_in = has_srd_deferred ? srd_def_b_perm : nullptr;
+                    bf16_t* r_out = has_srd_deferred ? cur_hidden : nullptr;
+                    auto kpf = direct_srd_norm_prefill_multi(
+                        a_in, h, b_in, h, bp_in, r_out, h,
+                        in_norm_w, st.eps, normed, h, rows, h, 3u,
+                        ktargets, srd_qkv_done, ctx, stream);
+                    if (!kpf.ok()) return kpf.status();
+                    if (kpf.value()) {
+                        has_srd_deferred = false;
+                        srd_attn_norm_done = true;
+                        qkv_done = (srd_qkv_done == 3u);
+                    }
+                }
+            }
+            if (!qkv_done && !srd_attn_norm_done) {
                 DirectExl3GroupTarget gtargets[3] = {
                     {&w_q, qproj, 2u * q},
                     {&w_k, k_raw, kv},
@@ -955,26 +1096,33 @@ Status run_qwen35_body(
                 }
             }
             if (!qkv_done) {
-                Status st_n = direct_rmsnorm(
-                    cur_hidden, kernel::RmsNormDataType::BF16,
-                    in_norm_w, kernel::RmsNormDataType::BF16,
-                    kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-                    normed, kernel::RmsNormDataType::BF16,
-                    rows, h, h, h, h, st.eps, stream);
-                if (!st_n.ok()) return st_n;
+                if (!srd_attn_norm_done) {
+                    Status st_n = direct_rmsnorm(
+                        cur_hidden, kernel::RmsNormDataType::BF16,
+                        in_norm_w, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        normed, kernel::RmsNormDataType::BF16,
+                        rows, h, h, h, h, st.eps, stream);
+                    if (!st_n.ok()) return st_n;
+                }
 
-                DirectExl3GroupTarget gtargets[3] = {
-                    {&w_q, qproj, 2u * q},
-                    {&w_k, k_raw, kv},
-                    {&w_v, v_raw, kv},
-                };
-                auto grp = direct_exl3_grouped_projections(
-                    normed, h, rows, 3u, gtargets, ctx, stream);
-                if (!grp.ok()) return grp.status();
-                const bool grouped_ok = grp.value();
+                bool grouped_ok = false;
+                if (srd_qkv_done == 0u) {
+                    DirectExl3GroupTarget gtargets[3] = {
+                        {&w_q, qproj, 2u * q},
+                        {&w_k, k_raw, kv},
+                        {&w_v, v_raw, kv},
+                    };
+                    auto grp = direct_exl3_grouped_projections(
+                        normed, h, rows, 3u, gtargets, ctx, stream);
+                    if (!grp.ok()) return grp.status();
+                    grouped_ok = grp.value();
+                }
                 if (!grouped_ok) {
                     DirectLinearOptions qkv_opts{};
-                    const uint64_t qbytes = direct_activation_quant_workspace_bytes(w_q, rows);
+                    const uint64_t qbytes = srd_qkv_done == 0u
+                        ? direct_activation_quant_workspace_bytes(w_q, rows)
+                        : 0u;
                     if (qbytes > 0u) {
                         auto qws = ws.alloc_bytes(qbytes);
                         if (!qws.ok()) return qws.status();
@@ -985,21 +1133,29 @@ Status run_qwen35_body(
                         if (!qst.ok()) return qst;
                         qkv_opts.act_quant_prequantized = true;
                     }
-                    Status ls = direct_linear(
-                        w_q, normed, h, qproj, RT::ValueDType::BF16, 2u * q, rows,
-                        ctx, stream, qkv_opts);
-                    if (!ls.ok()) return ls;
-                    auto pr = direct_linear_bf16_pair(
-                        w_k, k_raw, RT::ValueDType::BF16, kv,
-                        w_v, v_raw, RT::ValueDType::BF16, kv,
-                        normed, h, rows, stream);
-                    if (!pr.ok()) return pr.status();
-                    if (!pr.value()) {
-                        ls = direct_linear(
+                    if (srd_qkv_done <= 0u) {
+                        Status ls = direct_linear(
+                            w_q, normed, h, qproj, RT::ValueDType::BF16, 2u * q, rows,
+                            ctx, stream, qkv_opts);
+                        if (!ls.ok()) return ls;
+                    }
+                    bool kv_paired = false;
+                    if (srd_qkv_done <= 1u) {
+                        auto pr = direct_linear_bf16_pair(
+                            w_k, k_raw, RT::ValueDType::BF16, kv,
+                            w_v, v_raw, RT::ValueDType::BF16, kv,
+                            normed, h, rows, stream);
+                        if (!pr.ok()) return pr.status();
+                        kv_paired = pr.value();
+                    }
+                    if (!kv_paired && srd_qkv_done <= 1u) {
+                        Status ls = direct_linear(
                             w_k, normed, h, k_raw, RT::ValueDType::BF16, kv, rows,
                             ctx, stream, qkv_opts);
                         if (!ls.ok()) return ls;
-                        ls = direct_linear(
+                    }
+                    if (!kv_paired && srd_qkv_done <= 2u) {
+                        Status ls = direct_linear(
                             w_v, normed, h, v_raw, RT::ValueDType::BF16, kv, rows,
                             ctx, stream, qkv_opts);
                         if (!ls.ok()) return ls;
@@ -1124,13 +1280,21 @@ Status run_qwen35_body(
             if (!pas.ok()) return pas;
 
             const auto& w_o = ctx.weights[l.attn_o];
+            const bool use_srd_attn_producer =
+                !tp_on && !ctx.tp_peer_armed &&
+                std::getenv("SHELF_DISABLE_ATTN_RQ") == nullptr &&
+                srd_producer_weight_ok(w_o) && w_o.cols == q;
+            const bool srd_defer_attn_o =
+                use_srd_attn_producer && can_srd_defer_attn_pf &&
+                w_o.payload.srd.row_perm != nullptr;
+            bool srd_attn_res_fused = false;
 
             void* block_out_ptr = nullptr;
             if (reduce_dtype == RT::ValueDType::F32) {
                 auto bo = ws.alloc<float>(static_cast<uint64_t>(rows) * h);
                 if (!bo.ok()) return bo.status();
                 block_out_ptr = bo.value();
-            } else if (can_defer_attn) {
+            } else if (can_defer_attn || srd_defer_attn_o) {
                 block_out_ptr = deferred_out_scratch;
             } else {
                 auto bo = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * h);
@@ -1158,7 +1322,23 @@ Status run_qwen35_body(
                 exl3_producer_weight_ok(w_o) &&
                 (reinterpret_cast<uintptr_t>(attn_ctx) & 15u) == 0u &&
                 (reinterpret_cast<uintptr_t>(gate_buf) & 7u) == 0u;
-            if (use_exl3_attn_producer) {
+            if (use_srd_attn_producer) {
+                kernel::Exl3AttnProducer attn_prod{attn_ctx, gate_buf, q, q};
+                o_opts.exl3_attn = &attn_prod;
+                o_opts.skip_row_perm = srd_defer_attn_o;
+                SrdM1ResidualEpilogue m1_epi{cur_hidden, attn_residual};
+                if (!srd_defer_attn_o && srd_m1_res_epi_ok(w_o, 32768u)) {
+                    o_opts.srd_m1_res_epi = &m1_epi;
+                    srd_attn_res_fused = true;
+                }
+                Status os = direct_linear(
+                    w_o, nullptr, q, block_out_ptr, reduce_dtype, h, rows, ctx, stream, o_opts);
+                if (!os.ok()) return os;
+                if (srd_defer_attn_o) {
+                    srd_attn_is_deferred = true;
+                    srd_attn_b_perm = static_cast<const int32_t*>(w_o.payload.srd.row_perm);
+                }
+            } else if (use_exl3_attn_producer) {
                 kernel::Exl3AttnProducer attn_prod{attn_ctx, gate_buf, q, q};
                 o_opts.exl3_attn = &attn_prod;
                 if (can_defer_attn) o_opts.boundary_deferred = &attn_deferred;
@@ -1197,7 +1377,7 @@ Status run_qwen35_body(
                 Status cst = tp->combine_hidden_residual(
                     block_out_ptr, h, cur_hidden, h, attn_residual, h, rows, h, reduce_dtype, stream);
                 if (!cst.ok()) return cst;
-            } else if (!attn_is_deferred) {
+            } else if (!attn_is_deferred && !srd_attn_is_deferred && !srd_attn_res_fused) {
                 Status rst = direct_residual_add_bf16(
                     static_cast<const bf16_t*>(block_out_ptr), h, cur_hidden, h,
                     attn_residual, h, rows, h, stream);
@@ -1219,8 +1399,54 @@ Status run_qwen35_body(
             const auto& w_down = ctx.weights[l.mlp_down];
             const auto* post_norm_w = static_cast<const bf16_t*>(ctx.host_parameters[l.post_norm].device_ptr);
 
+            const bool use_srd_mlp_swiglu_perm =
+                !tp_on && rows > 8u && srd_fusion_allowed(ctx) &&
+                w_gate.format == quantization::WeightFormat::Srd &&
+                w_up.format == quantization::WeightFormat::Srd &&
+                srd_producer_weight_ok(w_down) &&
+                w_gate.output_col_total == 0u && w_up.output_col_total == 0u &&
+                w_gate.rows == f && w_up.rows == f && w_down.cols == f &&
+                f > 0u && f <= 20480u && (f & 7u) == 0u &&
+                static_cast<uint64_t>(f) * 2ull <= 64512ull &&
+                (w_gate.payload.srd.row_perm != nullptr || w_up.payload.srd.row_perm != nullptr);
+
             bool gu_done = false;
-            {
+            uint32_t srd_gu_done = 0u;
+            bool srd_post_norm_done = false;
+            if (!tp_on && w_gate.format == quantization::WeightFormat::Srd) {
+                DirectSrdGroupTarget ktargets[2] = {
+                    {&w_gate, mlp_gate, RT::ValueDType::BF16, f, use_srd_mlp_swiglu_perm},
+                    {&w_up, mlp_up, RT::ValueDType::BF16, f, use_srd_mlp_swiglu_perm},
+                };
+                if (rows == 1u && !srd_attn_is_deferred) {
+                    auto km1 = direct_srd_norm_decode_m1(
+                        attn_residual, h, nullptr, 0u, nullptr,
+                        post_norm_w, st.eps, post_norm, rows, h, 2u,
+                        ktargets, srd_gu_done, ctx, stream);
+                    if (!km1.ok()) return km1.status();
+                    if (km1.value()) {
+                        srd_post_norm_done = true;
+                        gu_done = (srd_gu_done == 2u);
+                    }
+                } else if (rows >= 64u) {
+                    const bf16_t* a_in = srd_attn_is_deferred ? cur_hidden : attn_residual;
+                    const bf16_t* b_in =
+                        srd_attn_is_deferred ? static_cast<const bf16_t*>(deferred_out_scratch) : nullptr;
+                    const int32_t* bp_in = srd_attn_is_deferred ? srd_attn_b_perm : nullptr;
+                    bf16_t* r_out = srd_attn_is_deferred ? attn_residual : nullptr;
+                    auto kpf = direct_srd_norm_prefill_multi(
+                        a_in, h, b_in, h, bp_in, r_out, h,
+                        post_norm_w, st.eps, post_norm, h, rows, h, 2u,
+                        ktargets, srd_gu_done, ctx, stream);
+                    if (!kpf.ok()) return kpf.status();
+                    if (kpf.value()) {
+                        srd_attn_is_deferred = false;
+                        srd_post_norm_done = true;
+                        gu_done = (srd_gu_done == 2u);
+                    }
+                }
+            }
+            if (!gu_done && !srd_post_norm_done) {
                 DirectExl3GroupTarget gtargets[2] = {
                     {&w_gate, mlp_gate, f},
                     {&w_up, mlp_up, f},
@@ -1261,25 +1487,33 @@ Status run_qwen35_body(
                 }
             }
             if (!gu_done) {
-                Status st_n = direct_rmsnorm(
-                    attn_residual, kernel::RmsNormDataType::BF16,
-                    post_norm_w, kernel::RmsNormDataType::BF16,
-                    kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-                    post_norm, kernel::RmsNormDataType::BF16,
-                    rows, h, h, h, h, st.eps, stream);
-                if (!st_n.ok()) return st_n;
+                if (!srd_post_norm_done) {
+                    Status st_n = direct_rmsnorm(
+                        attn_residual, kernel::RmsNormDataType::BF16,
+                        post_norm_w, kernel::RmsNormDataType::BF16,
+                        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+                        post_norm, kernel::RmsNormDataType::BF16,
+                        rows, h, h, h, h, st.eps, stream);
+                    if (!st_n.ok()) return st_n;
+                }
 
-                DirectExl3GroupTarget gtargets[2] = {
-                    {&w_gate, mlp_gate, f},
-                    {&w_up, mlp_up, f},
-                };
-                auto grp = direct_exl3_grouped_projections(
-                    post_norm, h, rows, 2u, gtargets, ctx, stream);
-                if (!grp.ok()) return grp.status();
-                const bool grouped_ok = grp.value();
+                bool grouped_ok = false;
+                if (srd_gu_done == 0u) {
+                    DirectExl3GroupTarget gtargets[2] = {
+                        {&w_gate, mlp_gate, f},
+                        {&w_up, mlp_up, f},
+                    };
+                    auto grp = direct_exl3_grouped_projections(
+                        post_norm, h, rows, 2u, gtargets, ctx, stream);
+                    if (!grp.ok()) return grp.status();
+                    grouped_ok = grp.value();
+                }
                 if (!grouped_ok) {
                     DirectLinearOptions gu_opts{};
-                    const uint64_t qbytes = direct_activation_quant_workspace_bytes(w_gate, rows);
+                    gu_opts.skip_row_perm = use_srd_mlp_swiglu_perm;
+                    const uint64_t qbytes = srd_gu_done == 0u
+                        ? direct_activation_quant_workspace_bytes(w_gate, rows)
+                        : 0u;
                     if (qbytes > 0u) {
                         auto qws = ws.alloc_bytes(qbytes);
                         if (!qws.ok()) return qws.status();
@@ -1290,34 +1524,53 @@ Status run_qwen35_body(
                         if (!qst.ok()) return qst;
                         gu_opts.act_quant_prequantized = true;
                     }
-                    auto pr = direct_linear_bf16_pair(
-                        w_gate, mlp_gate, RT::ValueDType::BF16, f,
-                        w_up, mlp_up, RT::ValueDType::BF16, f,
-                        post_norm, h, rows, stream);
-                    if (!pr.ok()) return pr.status();
-                    if (!pr.value()) {
-                        Status ls = direct_linear(
-                            w_gate, post_norm, h, mlp_gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
-                        if (!ls.ok()) return ls;
-                        ls = direct_linear(
-                            w_up, post_norm, h, mlp_up, RT::ValueDType::BF16, f, rows,
-                            ctx, stream, gu_opts);
-                        if (!ls.ok()) return ls;
+                    bool gu_paired = false;
+                    if (srd_gu_done == 0u && !use_srd_mlp_swiglu_perm) {
+                        auto pr = direct_linear_bf16_pair(
+                            w_gate, mlp_gate, RT::ValueDType::BF16, f,
+                            w_up, mlp_up, RT::ValueDType::BF16, f,
+                            post_norm, h, rows, stream);
+                        if (!pr.ok()) return pr.status();
+                        gu_paired = pr.value();
+                    }
+                    if (!gu_paired) {
+                        if (srd_gu_done <= 0u) {
+                            Status ls = direct_linear(
+                                w_gate, post_norm, h, mlp_gate, RT::ValueDType::BF16, f, rows,
+                                ctx, stream, gu_opts);
+                            if (!ls.ok()) return ls;
+                        }
+                        if (srd_gu_done <= 1u) {
+                            Status ls = direct_linear(
+                                w_up, post_norm, h, mlp_up, RT::ValueDType::BF16, f, rows,
+                                ctx, stream, gu_opts);
+                            if (!ls.ok()) return ls;
+                        }
                     }
                 }
             }
 
+            static const bool srd_b2_enabled = std::getenv("SHELF_DISABLE_SRD_B2") == nullptr;
+            const bool use_srd_swiglu_producer =
+                !tp_on && !ctx.tp_peer_armed &&
+                srd_producer_weight_ok(w_down) && w_down.cols == f;
+            const bool can_srd_defer_down =
+                srd_b2_enabled && allow_next_srd_defer && use_srd_swiglu_producer &&
+                reduce_dtype == RT::ValueDType::BF16 &&
+                (ctx.skip_target_taps || !is_hidden_tap_layer(li)) &&
+                rows >= 64u && w_down.payload.srd.row_perm != nullptr;
             const bool can_defer_down =
                 allow_next_boundary_defer && !tp_on &&
                 (ctx.skip_target_taps || !is_hidden_tap_layer(li)) &&
                 h == 5120u && rows <= 16u &&
                 w_down.format == quantization::WeightFormat::Exl3Mul24;
+            bool srd_down_res_fused = false;
             void* down_out_ptr = nullptr;
             if (reduce_dtype == RT::ValueDType::F32) {
                 auto dr = ws.alloc<float>(static_cast<uint64_t>(rows) * h);
                 if (!dr.ok()) return dr.status();
                 down_out_ptr = dr.value();
-            } else if (can_defer_down) {
+            } else if (can_defer_down || can_srd_defer_down) {
                 down_out_ptr = deferred_out_scratch;
             } else {
                 auto dr = ws.alloc<bf16_t>(static_cast<uint64_t>(rows) * h);
@@ -1344,7 +1597,26 @@ Status run_qwen35_body(
                 !ctx.tp_peer_armed &&
                 rows <= max_swiglu_prod_rows && swiglu_prod_shape &&
                 exl3_producer_weight_ok(w_down);
-            if (use_exl3_swiglu_producer) {
+            if (use_srd_swiglu_producer) {
+                kernel::Exl3SwigluProducer sw_prod{mlp_gate, mlp_up, f, f, false};
+                down_opts.exl3_swiglu = &sw_prod;
+                down_opts.skip_row_perm = can_srd_defer_down;
+                if (use_srd_mlp_swiglu_perm) {
+                    down_opts.swiglu_gate_perm =
+                        static_cast<const int32_t*>(w_gate.payload.srd.row_perm);
+                    down_opts.swiglu_up_perm =
+                        static_cast<const int32_t*>(w_up.payload.srd.row_perm);
+                }
+                SrdM1ResidualEpilogue m1_epi{attn_residual, next_hidden};
+                if (!can_srd_defer_down && !use_srd_mlp_swiglu_perm &&
+                    srd_m1_res_epi_ok(w_down, 32768u)) {
+                    down_opts.srd_m1_res_epi = &m1_epi;
+                    srd_down_res_fused = true;
+                }
+                Status ds = direct_linear(
+                    w_down, nullptr, f, down_out_ptr, reduce_dtype, h, rows, ctx, stream, down_opts);
+                if (!ds.ok()) return ds;
+            } else if (use_exl3_swiglu_producer) {
                 kernel::Exl3SwigluProducer sw_prod{mlp_gate, mlp_up, f, f, false};
                 down_opts.exl3_swiglu = &sw_prod;
                 if (can_defer_down) down_opts.boundary_deferred = &down_deferred;
@@ -1370,6 +1642,15 @@ Status run_qwen35_body(
                 if (!ds.ok()) return ds;
             }
 
+            if (can_srd_defer_down) {
+                has_srd_deferred = true;
+                srd_def_prev_res = attn_residual;
+                srd_def_out_buf = static_cast<const bf16_t*>(down_out_ptr);
+                srd_def_b_perm = static_cast<const int32_t*>(w_down.payload.srd.row_perm);
+                std::swap(cur_hidden, next_hidden);
+                std::swap(res_scratch, next_hidden);
+                return Status::make_ok();
+            }
             if (down_deferred.yprime != nullptr) {
                 has_deferred = true;
                 deferred_state = down_deferred;
@@ -1384,7 +1665,7 @@ Status run_qwen35_body(
                 Status cst = tp->combine_hidden_residual(
                     down_out_ptr, h, attn_residual, h, next_hidden, h, rows, h, reduce_dtype, stream);
                 if (!cst.ok()) return cst;
-            } else {
+            } else if (!srd_down_res_fused) {
                 Status rst = direct_residual_add_bf16(
                     static_cast<const bf16_t*>(down_out_ptr), h, attn_residual, h,
                     next_hidden, h, rows, h, stream);
@@ -1418,6 +1699,7 @@ Status run_qwen35_body(
     const uint32_t nlayers = static_cast<uint32_t>(st.layers.size());
     for (uint32_t li = 0u; li < nlayers; ++li) {
         bool allow_next_defer = false;
+        bool allow_next_srd_defer = false;
         if (li + 1u < nlayers) {
             const auto& nl = st.layers[li + 1u];
             if (nl.is_gdn) {
@@ -1427,15 +1709,21 @@ Status run_qwen35_body(
                 uint32_t cnt = 0u;
                 while (cnt < 4u && valid_exl3_boundary_target(*all_nws[cnt])) ++cnt;
                 allow_next_defer = cnt >= 2u && exl3_boundary_group_fits(all_nws, cnt);
+                allow_next_srd_defer =
+                    !tp_on && rows >= 64u &&
+                    direct_srd_norm_prefill_multi_count(rows, h, 3u, all_nws, true, ctx) > 0u;
             } else {
                 const RT::WeightSlot* all_nws[3] = {
                     &ctx.weights[nl.attn_q], &ctx.weights[nl.attn_k], &ctx.weights[nl.attn_v]};
                 uint32_t cnt = 0u;
                 while (cnt < 3u && valid_exl3_boundary_target(*all_nws[cnt])) ++cnt;
                 allow_next_defer = cnt >= 2u && exl3_boundary_group_fits(all_nws, cnt);
+                allow_next_srd_defer =
+                    !tp_on && rows >= 64u &&
+                    direct_srd_norm_prefill_multi_count(rows, h, 3u, all_nws, true, ctx) > 0u;
             }
         }
-        Status lst = run_layer(li, allow_next_defer);
+        Status lst = run_layer(li, allow_next_defer, allow_next_srd_defer);
         if (!lst.ok()) return lst;
     }
 
@@ -1988,7 +2276,8 @@ Result<DirectBuildResult> build_qwen35_direct_forward(
     bool needs_exl3 = false;
     auto add_weight = [&](const MW& w) -> uint32_t {
         auto slot = make_weight_slot(w);
-        if (slot.format == quantization::WeightFormat::Exl3Mul24) needs_exl3 = true;
+        if (slot.format == quantization::WeightFormat::Exl3Mul24 ||
+            slot.format == quantization::WeightFormat::Srd) needs_exl3 = true;
         out.weights.push_back(slot);
         return static_cast<uint32_t>(out.weights.size() - 1u);
     };
@@ -2197,7 +2486,8 @@ Result<DirectBuildResult> build_qwen35_mtp_direct_forward(
     bool needs_exl3 = false;
     auto add_weight = [&](const MW& w) -> uint32_t {
         auto slot = make_weight_slot(w);
-        if (slot.format == quantization::WeightFormat::Exl3Mul24) needs_exl3 = true;
+        if (slot.format == quantization::WeightFormat::Exl3Mul24 ||
+            slot.format == quantization::WeightFormat::Srd) needs_exl3 = true;
         out.weights.push_back(slot);
         return static_cast<uint32_t>(out.weights.size() - 1u);
     };

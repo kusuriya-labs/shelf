@@ -33,13 +33,14 @@ void test_format_traits_and_codecs() {
     using shelf::weights::to_matrix_encoding;
     using shelf::weights::to_weight_format;
 
-    constexpr std::array<WeightFormat, 6> kAllFormats = {
+    constexpr std::array<WeightFormat, 7> kAllFormats = {
         WeightFormat::Bf16,
         WeightFormat::Fp8Block128,
         WeightFormat::Fp8PerChannel,
         WeightFormat::Mxfp4G32,
         WeightFormat::Exl3Mul24,
         WeightFormat::Int8W32,
+        WeightFormat::Srd,
     };
 
     for (const WeightFormat fmt : kAllFormats) {

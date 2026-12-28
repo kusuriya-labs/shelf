@@ -831,7 +831,8 @@ Result<DirectBuildResult> build_direct_forward(
     bool needs_exl3 = false;
     auto add_weight = [&](const shelf::weights::MatrixWeight& m) {
         auto slot = ::shelf::models::make_weight_slot(m);
-        if (slot.format == quantization::WeightFormat::Exl3Mul24) needs_exl3 = true;
+        if (slot.format == quantization::WeightFormat::Exl3Mul24 ||
+            slot.format == quantization::WeightFormat::Srd) needs_exl3 = true;
         out.weights.push_back(slot);
         return static_cast<std::uint32_t>(out.weights.size() - 1u);
     };

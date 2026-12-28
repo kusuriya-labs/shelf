@@ -9,6 +9,7 @@
 #include <shelf/quantization/fp8/fp8_native.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
+#include <shelf/quantization/srd/srd.h>
 #include <shelf/weights/canonical_partition.h>
 #include <shelf/weights/pinned_host_arena.h>
 #include <nlohmann/json.hpp>
@@ -838,6 +839,192 @@ Result<MatrixWeight> load_quantized_view(
         st = copy_to_device(w.scales.data<void>(), v.metadata1.data,
                             static_cast<std::size_t>(scale_count * sizeof(shelf::fp16_t)), stream);
         if (!st.ok()) return st;
+        apply_default_compute_spec(w);
+        return w;
+    }
+
+    if (v.encoding == QuantizedEncoding::Srd) {
+        using namespace quantization::srd;
+        if (kp != k || (m % kSrdTileN) != 0u || (k % kSrdBlockWeights) != 0u) {
+            return Status::unsupported(
+                ("srd matrix shape invalid: " + name).c_str(), __FILE__, __LINE__);
+        }
+        const uint32_t dense_rows = v.srd_dense_rows;
+        const uint32_t had_k = v.srd_had_k;
+        const uint32_t had_n = v.srd_had_n;
+        const uint32_t dmode = v.srd_dmode;
+        if (dense_rows > m || (dense_rows % kSrdTileN) != 0u ||
+            !srd_valid_had_k(had_k) || !srd_valid_had_n(had_n) ||
+            dmode > 1u || (k % had_k) != 0u || (m % had_n) != 0u) {
+            return Status::invalid_argument(
+                ("srd matrix metadata invalid: " + name).c_str(), __FILE__, __LINE__);
+        }
+        const uint64_t n_srd = m - dense_rows;
+        const uint64_t k_blocks = k / kSrdBlockWeights;
+        Status st = expect_bytes(name + " srd tp_biased", v.marker,
+                                 kSrdCodebookSize * sizeof(int32_t));
+        if (!st.ok()) return st;
+
+        if (n_srd > 0u) {
+            const uint64_t payload_bytes = n_srd * k_blocks * 16u;
+            st = expect_bytes(name + " srd codes", v.codes, payload_bytes);
+            if (!st.ok()) return st;
+            st = expect_bytes(name + " srd scales", v.metadata1, n_srd * 2u);
+            if (!st.ok()) return st;
+            std::vector<uint32_t> tiled(static_cast<std::size_t>(n_srd * k_blocks * 4u));
+            srd_repack_payload_to_tiles(
+                static_cast<const uint32_t*>(v.codes.data), tiled.data(), n_srd, k_blocks);
+            const std::size_t tile_row_bytes = static_cast<std::size_t>(k_blocks * kSrdTileN * 16u);
+            w.codes = alloc_bytes(
+                static_cast<std::size_t>(payload_bytes),
+                {static_cast<std::size_t>(n_srd / kSrdTileN), tile_row_bytes},
+                {tile_row_bytes, 1u}, arena);
+            if (w.codes.ndim() == 0) {
+                return Status::insufficient_memory(
+                    ("srd codes allocation failed: " + name).c_str(), __FILE__, __LINE__);
+            }
+            st = copy_to_device_blocking(
+                w.codes.data<void>(), tiled.data(), static_cast<std::size_t>(payload_bytes), stream);
+            if (!st.ok()) return st;
+        }
+
+        if (dense_rows > 0u) {
+            const uint64_t dense_bytes = static_cast<uint64_t>(dense_rows) * k;
+            st = expect_bytes(name + " srd dense codes", v.metadata2, dense_bytes);
+            if (!st.ok()) return st;
+            st = expect_bytes(name + " srd dense scales", v.metadata3,
+                              static_cast<uint64_t>(dense_rows) * 2u);
+            if (!st.ok()) return st;
+            std::vector<uint8_t> dense_tiled(static_cast<std::size_t>(dense_bytes));
+            srd_repack_dense_to_tiles(
+                static_cast<const int8_t*>(v.metadata2.data), dense_tiled.data(), dense_rows, k);
+            const std::size_t dense_tile_bytes = static_cast<std::size_t>(k_blocks * 32u * 16u);
+            w.srd_dense_codes = alloc_bytes(
+                static_cast<std::size_t>(dense_bytes),
+                {static_cast<std::size_t>(dense_rows / kSrdTileN), dense_tile_bytes},
+                {dense_tile_bytes, 1u}, arena);
+            if (w.srd_dense_codes.ndim() == 0) {
+                return Status::insufficient_memory(
+                    ("srd dense codes allocation failed: " + name).c_str(), __FILE__, __LINE__);
+            }
+            st = copy_to_device_blocking(
+                w.srd_dense_codes.data<void>(), dense_tiled.data(), dense_tiled.size(), stream);
+            if (!st.ok()) return st;
+        }
+
+        std::vector<uint16_t> all_scales(static_cast<std::size_t>(m));
+        if (dense_rows > 0u) {
+            std::memcpy(all_scales.data(), v.metadata3.data,
+                        static_cast<std::size_t>(dense_rows) * sizeof(uint16_t));
+        }
+        if (n_srd > 0u) {
+            std::memcpy(all_scales.data() + dense_rows, v.metadata1.data,
+                        static_cast<std::size_t>(n_srd) * sizeof(uint16_t));
+        }
+        w.scales = alloc_bytes16(
+            static_cast<std::size_t>(m * sizeof(uint16_t)),
+            {static_cast<std::size_t>(m)}, {1u}, arena);
+        if (w.scales.ndim() == 0) {
+            return Status::insufficient_memory(
+                ("srd scales allocation failed: " + name).c_str(), __FILE__, __LINE__);
+        }
+        st = copy_to_device_blocking(
+            w.scales.data<void>(), all_scales.data(),
+            static_cast<std::size_t>(m * sizeof(uint16_t)), stream);
+        if (!st.ok()) return st;
+
+        if (v.suh.data != nullptr) {
+            st = expect_bytes(name + " srd su", v.suh, k * sizeof(uint16_t));
+            if (!st.ok()) return st;
+            w.srd_su = alloc_bytes16(
+                static_cast<std::size_t>(k * sizeof(uint16_t)),
+                {static_cast<std::size_t>(k)}, {1u}, arena);
+            if (w.srd_su.ndim() == 0) {
+                return Status::insufficient_memory(
+                    ("srd su allocation failed: " + name).c_str(), __FILE__, __LINE__);
+            }
+            st = copy_to_device(w.srd_su.data<void>(), v.suh.data, v.suh.size, stream);
+            if (!st.ok()) return st;
+        }
+
+        if (v.svh.data != nullptr) {
+            st = expect_bytes(name + " srd sv", v.svh, m * sizeof(uint16_t));
+            if (!st.ok()) return st;
+            w.srd_sv = alloc_bytes16(
+                static_cast<std::size_t>(m * sizeof(uint16_t)),
+                {static_cast<std::size_t>(m)}, {1u}, arena);
+            if (w.srd_sv.ndim() == 0) {
+                return Status::insufficient_memory(
+                    ("srd sv allocation failed: " + name).c_str(), __FILE__, __LINE__);
+            }
+            st = copy_to_device(w.srd_sv.data<void>(), v.svh.data, v.svh.size, stream);
+            if (!st.ok()) return st;
+        }
+
+        if (v.metadata4.data != nullptr) {
+            st = expect_bytes(name + " srd inv_row_perm", v.metadata4, m * sizeof(int64_t));
+            if (!st.ok()) return st;
+            std::vector<int32_t> row_perm(static_cast<std::size_t>(m));
+            if (!srd_invert_row_perm(
+                    static_cast<const int64_t*>(v.metadata4.data), row_perm.data(), m)) {
+                return Status::invalid_argument(
+                    ("srd inv_row_perm is not a valid permutation: " + name).c_str(),
+                    __FILE__, __LINE__);
+            }
+            bool identity_perm = true;
+            for (uint32_t i = 0u; i < m; ++i) {
+                if (row_perm[i] != static_cast<int32_t>(i)) {
+                    identity_perm = false;
+                    break;
+                }
+            }
+            if (!identity_perm) {
+                const std::size_t perm_bytes = static_cast<std::size_t>(m * sizeof(int32_t));
+                w.srd_row_perm = alloc_bytes(perm_bytes, {perm_bytes}, {1u}, arena);
+                if (w.srd_row_perm.ndim() == 0) {
+                    return Status::insufficient_memory(
+                        ("srd row_perm allocation failed: " + name).c_str(), __FILE__, __LINE__);
+                }
+                st = copy_to_device_blocking(
+                    w.srd_row_perm.data<void>(), row_perm.data(), perm_bytes, stream);
+                if (!st.ok()) return st;
+            }
+        }
+
+        if (options.shared_srd_tp_biased != nullptr) {
+            if (options.shared_srd_tp_biased->ndim() == 0) {
+                *options.shared_srd_tp_biased =
+                    alloc_bytes(v.marker.size, {v.marker.size}, {1u}, arena);
+                if (options.shared_srd_tp_biased->ndim() == 0) {
+                    return Status::insufficient_memory(
+                        ("srd tp_biased allocation failed: " + name).c_str(), __FILE__, __LINE__);
+                }
+                st = copy_to_device_blocking(
+                    options.shared_srd_tp_biased->data<void>(),
+                    v.marker.data, v.marker.size, stream);
+                if (!st.ok()) return st;
+            }
+            w.srd_tp_biased = *options.shared_srd_tp_biased;
+        } else {
+            w.srd_tp_biased = alloc_bytes(v.marker.size, {v.marker.size}, {1u}, arena);
+            if (w.srd_tp_biased.ndim() == 0) {
+                return Status::insufficient_memory(
+                    ("srd tp_biased allocation failed: " + name).c_str(), __FILE__, __LINE__);
+            }
+            st = copy_to_device_blocking(
+                w.srd_tp_biased.data<void>(), v.marker.data, v.marker.size, stream);
+            if (!st.ok()) return st;
+        }
+
+        w.encoding = MatrixEncoding::Srd;
+        w.srd_dense_rows = dense_rows;
+        w.srd_had_k = had_k;
+        w.srd_had_n = had_n;
+        w.srd_dmode = dmode;
+        w.codes_row_stride_bytes = static_cast<uint32_t>(k_blocks * kSrdTileN * 16u);
+        w.scale_row_stride_bytes = static_cast<uint32_t>(sizeof(uint16_t));
+        w.storage_scale_stride_bytes = static_cast<uint32_t>(sizeof(uint16_t));
+        w.preshuffled = true;
         apply_default_compute_spec(w);
         return w;
     }

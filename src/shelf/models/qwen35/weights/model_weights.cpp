@@ -692,20 +692,25 @@ Result<Qwen35ModelWeights> load_qwen35_weights_quantized_impl(
     hybrid_options.embedding_host_pinned = true;
     gpu::ScopedStagedH2DUploader upload_scope;
 
+    gpu::Tensor shared_srd_tp_biased;
+    hybrid_options.weights.shared_srd_tp_biased = &shared_srd_tp_biased;
+
     Status model_level = load_model_level_quantized(
         reader, config, arena, stream, hybrid_options, weights);
     if (!model_level.ok()) return model_level;
 
+    Qwen35LoadOptions layer_options = options;
+    layer_options.weights.shared_srd_tp_biased = &shared_srd_tp_biased;
     for (std::uint32_t l = 0u; l < num_layers; ++l) {
         Status st = load_layer_body_quantized(
-            arena, stream, reader, config, l, options, weights.layers[l]);
+            arena, stream, reader, config, l, layer_options, weights.layers[l]);
         if (!st.ok()) return st;
-        st = load_dense_ffn_quantized(arena, stream, reader, l, options.weights, weights.layers[l]);
+        st = load_dense_ffn_quantized(arena, stream, reader, l, layer_options.weights, weights.layers[l]);
         if (!st.ok()) return st;
     }
 
     if (options.load_mtp_layers) {
-        Status mtp = load_mtp_quantized(arena, stream, reader, options.weights, weights);
+        Status mtp = load_mtp_quantized(arena, stream, reader, layer_options.weights, weights);
         if (!mtp.ok()) return mtp;
     }
 

@@ -687,7 +687,8 @@ Result<DirectBuildResult> build_direct_forward(
             (m.exl3_ka == 4 || m.exl3_ka == 5 || m.exl3_ka == 8)) {
             slot.exl3_layout_flags |= RT::kExl3LayoutLinearDense2b;
         }
-        if (slot.format == quantization::WeightFormat::Exl3Mul24) needs_exl3 = true;
+        if (slot.format == quantization::WeightFormat::Exl3Mul24 ||
+            slot.format == quantization::WeightFormat::Srd) needs_exl3 = true;
         out.weights.push_back(slot);
         return static_cast<std::uint32_t>(out.weights.size() - 1u);
     };

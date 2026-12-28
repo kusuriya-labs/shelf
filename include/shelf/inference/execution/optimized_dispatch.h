@@ -119,6 +119,112 @@ Status direct_linear_int8_w32(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+struct SrdRmsNormProducer {
+    const ::shelf::bf16_t* a = nullptr;
+    const ::shelf::bf16_t* b = nullptr;
+    ::shelf::bf16_t* residual_out = nullptr;
+    const ::shelf::bf16_t* weight = nullptr;
+    ::shelf::bf16_t* norm_out = nullptr;
+    float eps = 1e-6f;
+    uint32_t a_stride = 0u;
+    uint32_t b_stride = 0u;
+};
+
+struct SrdPrequantOverride {
+    int8_t* x_q = nullptr;
+    float* scale_a = nullptr;
+    uint64_t ctl_offset = 0u;
+    uint64_t ctl_reserved = 0u;
+};
+
+struct SrdM1ResidualEpilogue {
+    const void* add_input = nullptr;
+    void* output = nullptr;
+};
+
+struct DirectSrdGroupTarget {
+    const ::shelf::runtime::WeightSlot* weight = nullptr;
+    void* output = nullptr;
+    ::shelf::runtime::ValueDType output_dtype = ::shelf::runtime::ValueDType::BF16;
+    uint32_t output_stride = 0u;
+    bool skip_row_perm = false;
+};
+
+bool srd_fusion_allowed(const HostExecutionContext& ctx) noexcept;
+
+Status direct_linear_srd(
+    const ::shelf::runtime::WeightSlot& w,
+    const ::shelf::bf16_t* input,
+    uint32_t input_row_stride,
+    void* output,
+    ::shelf::runtime::ValueDType output_dtype,
+    uint32_t output_row_stride,
+    uint32_t rows,
+    HostExecutionContext& ctx,
+    hipStream_t stream,
+    const ::shelf::kernel::Exl3SwigluProducer* swiglu = nullptr,
+    const ::shelf::kernel::Exl3GdnProducer* gdn = nullptr,
+    const ::shelf::kernel::Exl3AttnProducer* attn = nullptr,
+    bool skip_row_perm = false,
+    const int32_t* swiglu_gate_perm = nullptr,
+    const int32_t* swiglu_up_perm = nullptr,
+    const SrdRmsNormProducer* rms_norm = nullptr,
+    const SrdPrequantOverride* prequant = nullptr,
+    const int32_t* gdn_z_perm = nullptr,
+    const SrdM1ResidualEpilogue* m1_res_epi = nullptr);
+
+uint32_t direct_srd_norm_decode_m1_count(
+    uint32_t rows,
+    uint32_t features,
+    uint32_t total_consumers,
+    const DirectSrdGroupTarget* targets,
+    const HostExecutionContext& ctx) noexcept;
+
+Result<bool> direct_srd_norm_decode_m1(
+    const ::shelf::bf16_t* a_ptr,
+    uint32_t a_stride,
+    const ::shelf::bf16_t* b_ptr,
+    uint32_t b_stride,
+    ::shelf::bf16_t* res_out,
+    const ::shelf::bf16_t* norm_weight,
+    float eps,
+    ::shelf::bf16_t* norm_buf,
+    uint32_t rows,
+    uint32_t features,
+    uint32_t total_consumers,
+    const DirectSrdGroupTarget* targets,
+    uint32_t& out_launched_count,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+uint32_t direct_srd_norm_prefill_multi_count(
+    uint32_t rows,
+    uint32_t features,
+    uint32_t max_targets,
+    const ::shelf::runtime::WeightSlot* const* target_weights,
+    bool has_b_perm,
+    const HostExecutionContext& ctx) noexcept;
+
+Result<bool> direct_srd_norm_prefill_multi(
+    const ::shelf::bf16_t* a_ptr,
+    uint32_t a_stride,
+    const ::shelf::bf16_t* b_ptr,
+    uint32_t b_stride,
+    const int32_t* b_row_perm,
+    ::shelf::bf16_t* res_out,
+    uint32_t res_out_stride,
+    const ::shelf::bf16_t* norm_weight,
+    float eps,
+    ::shelf::bf16_t* norm_buf,
+    uint32_t norm_out_stride,
+    uint32_t rows,
+    uint32_t features,
+    uint32_t total_consumers,
+    const DirectSrdGroupTarget* targets,
+    uint32_t& out_launched_count,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 struct DirectExl3GroupTarget {
     const ::shelf::runtime::WeightSlot* weight = nullptr;
     ::shelf::bf16_t* output = nullptr;

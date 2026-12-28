@@ -35,6 +35,7 @@ add_library(shelf_quant_reference STATIC
     src/shelf/quantization/mxfp8/mxfp8.cpp
     src/shelf/quantization/exl3/exl3.cpp
     src/shelf/quantization/exl3/exl3_int8.cpp
+    src/shelf/quantization/srd/srd.cpp
 )
 set_source_files_properties(
     src/shelf/quantization/fp8/fp8.cpp
@@ -288,6 +289,7 @@ set(SHELF_OPTIMIZED_KERNEL_SOURCES
     src/shelf/kernels/optimized/linear/lm_head_int8.hip
     src/shelf/kernels/optimized/linear/mxfp4.hip
     src/shelf/kernels/optimized/linear/mxfp8.hip
+    src/shelf/kernels/optimized/linear/srd.hip
     src/shelf/kernels/optimized/linear/exl3_family/mul24/decode.hip
     src/shelf/kernels/optimized/linear/exl3_family/mul24/projection.hip
     src/shelf/kernels/optimized/linear/exl3_family/mul24/projection_prefill.hip

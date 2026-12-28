@@ -650,6 +650,11 @@ Status materialize_rank_local_canonical(
                 "tp partition of per-channel fp8 weights is not supported",
                 __FILE__, __LINE__);
             break;
+        case QuantizedEncoding::Srd:
+            st = Status::unsupported(
+                "tp partition of srd weights is not supported",
+                __FILE__, __LINE__);
+            break;
     }
     if (!st.ok()) return st;
 

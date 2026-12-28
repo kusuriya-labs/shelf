@@ -2078,13 +2078,13 @@ Result<Qwen4DirectBuildResult> build_qwen4_direct_forward(
     bool has_hc_int8 = false;
     auto add_weight = [&](const MatrixWeight& mw) -> uint32_t {
         auto slot = make_weight_slot(mw);
-        if (slot.format == ::shelf::quantization::WeightFormat::Exl3Mul24) needs_exl3 = true;
+        if (slot.format == ::shelf::quantization::WeightFormat::Exl3Mul24 || slot.format == ::shelf::quantization::WeightFormat::Srd) needs_exl3 = true;
         out.weights.push_back(slot);
         return static_cast<uint32_t>(out.weights.size() - 1u);
     };
     auto add_hc_weight = [&](const MatrixWeight& mw) -> uint32_t {
         auto slot = make_weight_slot(mw);
-        if (slot.format == ::shelf::quantization::WeightFormat::Exl3Mul24) needs_exl3 = true;
+        if (slot.format == ::shelf::quantization::WeightFormat::Exl3Mul24 || slot.format == ::shelf::quantization::WeightFormat::Srd) needs_exl3 = true;
         if (slot.format == ::shelf::quantization::WeightFormat::Int8W32 && slot.prefill_w8a8) {
             has_hc_int8 = true;
         }
@@ -2357,13 +2357,13 @@ Result<Qwen4DirectBuildResult> build_qwen4_mtp_direct_forward(
     bool has_hc_int8 = false;
     auto add_weight = [&](const MatrixWeight& mw) -> uint32_t {
         auto slot = make_weight_slot(mw);
-        if (slot.format == ::shelf::quantization::WeightFormat::Exl3Mul24) needs_exl3 = true;
+        if (slot.format == ::shelf::quantization::WeightFormat::Exl3Mul24 || slot.format == ::shelf::quantization::WeightFormat::Srd) needs_exl3 = true;
         out.weights.push_back(slot);
         return static_cast<uint32_t>(out.weights.size() - 1u);
     };
     auto add_hc_weight = [&](const MatrixWeight& mw) -> uint32_t {
         auto slot = make_weight_slot(mw);
-        if (slot.format == ::shelf::quantization::WeightFormat::Exl3Mul24) needs_exl3 = true;
+        if (slot.format == ::shelf::quantization::WeightFormat::Exl3Mul24 || slot.format == ::shelf::quantization::WeightFormat::Srd) needs_exl3 = true;
         if (slot.format == ::shelf::quantization::WeightFormat::Int8W32 && slot.prefill_w8a8) {
             has_hc_int8 = true;
         }

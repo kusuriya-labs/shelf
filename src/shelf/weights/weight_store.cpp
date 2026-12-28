@@ -2279,6 +2279,41 @@ public:
     }
 };
 
+class SrdCodec final : public IQuantCodec {
+public:
+    WeightFormat format() const noexcept override { return WeightFormat::Srd; }
+
+    Result<MatrixWeight> load_matrix(const QuantizedTensorView&,
+                                     const PlacementPolicy&,
+                                     GpuArena&,
+                                     PinnedHostArena*,
+                                     hipStream_t) const override {
+        return Status::unsupported("srd loading via WeightStore is not supported",
+                                   __FILE__, __LINE__);
+    }
+
+    Result<ExpertGroupWeights> load_expert_group(
+        const std::vector<QuantizedTensorView>&,
+        const std::vector<QuantizedTensorView>*,
+        const ExpertGroupLoadRequest&,
+        GpuArena&,
+        PinnedHostArena*,
+        hipStream_t) const override {
+        return Status::unsupported("srd does not support rank-3 expert groups",
+                                   __FILE__, __LINE__);
+    }
+
+    FormatWorkspaceRequirement workspace_requirement(const MatrixWeight& weight,
+                                                     uint32_t max_batch_rows) const noexcept override {
+        FormatWorkspaceRequirement req;
+        req.format = WeightFormat::Srd;
+        req.max_k = weight.k_padded != 0u ? weight.k_padded : weight.cols;
+        req.max_n = weight.rows;
+        req.staging_bytes = static_cast<std::uint64_t>(max_batch_rows) * req.max_k * 2u;
+        return req;
+    }
+};
+
 struct OwnedViewStaging {
     std::vector<float> f32_scales;
     std::vector<std::uint16_t> bf16_data;
@@ -2293,6 +2328,7 @@ const IQuantCodec& quant_codec_for(WeightFormat format) noexcept {
     static const Mxfp4Codec kMxfp4;
     static const Exl3Codec kExl3;
     static const Int8W32Codec kInt8W32;
+    static const SrdCodec kSrd;
     switch (format) {
         case WeightFormat::Bf16:
             return kBf16;
@@ -2306,6 +2342,8 @@ const IQuantCodec& quant_codec_for(WeightFormat format) noexcept {
             return kExl3;
         case WeightFormat::Int8W32:
             return kInt8W32;
+        case WeightFormat::Srd:
+            return kSrd;
     }
     return kBf16;
 }

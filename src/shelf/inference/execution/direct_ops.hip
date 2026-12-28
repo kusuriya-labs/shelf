@@ -704,6 +704,14 @@ Status direct_linear(
             return direct_linear_int8_w32(
                 weight, input, input_row_stride, output, output_dtype,
                 output_row_stride, rows, ctx, stream);
+        case WeightFormat::Srd:
+            return direct_linear_srd(
+                weight, input, input_row_stride, output, output_dtype,
+                output_row_stride, rows, ctx, stream,
+                options.exl3_swiglu, options.exl3_gdn, options.exl3_attn,
+                options.skip_row_perm, options.swiglu_gate_perm, options.swiglu_up_perm,
+                options.srd_rms_norm, options.srd_prequant, options.gdn_z_perm,
+                options.srd_m1_res_epi);
         case WeightFormat::Exl3Mul24: {
             HostResolvedValue in{};
             in.ptr = const_cast<::shelf::bf16_t*>(input);

@@ -46,20 +46,20 @@ enum Exl3LayoutFlags : uint8_t {
     kExl3LayoutSplit4 = 1u << 1u,
 };
 
-constexpr size_t kWeightPayloadBytes =
-    sizeof(weights::Bf16PayloadView) > sizeof(weights::BlockQuantPayloadView)
-        ? (sizeof(weights::Bf16PayloadView) > sizeof(weights::Exl3PayloadView)
-               ? sizeof(weights::Bf16PayloadView)
-               : sizeof(weights::Exl3PayloadView))
-        : (sizeof(weights::BlockQuantPayloadView) > sizeof(weights::Exl3PayloadView)
-               ? sizeof(weights::BlockQuantPayloadView)
-               : sizeof(weights::Exl3PayloadView));
+constexpr size_t max_payload_size(size_t a, size_t b) noexcept {
+    return a > b ? a : b;
+}
+
+constexpr size_t kWeightPayloadBytes = max_payload_size(
+    max_payload_size(sizeof(weights::Bf16PayloadView), sizeof(weights::BlockQuantPayloadView)),
+    max_payload_size(sizeof(weights::Exl3PayloadView), sizeof(weights::SrdPayloadView)));
 
 union WeightPayloadView {
     uint8_t zero_bytes[kWeightPayloadBytes]{};
     weights::Bf16PayloadView bf16;
     weights::BlockQuantPayloadView block;
     weights::Exl3PayloadView exl3;
+    weights::SrdPayloadView srd;
 };
 
 struct WeightSlot {

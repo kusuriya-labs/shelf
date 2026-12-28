@@ -27,6 +27,10 @@ inline void add_matrix_bytes(std::uint64_t& total, const MatrixWeight& w) {
     total += tensor_bytes(w.exl3_suh);
     total += tensor_bytes(w.exl3_svh);
     total += tensor_bytes(w.exl3_marker);
+    total += tensor_bytes(w.srd_dense_codes);
+    total += tensor_bytes(w.srd_su);
+    total += tensor_bytes(w.srd_sv);
+    total += tensor_bytes(w.srd_row_perm);
 }
 
 }

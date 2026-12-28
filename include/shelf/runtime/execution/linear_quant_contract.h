@@ -78,6 +78,12 @@ inline Result<ResolvedLinearQuantContract> resolve_linear_quant_contract(
             contract.requires_activation_quant = false;
             contract.activation_k_alignment = 32u;
             return contract;
+        case WeightFormat::Srd:
+            contract.linear_kernel = KernelId::LINEAR_SRD;
+            contract.activation_format = ActivationFormat::SrdRotatedInt8;
+            contract.requires_activation_quant = false;
+            contract.activation_k_alignment = 32u;
+            return contract;
     }
     return Status::invalid_argument("unknown linear weight format", __FILE__, __LINE__);
 }

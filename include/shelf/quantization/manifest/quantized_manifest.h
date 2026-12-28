@@ -25,6 +25,8 @@ constexpr const char* kExl3EncodingName = "exl3_trellis_mul24_int8";
 constexpr const char* kExl3LayoutName = "exl3_trellis_v1";
 constexpr const char* kInt8W32EncodingName = "int8_w32_fp16_g32";
 constexpr const char* kInt8W32LayoutName = "int8_w32_row_major_block32_v1";
+constexpr const char* kSrdEncodingName = "srd_v1";
+constexpr const char* kSrdLayoutName = "srd_overlap32_v1";
 constexpr const char* kCodesSuffix = ".__shelf_codes";
 constexpr const char* kMetadata1Suffix = ".__shelf_metadata1";
 constexpr const char* kMetadata2Suffix = ".__shelf_metadata2";
@@ -38,6 +40,7 @@ enum class QuantizedEncoding : uint8_t {
     Exl3 = 9,
     Fp8PerChannel = 10,
     Int8W32 = 11,
+    Srd = 12,
 };
 
 inline constexpr WeightFormat to_weight_format(QuantizedEncoding enc) noexcept {
@@ -48,6 +51,7 @@ inline constexpr WeightFormat to_weight_format(QuantizedEncoding enc) noexcept {
         case QuantizedEncoding::Mxfp4: return WeightFormat::Mxfp4G32;
         case QuantizedEncoding::Exl3: return WeightFormat::Exl3Mul24;
         case QuantizedEncoding::Int8W32: return WeightFormat::Int8W32;
+        case QuantizedEncoding::Srd: return WeightFormat::Srd;
     }
     return WeightFormat::Bf16;
 }
@@ -60,6 +64,7 @@ inline constexpr QuantizedEncoding from_weight_format(WeightFormat fmt) noexcept
         case WeightFormat::Mxfp4G32: return QuantizedEncoding::Mxfp4;
         case WeightFormat::Exl3Mul24: return QuantizedEncoding::Exl3;
         case WeightFormat::Int8W32: return QuantizedEncoding::Int8W32;
+        case WeightFormat::Srd: return QuantizedEncoding::Srd;
     }
     return QuantizedEncoding::Bf16;
 }
@@ -80,6 +85,10 @@ struct QuantizedTensorMetadata {
     uint32_t scale_block_k = 0;
     uint32_t exl3_ka = 0;
     bool exl3_half = false;
+    uint32_t srd_dense_rows = 0;
+    uint32_t srd_had_k = 1;
+    uint32_t srd_had_n = 1;
+    uint32_t srd_dmode = 0;
     std::vector<::shelf::quantization::exl3::RateBlock> row_blocks;
     std::optional<QuantizedTensorRef> codes;
     std::optional<QuantizedTensorRef> metadata1;
