@@ -384,37 +384,54 @@ struct QuantizedModelReader::Impl {
                 }
                 const uint64_t n = static_cast<uint64_t>(tensor.logical_shape[0]);
                 const uint64_t dense_rows = tensor.srd_dense_rows;
-                const uint64_t n_srd = n - dense_rows;
-                const uint64_t k_blocks = k / shelf::quantization::srd::kSrdBlockWeights;
-                if (n_srd > 0u) {
+                if (tensor.srd_trellis_version == 3u) {
                     if (!tensor.codes || !tensor.metadata1) {
                         return Status::invalid_argument(
-                            "srd tensor missing codes or scales", __FILE__, __LINE__);
+                            "srdt_v3 tensor missing codes or scales", __FILE__, __LINE__);
                     }
+                    const uint64_t expected_bytes = shelf::quantization::srd::srdt_v3_payload_bytes(
+                        k, dense_rows, tensor.srd_mid_rows, tensor.srd_base_rows, tensor.srd_base_bits);
                     Status st = validate_ref_exact(
-                        *tensor.codes, shelf::io::SType::I32,
-                        {static_cast<std::size_t>(n_srd), static_cast<std::size_t>(k_blocks), 4u},
-                        n_srd * k_blocks * 16u);
+                        *tensor.codes, shelf::io::SType::U8,
+                        {static_cast<std::size_t>(expected_bytes)}, expected_bytes);
                     if (!st.ok()) return st;
                     st = validate_ref_exact(
                         *tensor.metadata1, shelf::io::SType::F16,
-                        {static_cast<std::size_t>(n_srd)}, n_srd * 2u);
+                        {static_cast<std::size_t>(n)}, n * 2u);
                     if (!st.ok()) return st;
-                }
-                if (dense_rows > 0u) {
-                    if (!tensor.metadata2 || !tensor.metadata3) {
-                        return Status::invalid_argument(
-                            "srd tensor missing dense rows or dense scales", __FILE__, __LINE__);
+                } else {
+                    const uint64_t n_srd = n - dense_rows;
+                    const uint64_t k_blocks = k / shelf::quantization::srd::kSrdBlockWeights;
+                    if (n_srd > 0u) {
+                        if (!tensor.codes || !tensor.metadata1) {
+                            return Status::invalid_argument(
+                                "srd tensor missing codes or scales", __FILE__, __LINE__);
+                        }
+                        Status st = validate_ref_exact(
+                            *tensor.codes, shelf::io::SType::I32,
+                            {static_cast<std::size_t>(n_srd), static_cast<std::size_t>(k_blocks), 4u},
+                            n_srd * k_blocks * 16u);
+                        if (!st.ok()) return st;
+                        st = validate_ref_exact(
+                            *tensor.metadata1, shelf::io::SType::F16,
+                            {static_cast<std::size_t>(n_srd)}, n_srd * 2u);
+                        if (!st.ok()) return st;
                     }
-                    Status st = validate_ref_exact(
-                        *tensor.metadata2, shelf::io::SType::I8,
-                        {static_cast<std::size_t>(dense_rows), static_cast<std::size_t>(k)},
-                        dense_rows * k);
-                    if (!st.ok()) return st;
-                    st = validate_ref_exact(
-                        *tensor.metadata3, shelf::io::SType::F16,
-                        {static_cast<std::size_t>(dense_rows)}, dense_rows * 2u);
-                    if (!st.ok()) return st;
+                    if (dense_rows > 0u) {
+                        if (!tensor.metadata2 || !tensor.metadata3) {
+                            return Status::invalid_argument(
+                                "srd tensor missing dense rows or dense scales", __FILE__, __LINE__);
+                        }
+                        Status st = validate_ref_exact(
+                            *tensor.metadata2, shelf::io::SType::I8,
+                            {static_cast<std::size_t>(dense_rows), static_cast<std::size_t>(k)},
+                            dense_rows * k);
+                        if (!st.ok()) return st;
+                        st = validate_ref_exact(
+                            *tensor.metadata3, shelf::io::SType::F16,
+                            {static_cast<std::size_t>(dense_rows)}, dense_rows * 2u);
+                        if (!st.ok()) return st;
+                    }
                 }
                 if (tensor.metadata4) {
                     Status st = validate_ref_exact(
@@ -779,6 +796,11 @@ Result<QuantizedTensorView> QuantizedModelReader::resolve(const std::string& log
     view.srd_had_k = t.srd_had_k;
     view.srd_had_n = t.srd_had_n;
     view.srd_dmode = t.srd_dmode;
+    view.srd_trellis_version = t.srd_trellis_version;
+    view.srd_base_bits = t.srd_base_bits;
+    view.srd_mid_rows = t.srd_mid_rows;
+    view.srd_base_rows = t.srd_base_rows;
+    view.srd_two_pass_h128 = t.srd_two_pass_h128;
     view.row_blocks = t.row_blocks;
 
     auto fetch = [&](const std::string& physical, std::size_t& out_bytes)

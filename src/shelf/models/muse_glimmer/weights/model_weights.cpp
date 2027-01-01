@@ -102,7 +102,8 @@ Status validate_store(const WeightStore& store, const Config& cfg, const std::st
         }
         const bool format_ok =
             info.format == WeightFormat::Bf16 ||
-            (linear && info.format == WeightFormat::Exl3Mul24) ||
+            (linear && (info.format == WeightFormat::Exl3Mul24 ||
+                        info.format == WeightFormat::Srd)) ||
             (allow_int8_w32 && info.format == WeightFormat::Int8W32);
         if (!shape_ok || !format_ok) {
             return Status::invalid_argument(

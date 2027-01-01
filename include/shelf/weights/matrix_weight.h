@@ -65,6 +65,11 @@ struct SrdPayloadView {
     uint32_t had_k;
     uint32_t had_n;
     uint32_t dmode;
+    uint32_t trellis_version;
+    uint32_t base_bits;
+    uint32_t mid_rows;
+    uint32_t base_rows;
+    bool two_pass_h128;
 };
 
 enum class MatrixEncoding : uint8_t {
@@ -140,6 +145,11 @@ struct MatrixWeight {
     uint32_t srd_had_k = 1;
     uint32_t srd_had_n = 1;
     uint32_t srd_dmode = 0;
+    uint32_t srd_trellis_version = 0;
+    uint32_t srd_base_bits = 4;
+    uint32_t srd_mid_rows = 0;
+    uint32_t srd_base_rows = 0;
+    bool srd_two_pass_h128 = false;
     uint32_t experts = 1;
     uint64_t codes_batch_stride_bytes = 0;
     uint64_t scales_batch_stride_bytes = 0;

@@ -33,6 +33,11 @@ struct QuantizedTensorView {
     uint32_t srd_had_k = 1;
     uint32_t srd_had_n = 1;
     uint32_t srd_dmode = 0;
+    uint32_t srd_trellis_version = 0;
+    uint32_t srd_base_bits = 4;
+    uint32_t srd_mid_rows = 0;
+    uint32_t srd_base_rows = 0;
+    bool srd_two_pass_h128 = false;
     std::vector<::shelf::quantization::exl3::RateBlock> row_blocks;
     ByteSpan data;
     ByteSpan codes;

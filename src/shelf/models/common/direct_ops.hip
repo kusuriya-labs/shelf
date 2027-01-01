@@ -874,7 +874,7 @@ Status direct_linear(const weights::MatrixWeight& w, const bf16_t* input, void* 
                 "direct_ops: linear_int8_w32", __FILE__, __LINE__);
         }
         case weights::MatrixEncoding::Srd: {
-            const bool need_tmp = w.srd_had_n > 16u;
+            const bool need_tmp = w.srd_had_n > 16u || w.srd_trellis_version == 3u;
             const uint64_t max_rows_xrot = ws.act_codes.allocation_bytes() / k_padded;
             const uint64_t max_rows_scale = ws.act_scales.allocation_bytes() / sizeof(float);
             uint64_t chunk64 = std::min<uint64_t>(rows, std::min(max_rows_xrot, max_rows_scale));
@@ -921,6 +921,11 @@ Status direct_linear(const weights::MatrixWeight& w, const bf16_t* input, void* 
                 params.had_k = w.srd_had_k;
                 params.had_n = w.srd_had_n;
                 params.dmode = w.srd_dmode;
+                params.trellis_version = w.srd_trellis_version;
+                params.trellis_base_bits = w.srd_base_bits;
+                params.trellis_mid_rows = w.srd_mid_rows;
+                params.trellis_base_rows = w.srd_base_rows;
+                params.two_pass_h128 = w.srd_two_pass_h128;
                 params.input_row_stride = input_row_stride;
                 params.output_row_stride = output_row_stride;
                 params.output_dtype =

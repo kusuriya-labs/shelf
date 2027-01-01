@@ -250,14 +250,16 @@ Status validate_host_weight_slot(const ::shelf::runtime::WeightSlot& s, size_t i
                         .c_str(),
                     __FILE__, __LINE__);
             }
+            const bool is_v3 = p.trellis_version == 3u;
+            const uint32_t tile_n = is_v3 ? Q::srd::kSrdtV3TileN : Q::srd::kSrdTileN;
             if (s.k_padded != s.cols || (s.cols % Q::srd::kSrdBlockWeights) != 0u ||
-                (s.rows % Q::srd::kSrdTileN) != 0u) {
+                (s.rows % tile_n) != 0u) {
                 return Status::invalid_argument(
                     ("srd weight table slot shape invalid: index " + std::to_string(index))
                         .c_str(),
                     __FILE__, __LINE__);
             }
-            if (p.dense_rows > s.rows || (p.dense_rows % Q::srd::kSrdTileN) != 0u ||
+            if (p.dense_rows > s.rows || (p.dense_rows % tile_n) != 0u ||
                 p.dmode > 1u || !Q::srd::srd_valid_had_k(p.had_k) ||
                 !Q::srd::srd_valid_had_n(p.had_n) ||
                 (s.cols % p.had_k) != 0u || (s.rows % p.had_n) != 0u) {
@@ -265,6 +267,18 @@ Status validate_host_weight_slot(const ::shelf::runtime::WeightSlot& s, size_t i
                     ("srd weight table slot metadata invalid: index " + std::to_string(index))
                         .c_str(),
                     __FILE__, __LINE__);
+            }
+            if (is_v3) {
+                if ((p.base_bits != 3u && p.base_bits != 4u) ||
+                    (p.mid_rows % tile_n) != 0u || (p.base_rows % tile_n) != 0u ||
+                    p.dense_rows + p.mid_rows + p.base_rows != s.rows ||
+                    p.codes == nullptr) {
+                    return Status::invalid_argument(
+                        ("srdt_v3 weight table slot invalid: index " + std::to_string(index))
+                            .c_str(),
+                        __FILE__, __LINE__);
+                }
+                return Status::make_ok();
             }
             if (p.dense_rows < s.rows && p.codes == nullptr) {
                 return Status::invalid_argument(

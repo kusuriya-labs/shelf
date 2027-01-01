@@ -1259,7 +1259,7 @@ Status direct_linear_srd(
         return Status::invalid_state("srd linear: missing exl3 scratch workspace",
                                      __FILE__, __LINE__);
     }
-    const bool need_tmp = e.payload.srd.had_n > 16u;
+    const bool need_tmp = e.payload.srd.had_n > 16u || e.payload.srd.trellis_version == 3u;
     if (need_tmp && ctx.exl3_accum == nullptr) {
         return Status::invalid_state("srd linear: missing exl3 accum workspace",
                                      __FILE__, __LINE__);
@@ -1396,6 +1396,11 @@ Status direct_linear_srd(
         params.had_k = e.payload.srd.had_k;
         params.had_n = e.payload.srd.had_n;
         params.dmode = e.payload.srd.dmode;
+        params.trellis_version = e.payload.srd.trellis_version;
+        params.trellis_base_bits = e.payload.srd.base_bits;
+        params.trellis_mid_rows = e.payload.srd.mid_rows;
+        params.trellis_base_rows = e.payload.srd.base_rows;
+        params.two_pass_h128 = e.payload.srd.two_pass_h128;
         params.input_row_stride = in_stride;
         params.output_row_stride = output_row_stride;
         params.output_dtype = out_bf16 ? ::shelf::kernel::SrdOutputDType::BF16
@@ -1429,6 +1434,7 @@ uint32_t direct_srd_norm_decode_m1_count(
     if (targets[0].weight == nullptr) return 0u;
     const auto& w0 = *targets[0].weight;
     if (w0.format != ::shelf::quantization::WeightFormat::Srd ||
+        w0.payload.srd.trellis_version != 0u ||
         w0.cols != features || w0.payload.srd.had_n > 16u ||
         w0.output_col_total != 0u || w0.output_col_offset != 0u ||
         w0.payload.srd.tp_biased == nullptr || w0.payload.srd.scales == nullptr) {
@@ -1445,6 +1451,7 @@ uint32_t direct_srd_norm_decode_m1_count(
         if (!dtype_ok) break;
         const auto& w = *t.weight;
         if (w.format != ::shelf::quantization::WeightFormat::Srd ||
+            w.payload.srd.trellis_version != 0u ||
             w.cols != features || w.rows == 0u || (w.rows & 15u) != 0u ||
             w.payload.srd.had_n > 16u ||
             w.output_col_total != 0u || w.output_col_offset != 0u ||
@@ -1574,6 +1581,7 @@ uint32_t direct_srd_norm_prefill_multi_count(
         if (wp == nullptr) break;
         const auto& w = *wp;
         if (w.format != ::shelf::quantization::WeightFormat::Srd ||
+            w.payload.srd.trellis_version != 0u ||
             w.payload.srd.had_n > 16u ||
             w.output_col_total != 0u || w.output_col_offset != 0u ||
             w.cols != features || w.rows == 0u || (w.rows & 127u) != 0u ||

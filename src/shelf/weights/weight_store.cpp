@@ -2358,6 +2358,7 @@ struct WeightStore::Impl {
     Backend backend = Backend::RawSafetensors;
     std::string model_dir;
     std::unique_ptr<QuantizedModelReader> bundle_reader;
+    mutable Tensor shared_srd_tp_biased;
     SafetensorsCollection collection;
     HfQuantMethod hf_method = HfQuantMethod::None;
     std::unordered_set<std::string> physical_tensors;
@@ -2823,6 +2824,42 @@ Result<WeightStore> WeightStore::open(const std::string& model_dir, bool verify_
         return store;
     }
 
+    auto srd_method = qqb::detect_hf_quant_method(model_dir);
+    if (srd_method.ok() && srd_method.value() == HfQuantMethod::Srd) {
+        std::ifstream cf(fs::path(model_dir) / "srd_config.json", std::ios::binary);
+        if (!cf) {
+            return Status::invalid_argument("cannot open srd_config.json", __FILE__, __LINE__);
+        }
+        nlohmann::json cfg;
+        try {
+            cf >> cfg;
+        } catch (const nlohmann::json::exception& e) {
+            return Status::invalid_argument(e.what(), __FILE__, __LINE__);
+        }
+        std::vector<std::string> logical_names;
+        if (cfg.contains("quantized_layers") && cfg["quantized_layers"].is_object()) {
+            for (auto it = cfg["quantized_layers"].begin(); it != cfg["quantized_layers"].end(); ++it) {
+                logical_names.push_back(it.key() + ".weight");
+            }
+        }
+        if (cfg.contains("other_keys") && cfg["other_keys"].is_array()) {
+            for (const auto& item : cfg["other_keys"]) {
+                if (item.is_string()) {
+                    logical_names.push_back(item.get<std::string>());
+                }
+            }
+        }
+        auto src_res = qqb::synthesize_hf_quantized_source(
+            model_dir, logical_names, verify_payload_crc);
+        if (!src_res.ok()) return src_res.status();
+        auto opened = QuantizedModelReader::open_hf_source(src_res.release(), verify_payload_crc);
+        if (!opened.ok()) return opened.status();
+        store.impl_->backend = Impl::Backend::ShelfBundle;
+        store.impl_->bundle_reader =
+            std::make_unique<QuantizedModelReader>(opened.release());
+        return store;
+    }
+
     auto col = SafetensorsCollection::open(model_dir);
     if (!col.ok()) return col.status();
     auto names = col.value().tensor_names();
@@ -3033,6 +3070,12 @@ Result<MatrixWeight> WeightStore::load_matrix(const MatrixLoadRequest& req,
     }
 
     const WeightFormat fmt = qqm::to_weight_format(resolved->encoding);
+    if (fmt == WeightFormat::Srd && impl_->backend == Impl::Backend::ShelfBundle &&
+        impl_->bundle_reader != nullptr && !applied_partition.has_value()) {
+        WeightLoadOptions wopts{};
+        wopts.shared_srd_tp_biased = &impl_->shared_srd_tp_biased;
+        return load_quantized_matrix(*impl_->bundle_reader, req.logical_name, arena, stream, wopts);
+    }
     const IQuantCodec& codec = quant_codec_for(fmt);
     auto loaded = codec.load_matrix(*resolved, req.placement, arena, host_arena, stream);
     if (!loaded.ok()) return loaded.status();

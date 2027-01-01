@@ -61,6 +61,11 @@ struct SrdLinearParams {
     uint32_t had_k;
     uint32_t had_n;
     uint32_t dmode;
+    uint32_t trellis_version = 0u;
+    uint32_t trellis_base_bits = 4u;
+    uint32_t trellis_mid_rows = 0u;
+    uint32_t trellis_base_rows = 0u;
+    bool two_pass_h128 = false;
     uint32_t input_row_stride;
     uint32_t output_row_stride;
     SrdOutputDType output_dtype;

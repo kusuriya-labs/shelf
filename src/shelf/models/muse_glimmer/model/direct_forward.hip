@@ -560,7 +560,8 @@ Status run_muse_glimmer_body(
                 }
                 const bool fuse_o_attn =
                     !ctx.tp_peer_armed &&
-                    ow.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                    (ow.format == ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+                     ow.format == ::shelf::quantization::WeightFormat::Srd) &&
                     (q % 128u) == 0u;
                 if (fuse_o_attn) {
                     ::shelf::kernel::Exl3AttnProducer attn_prod{};
@@ -704,7 +705,8 @@ Status run_muse_glimmer_body(
                 }
                 const bool fuse_down_swiglu =
                     !ctx.tp_peer_armed &&
-                    dw.format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                    (dw.format == ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+                     dw.format == ::shelf::quantization::WeightFormat::Srd) &&
                     (f % 128u) == 0u;
                 if (fuse_down_swiglu) {
                     ::shelf::kernel::Exl3SwigluProducer swiglu_prod{};

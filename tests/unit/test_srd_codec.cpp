@@ -301,11 +301,113 @@ void test_srd_manifest_open() {
     fs::remove_all(dir, ec);
 }
 
+void test_srdt_v3_manifest_and_decode() {
+    using namespace shelf::io;
+    using namespace shelf::quantization::bundle;
+    using namespace shelf::quantization::manifest;
+    using namespace shelf::quantization::srd;
+
+    const fs::path dir = fs::temp_directory_path() /
+                         ("shelf_srdt_v3_test_" + std::to_string(getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+
+    constexpr uint64_t kN = 96u;
+    constexpr uint64_t kK = 128u;
+    constexpr uint64_t kDen = 32u;
+    constexpr uint64_t kMid = 32u;
+    constexpr uint64_t kBase = 32u;
+    const uint64_t pay_bytes = srdt_v3_payload_bytes(kK, kDen, kMid, kBase, 4u);
+    check(pay_bytes == (kK / 32u) * (kDen * 32u + kMid * 20u + kBase * 16u), "srdt_v3 payload bytes");
+
+    write_text(dir / "config.json",
+               "{\"model_type\":\"muse_glimmer\",\"tie_word_embeddings\":false,"
+               "\"text_config\":{\"num_hidden_layers\":1}}");
+    write_text(dir / "srd_config.json",
+               "{\"format_version\":\"srdt_v3\",\"codebook_size\":4096,\"quantized_layers\":{"
+               "\"model.language_model.layers.0.self_attn.q_proj\":{"
+               "\"in_features\":128,\"out_features\":96,\"trellis_version\":3,\"base_bits\":4,"
+               "\"mid_bits\":5,\"dense_rows\":32,\"mid_rows\":32,\"base_rows\":32,"
+               "\"had_k\":128,\"had_n\":32,\"dmode\":0,\"scale_mode\":\"per_channel\","
+               "\"scale_dtype\":\"fp16\",\"rot_scale_dtype\":\"fp16\",\"has_su\":true,\"has_sv\":true,"
+               "\"has_inv_row_perm\":true,\"has_act_mu\":false,\"has_mean_bias\":false,"
+               "\"has_s_in\":false,\"has_bias\":false,\"heterogeneous_bands\":false}}}");
+
+    std::mt19937 rng(123u);
+    std::uniform_int_distribution<uint32_t> u8_dist(0u, 255u);
+    std::vector<int32_t> tp(kSrdCodebookSize);
+    for (uint32_t i = 0u; i < kSrdCodebookSize; ++i) {
+        tp[i] = static_cast<int32_t>(0x40404040u + ((i * 0x01010101u) & 0x3F3F3F3Fu));
+    }
+    std::vector<uint8_t> pay(static_cast<std::size_t>(pay_bytes));
+    for (auto& b : pay) b = static_cast<uint8_t>(u8_dist(rng));
+
+    std::vector<int8_t> dec(static_cast<std::size_t>(kN * kK), 0);
+    srdt_v3_decode_3band_cpu(pay.data(), tp.data(), kK, kDen, kMid, kBase, 4u, dec.data());
+    for (uint64_t r = 0u; r < kDen; ++r) {
+        check(std::memcmp(dec.data() + r * kK, pay.data() + r * 16u, 16u) == 0, "srdt_v3 dense lo word0");
+    }
+
+    auto w_res = SafetensorsWriter::create((dir / "srd_model.safetensors").string());
+    check(w_res.ok(), "create srdt_v3 safetensors");
+    if (w_res.ok()) {
+        SafetensorsWriter w = w_res.release();
+        const std::string p = "model.language_model.layers.0.self_attn.q_proj";
+        std::vector<uint8_t> sc(kN * 2u, 0u);
+        std::vector<uint8_t> su(kK * 2u, 0u);
+        std::vector<uint8_t> sv(kN * 2u, 0u);
+        std::vector<int64_t> perm(kN);
+        for (uint64_t i = 0u; i < kN; ++i) perm[i] = static_cast<int64_t>(kN - 1u - i);
+        check(w.plan_tensor("srd.tp_biased", SType::I32, {kSrdCodebookSize}).ok(), "v3 plan tp");
+        check(w.plan_tensor(p + ".weight_payload", SType::U8, {static_cast<std::size_t>(pay_bytes)}).ok(), "v3 plan pay");
+        check(w.plan_tensor(p + ".scales", SType::F16, {static_cast<std::size_t>(kN)}).ok(), "v3 plan scales");
+        check(w.plan_tensor(p + ".su", SType::F16, {static_cast<std::size_t>(kK)}).ok(), "v3 plan su");
+        check(w.plan_tensor(p + ".sv", SType::F16, {static_cast<std::size_t>(kN)}).ok(), "v3 plan sv");
+        check(w.plan_tensor(p + ".inv_row_perm", SType::I64, {static_cast<std::size_t>(kN)}).ok(), "v3 plan perm");
+        check(w.write_header().ok(), "v3 write header");
+        check(w.write_tensor("srd.tp_biased", tp.data(), tp.size() * sizeof(int32_t)).ok(), "v3 write tp");
+        check(w.write_tensor(p + ".weight_payload", pay.data(), pay.size()).ok(), "v3 write pay");
+        check(w.write_tensor(p + ".scales", sc.data(), sc.size()).ok(), "v3 write scales");
+        check(w.write_tensor(p + ".su", su.data(), su.size()).ok(), "v3 write su");
+        check(w.write_tensor(p + ".sv", sv.data(), sv.size()).ok(), "v3 write sv");
+        check(w.write_tensor(p + ".inv_row_perm", perm.data(), perm.size() * sizeof(int64_t)).ok(), "v3 write perm");
+        check(w.finish().ok(), "v3 finish");
+    }
+
+    auto method = detect_hf_quant_method(dir.string());
+    check(method.ok() && method.value() == HfQuantMethod::Srd, "v3 detect Srd");
+    auto src_res = synthesize_hf_quantized_source(
+        dir.string(), {"model.language_model.layers.0.self_attn.q_proj.weight"}, false);
+    if (!src_res.ok()) std::printf("V3 MSG: %s\n", src_res.status().message().c_str());
+    check(src_res.ok(), "v3 open_hf_manifest");
+    if (src_res.ok()) {
+        auto r_res = QuantizedModelReader::open_hf_source(src_res.release(), false);
+        check(r_res.ok(), "v3 open_hf_source");
+        if (r_res.ok()) {
+            auto reader = r_res.release();
+            auto tv_res = reader.resolve("model.language_model.layers.0.self_attn.q_proj.weight");
+            check(tv_res.ok(), "v3 resolve");
+            if (tv_res.ok()) {
+                const auto& tv = tv_res.value();
+                check(tv.encoding == QuantizedEncoding::Srd, "v3 encoding");
+                check(tv.srd_trellis_version == 3u, "v3 trellis_version == 3");
+                check(tv.srd_base_bits == 4u, "v3 base_bits == 4");
+                check(tv.srd_dense_rows == 32u && tv.srd_mid_rows == 32u && tv.srd_base_rows == 32u, "v3 bands");
+                check(tv.codes.size == pay_bytes, "v3 codes bytes");
+                check(tv.metadata1.size == kN * 2u, "v3 scales bytes");
+            }
+        }
+    }
+    fs::remove_all(dir, ec);
+}
+
 }
 
 int main() {
     test_decode_and_repack();
     test_srd_manifest_open();
+    test_srdt_v3_manifest_and_decode();
     if (failed != 0) {
         std::printf("FAILED: %d assertions\n", failed);
         return 1;

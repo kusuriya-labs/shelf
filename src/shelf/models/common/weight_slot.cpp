@@ -72,6 +72,11 @@ RT::WeightSlot make_weight_slot(const W::MatrixWeight& w) {
         srd.had_k = w.srd_had_k;
         srd.had_n = w.srd_had_n;
         srd.dmode = w.srd_dmode;
+        srd.trellis_version = w.srd_trellis_version;
+        srd.base_bits = w.srd_base_bits;
+        srd.mid_rows = w.srd_mid_rows;
+        srd.base_rows = w.srd_base_rows;
+        srd.two_pass_h128 = w.srd_two_pass_h128;
         s.payload.srd = srd;
         return s;
     }

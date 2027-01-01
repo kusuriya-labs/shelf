@@ -120,8 +120,9 @@ bool json_string_equals(const nlohmann::json& object, const char* key, const cha
 }
 
 Status validate_srd_config_root(const nlohmann::json& cfg) {
-    if (!json_string_equals(cfg, "format_version", "srd_v1")) {
-        return Status::unsupported("srd_config.json requires format_version srd_v1", __FILE__, __LINE__);
+    if (!json_string_equals(cfg, "format_version", "srd_v1") &&
+        !json_string_equals(cfg, "format_version", "srdt_v3")) {
+        return Status::unsupported("srd_config.json requires format_version srd_v1 or srdt_v3", __FILE__, __LINE__);
     }
     auto cb = cfg.find("codebook_size");
     if (cb == cfg.end() || !json_int_equals(*cb, quantization::srd::kSrdCodebookSize)) {
@@ -740,18 +741,45 @@ Status synthesize_srd_tensor(
     const uint32_t had_k = layer_cfg.value("had_k", uint32_t{1});
     const uint32_t had_n = layer_cfg.value("had_n", uint32_t{1});
     const uint32_t dmode = layer_cfg.value("dmode", uint32_t{0});
+    const uint32_t trellis_version = layer_cfg.value("trellis_version", uint32_t{0});
+    const bool is_v3 = trellis_version == 3u;
+    const uint32_t tile_n = is_v3 ? quantization::srd::kSrdtV3TileN
+                                  : quantization::srd::kSrdTileN;
 
     if (n == 0u || k == 0u || n > UINT32_MAX || k > UINT32_MAX ||
         (k % quantization::srd::kSrdBlockWeights) != 0u ||
-        (n % quantization::srd::kSrdTileN) != 0u ||
+        (n % tile_n) != 0u ||
         dense_rows > n ||
-        (dense_rows % quantization::srd::kSrdTileN) != 0u ||
+        (dense_rows % tile_n) != 0u ||
         !quantization::srd::srd_valid_had_k(had_k) ||
         !quantization::srd::srd_valid_had_n(had_n) ||
         (k % had_k) != 0u || (n % had_n) != 0u || dmode > 1u) {
         return Status::unsupported(
             ("srd layer geometry or parameters unsupported: " + canonical).c_str(),
             __FILE__, __LINE__);
+    }
+
+    const uint32_t base_bits = layer_cfg.value("base_bits", uint32_t{4});
+    const uint64_t mid_rows = layer_cfg.value("mid_rows", uint64_t{0});
+    const uint64_t base_rows = layer_cfg.value("base_rows", uint64_t{0});
+    const std::string input_transform = layer_cfg.value("input_transform", std::string("h128"));
+    const bool two_pass_h128 = (input_transform == "h128_2pass");
+    if (input_transform != "h128" && !two_pass_h128) {
+        return Status::unsupported(
+            ("srd unsupported input_transform: " + canonical).c_str(), __FILE__, __LINE__);
+    }
+    if (two_pass_h128 && (had_k != 128u || static_cast<uint64_t>(k) * sizeof(uint16_t) > 64512ull)) {
+        return Status::unsupported(
+            ("srd h128_2pass requires had_k=128 and K*2<=64512: " + canonical).c_str(),
+            __FILE__, __LINE__);
+    }
+    if (is_v3) {
+        if ((base_bits != 3u && base_bits != 4u) ||
+            (mid_rows % tile_n) != 0u || (base_rows % tile_n) != 0u ||
+            dense_rows + mid_rows + base_rows != n) {
+            return Status::unsupported(
+                ("srdt_v3 band geometry invalid: " + canonical).c_str(), __FILE__, __LINE__);
+        }
     }
 
     const uint64_t n_srd = n - dense_rows;
@@ -767,7 +795,7 @@ Status synthesize_srd_tensor(
         return Status::invalid_argument("invalid srd.tp_biased codebook tensor", __FILE__, __LINE__);
     }
 
-    if (n_srd > 0u) {
+    if (is_v3) {
         const std::string payload_name = prefix + ".weight_payload";
         const std::string scales_name = prefix + ".scales";
         LoadedHfTensor payload, scales;
@@ -775,46 +803,72 @@ Status synthesize_srd_tensor(
         if (!st.ok()) return st;
         st = load_hf_tensor(shards, scales_name, scales);
         if (!st.ok()) return st;
-        if (payload.spec.dtype != shelf::io::SType::I32 || payload.spec.shape.size() != 3u ||
-            payload.spec.shape[0] != n_srd || payload.spec.shape[1] != k_blocks ||
-            payload.spec.shape[2] != 4u || payload.bytes != n_srd * k_blocks * 16u) {
+        const uint64_t expected_bytes = quantization::srd::srdt_v3_payload_bytes(
+            k, dense_rows, mid_rows, base_rows, base_bits);
+        if (payload.spec.dtype != shelf::io::SType::U8 || payload.spec.shape.size() != 1u ||
+            payload.spec.shape[0] != expected_bytes || payload.bytes != expected_bytes) {
             return Status::invalid_argument(
-                ("invalid srd weight_payload tensor: " + payload_name).c_str(), __FILE__, __LINE__);
+                ("invalid srdt_v3 weight_payload tensor: " + payload_name).c_str(), __FILE__, __LINE__);
         }
         if (scales.spec.dtype != shelf::io::SType::F16 || scales.spec.shape.size() != 1u ||
-            scales.spec.shape[0] != n_srd || scales.bytes != n_srd * 2u) {
+            scales.spec.shape[0] != n || scales.bytes != n * 2u) {
             return Status::invalid_argument(
-                ("invalid srd scales tensor: " + scales_name).c_str(), __FILE__, __LINE__);
+                ("invalid srdt_v3 scales tensor: " + scales_name).c_str(), __FILE__, __LINE__);
         }
-        out.codes = make_ref(payload_name, "I32", payload.data, payload.bytes, with_crc);
+        out.codes = make_ref(payload_name, "U8", payload.data, payload.bytes, with_crc);
         out.metadata1 = make_ref(scales_name, "FP16", scales.data, scales.bytes, with_crc);
         source.shard_for_physical[payload_name] = shards.shard_for_tensor.at(payload_name);
         source.shard_for_physical[scales_name] = shards.shard_for_tensor.at(scales_name);
-    }
+    } else {
+        if (n_srd > 0u) {
+            const std::string payload_name = prefix + ".weight_payload";
+            const std::string scales_name = prefix + ".scales";
+            LoadedHfTensor payload, scales;
+            st = load_hf_tensor(shards, payload_name, payload);
+            if (!st.ok()) return st;
+            st = load_hf_tensor(shards, scales_name, scales);
+            if (!st.ok()) return st;
+            if (payload.spec.dtype != shelf::io::SType::I32 || payload.spec.shape.size() != 3u ||
+                payload.spec.shape[0] != n_srd || payload.spec.shape[1] != k_blocks ||
+                payload.spec.shape[2] != 4u || payload.bytes != n_srd * k_blocks * 16u) {
+                return Status::invalid_argument(
+                    ("invalid srd weight_payload tensor: " + payload_name).c_str(), __FILE__, __LINE__);
+            }
+            if (scales.spec.dtype != shelf::io::SType::F16 || scales.spec.shape.size() != 1u ||
+                scales.spec.shape[0] != n_srd || scales.bytes != n_srd * 2u) {
+                return Status::invalid_argument(
+                    ("invalid srd scales tensor: " + scales_name).c_str(), __FILE__, __LINE__);
+            }
+            out.codes = make_ref(payload_name, "I32", payload.data, payload.bytes, with_crc);
+            out.metadata1 = make_ref(scales_name, "FP16", scales.data, scales.bytes, with_crc);
+            source.shard_for_physical[payload_name] = shards.shard_for_tensor.at(payload_name);
+            source.shard_for_physical[scales_name] = shards.shard_for_tensor.at(scales_name);
+        }
 
-    if (dense_rows > 0u) {
-        const std::string dense_q_name = prefix + ".dense_q_i8";
-        const std::string dense_s_name = prefix + ".dense_scales";
-        LoadedHfTensor dense_q, dense_s;
-        st = load_hf_tensor(shards, dense_q_name, dense_q);
-        if (!st.ok()) return st;
-        st = load_hf_tensor(shards, dense_s_name, dense_s);
-        if (!st.ok()) return st;
-        if (dense_q.spec.dtype != shelf::io::SType::I8 || dense_q.spec.shape.size() != 2u ||
-            dense_q.spec.shape[0] != dense_rows || dense_q.spec.shape[1] != k ||
-            dense_q.bytes != dense_rows * k) {
-            return Status::invalid_argument(
-                ("invalid srd dense_q_i8 tensor: " + dense_q_name).c_str(), __FILE__, __LINE__);
+        if (dense_rows > 0u) {
+            const std::string dense_q_name = prefix + ".dense_q_i8";
+            const std::string dense_s_name = prefix + ".dense_scales";
+            LoadedHfTensor dense_q, dense_s;
+            st = load_hf_tensor(shards, dense_q_name, dense_q);
+            if (!st.ok()) return st;
+            st = load_hf_tensor(shards, dense_s_name, dense_s);
+            if (!st.ok()) return st;
+            if (dense_q.spec.dtype != shelf::io::SType::I8 || dense_q.spec.shape.size() != 2u ||
+                dense_q.spec.shape[0] != dense_rows || dense_q.spec.shape[1] != k ||
+                dense_q.bytes != dense_rows * k) {
+                return Status::invalid_argument(
+                    ("invalid srd dense_q_i8 tensor: " + dense_q_name).c_str(), __FILE__, __LINE__);
+            }
+            if (dense_s.spec.dtype != shelf::io::SType::F16 || dense_s.spec.shape.size() != 1u ||
+                dense_s.spec.shape[0] != dense_rows || dense_s.bytes != dense_rows * 2u) {
+                return Status::invalid_argument(
+                    ("invalid srd dense_scales tensor: " + dense_s_name).c_str(), __FILE__, __LINE__);
+            }
+            out.metadata2 = make_ref(dense_q_name, "I8", dense_q.data, dense_q.bytes, with_crc);
+            out.metadata3 = make_ref(dense_s_name, "FP16", dense_s.data, dense_s.bytes, with_crc);
+            source.shard_for_physical[dense_q_name] = shards.shard_for_tensor.at(dense_q_name);
+            source.shard_for_physical[dense_s_name] = shards.shard_for_tensor.at(dense_s_name);
         }
-        if (dense_s.spec.dtype != shelf::io::SType::F16 || dense_s.spec.shape.size() != 1u ||
-            dense_s.spec.shape[0] != dense_rows || dense_s.bytes != dense_rows * 2u) {
-            return Status::invalid_argument(
-                ("invalid srd dense_scales tensor: " + dense_s_name).c_str(), __FILE__, __LINE__);
-        }
-        out.metadata2 = make_ref(dense_q_name, "I8", dense_q.data, dense_q.bytes, with_crc);
-        out.metadata3 = make_ref(dense_s_name, "FP16", dense_s.data, dense_s.bytes, with_crc);
-        source.shard_for_physical[dense_q_name] = shards.shard_for_tensor.at(dense_q_name);
-        source.shard_for_physical[dense_s_name] = shards.shard_for_tensor.at(dense_s_name);
     }
 
     if (has_inv_row_perm) {
@@ -889,13 +943,19 @@ Status synthesize_srd_tensor(
 
     out.role = "weight";
     out.encoding = QuantizedEncoding::Srd;
-    out.layout = shelf::quantization::manifest::kSrdLayoutName;
+    out.layout = is_v3 ? shelf::quantization::manifest::kSrdtV3LayoutName
+                       : shelf::quantization::manifest::kSrdLayoutName;
     out.logical_shape = {static_cast<int64_t>(n), static_cast<int64_t>(k)};
     out.k_padded = k;
     out.srd_dense_rows = static_cast<uint32_t>(dense_rows);
     out.srd_had_k = had_k;
     out.srd_had_n = had_n;
     out.srd_dmode = dmode;
+    out.srd_trellis_version = trellis_version;
+    out.srd_base_bits = base_bits;
+    out.srd_mid_rows = static_cast<uint32_t>(mid_rows);
+    out.srd_base_rows = static_cast<uint32_t>(base_rows);
+    out.srd_two_pass_h128 = two_pass_h128;
     out.marker = make_ref(codebook_name, "I32", codebook.data, codebook.bytes, with_crc);
     source.shard_for_physical[codebook_name] = shards.shard_for_tensor.at(codebook_name);
     return Status::make_ok();
