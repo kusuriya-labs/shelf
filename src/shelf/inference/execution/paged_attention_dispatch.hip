@@ -886,6 +886,26 @@ PhysicalResolveStatus append_prefill_region(
     if (k.variant == PhysicalPagedAttentionVariant::Fp8E4M3Prefill &&
         a.common.block_mask == nullptr)
         k.max_visible_tokens = max_visible_tokens;
+    if (k.variant == PhysicalPagedAttentionVariant::SrKvPrefill &&
+        ctx.decode_attn_partials != nullptr &&
+        a.common.block_mask == nullptr) {
+        const uint64_t required =
+            ::shelf::kernel::sr_kv_prefill_splitkv_scratch_bytes(
+                region.rows, region.q_heads, region.kv_heads,
+                region.head_dim, 128u);
+        if (required <= ctx.decode_attn_partial_bytes) {
+            k.partials = reinterpret_cast<uint64_t>(ctx.decode_attn_partials);
+            k.blocks_per_head = ctx.decode_attn_partial_bytes;
+            const uint64_t capacity = static_cast<uint64_t>(
+                region.block_table_stride) * region.page_tokens;
+            const uint64_t visible = max_visible_tokens != 0u
+                ? max_visible_tokens
+                : (ctx.spec.max_visible_tokens != 0u ? ctx.spec.max_visible_tokens : capacity);
+            k.splits = static_cast<uint32_t>(std::min<uint64_t>(
+                visible, UINT32_MAX));
+            k.min_visible_tokens = ctx.spec.min_visible_tokens;
+        }
+    }
     if (k.variant == PhysicalPagedAttentionVariant::RotG4Prefill &&
         ctx.decode_attn_partials != nullptr) {
         const uint64_t required =
@@ -1261,20 +1281,27 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                         k.sink_slots, k.sink_slot_tokens, k.sr_kv_format},
                     reinterpret_cast<const float*>(k.partials), k.splits, stream);
                 break;
-            case PhysicalPagedAttentionVariant::SrKvPrefill:
-                herr = ::shelf::kernel::launch_attention_paged_sr_kv_prefill(
-                    k.common,
-                    ::shelf::kernel::SrKvAttentionDeviceView{
-                        reinterpret_cast<const uint8_t*>(k.k_pool),
-                        reinterpret_cast<const uint8_t*>(k.v_pool),
-                        reinterpret_cast<const uint16_t*>(k.k_extra_pool),
-                        reinterpret_cast<const uint16_t*>(k.v_extra_pool),
-                        reinterpret_cast<const uint32_t*>(k.page_sink_ids),
-                        reinterpret_cast<const float*>(k.sr_kv_stats_pool),
-                        reinterpret_cast<const uint32_t*>(k.sr_kv_stats_state),
-                        k.sink_slots, k.sink_slot_tokens, k.sr_kv_format},
-                    stream);
+            case PhysicalPagedAttentionVariant::SrKvPrefill: {
+                const ::shelf::kernel::SrKvAttentionDeviceView sr_view{
+                    reinterpret_cast<const uint8_t*>(k.k_pool),
+                    reinterpret_cast<const uint8_t*>(k.v_pool),
+                    reinterpret_cast<const uint16_t*>(k.k_extra_pool),
+                    reinterpret_cast<const uint16_t*>(k.v_extra_pool),
+                    reinterpret_cast<const uint32_t*>(k.page_sink_ids),
+                    reinterpret_cast<const float*>(k.sr_kv_stats_pool),
+                    reinterpret_cast<const uint32_t*>(k.sr_kv_stats_state),
+                    k.sink_slots, k.sink_slot_tokens, k.sr_kv_format};
+                if (k.partials != 0u) {
+                    herr = ::shelf::kernel::launch_attention_paged_sr_kv_prefill_splitkv(
+                        k.common, sr_view,
+                        reinterpret_cast<void*>(k.partials),
+                        k.blocks_per_head, k.splits, k.min_visible_tokens, stream);
+                } else {
+                    herr = ::shelf::kernel::launch_attention_paged_sr_kv_prefill(
+                        k.common, sr_view, stream);
+                }
                 break;
+            }
             case PhysicalPagedAttentionVariant::RotG4Split:
                 herr = ::shelf::kernel::launch_attention_paged_rotg4_split(
                     k.common, reinterpret_cast<const uint8_t*>(k.k_pool),

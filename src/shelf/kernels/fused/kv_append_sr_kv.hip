@@ -113,8 +113,8 @@ void sr_kv_online_stats_kernel(
     SrKvAppendDeviceView view) {
     __shared__ float s_buf[kHeadDim];
     __shared__ double s_var[kHeadDim];
-    __shared__ uint32_t s_any_ge16;
-    __shared__ uint32_t s_min_pos;
+    __shared__ uint32_t s_cnt[kHeadDim];
+    __shared__ uint32_t s_min[kHeadDim];
 
     const uint32_t kv_head = static_cast<uint32_t>(blockIdx.x);
     const uint32_t seq_slot = static_cast<uint32_t>(blockIdx.y);
@@ -136,27 +136,35 @@ void sr_kv_online_stats_kernel(
         kv_head;
     if (view.stats_state[state_idx] != 0u) return;
 
-    if (d == 0u) {
-        uint32_t cnt = 0u;
-        uint32_t minp = 0xFFFFFFFFu;
-        for (uint32_t r = 0u; r < common.rows; ++r) {
-            if (common.row_sequence_slots[r] == seq_slot) {
-                const uint32_t p = common.row_positions[r];
-                if (p < minp) minp = p;
-                if (p >= view.format.sink_tokens) ++cnt;
-            }
+    uint32_t local_cnt = 0u;
+    uint32_t local_min = 0xFFFFFFFFu;
+    for (uint32_t r = d; r < common.rows; r += kHeadDim) {
+        if (common.row_sequence_slots[r] == seq_slot) {
+            const uint32_t p = common.row_positions[r];
+            if (p < local_min) local_min = p;
+            if (p >= view.format.sink_tokens) ++local_cnt;
         }
-        s_any_ge16 = cnt;
-        s_min_pos = minp;
     }
+    s_cnt[d] = local_cnt;
+    s_min[d] = local_min;
     __syncthreads();
 
-    const uint32_t n_ge16 = s_any_ge16;
+    for (uint32_t stride = kHeadDim >> 1u; stride > 0u; stride >>= 1u) {
+        if (d < stride) {
+            s_cnt[d] += s_cnt[d + stride];
+            if (s_min[d + stride] < s_min[d]) s_min[d] = s_min[d + stride];
+        }
+        __syncthreads();
+    }
+
+    const uint32_t n_ge16 = s_cnt[0];
     if (n_ge16 == 0u) return;
-    const uint32_t min_pos = s_min_pos;
+    const uint32_t min_pos = s_min[0];
 
     double sk = 0.0, sk2 = 0.0, sv = 0.0, sv2 = 0.0;
+    float sk_b = 0.0f, sk2_b = 0.0f, sv_b = 0.0f, sv2_b = 0.0f;
     uint32_t n_tot = 0u;
+    uint32_t b_cnt = 0u;
     for (uint32_t r = 0u; r < common.rows; ++r) {
         if (common.row_sequence_slots[r] == seq_slot &&
             common.row_positions[r] >= view.format.sink_tokens) {
@@ -166,12 +174,30 @@ void sr_kv_online_stats_kernel(
             const float vv = clamp_bf16_val(
                 common.v_input[static_cast<uint64_t>(r) * common.v_row_stride +
                                static_cast<uint64_t>(kv_head) * kHeadDim + d]);
-            sk += static_cast<double>(kv);
-            sk2 += static_cast<double>(kv) * static_cast<double>(kv);
-            sv += static_cast<double>(vv);
-            sv2 += static_cast<double>(vv) * static_cast<double>(vv);
+            sk_b += kv;
+            sk2_b = fmaf(kv, kv, sk2_b);
+            sv_b += vv;
+            sv2_b = fmaf(vv, vv, sv2_b);
             ++n_tot;
+            ++b_cnt;
+            if (b_cnt == 64u) {
+                sk += static_cast<double>(sk_b);
+                sk2 += static_cast<double>(sk2_b);
+                sv += static_cast<double>(sv_b);
+                sv2 += static_cast<double>(sv2_b);
+                sk_b = 0.0f;
+                sk2_b = 0.0f;
+                sv_b = 0.0f;
+                sv2_b = 0.0f;
+                b_cnt = 0u;
+            }
         }
+    }
+    if (b_cnt > 0u) {
+        sk += static_cast<double>(sk_b);
+        sk2 += static_cast<double>(sk2_b);
+        sv += static_cast<double>(sv_b);
+        sv2 += static_cast<double>(sv2_b);
     }
 
     const uint64_t sink_elems_tok = static_cast<uint64_t>(common.kv_heads) * kHeadDim;
@@ -399,18 +425,31 @@ template <uint32_t kHeadDim, uint32_t kBits, bool kIsV, SrKVSeedMode kMode>
 __global__ __launch_bounds__(128)
 void kv_append_sr_kv_plane_kernel(
     KvAppendCommonArgs common,
-    SrKvAppendDeviceView view,
-    uint32_t total_tasks) {
+    SrKvAppendDeviceView view) {
     using Tr = SrKvEncTraits<kBits, kIsV, kMode>;
     constexpr uint32_t kLutSize = Tr::kLutG * Tr::kLutG;
     constexpr uint32_t kElemsPerLane = kHeadDim / 32u;
     constexpr uint32_t kD32 = kHeadDim / 32u;
+    constexpr uint32_t kSubBlocks = kD32 * 2u;
     constexpr uint32_t kSalt = kIsV ? detail::rotg4::kSaltVO : detail::rotg4::kSaltKQ;
+    constexpr uint32_t kPlaneBytes = sr_kv_plane_page_bytes(kBits, kHeadDim);
+    constexpr uint32_t kSeedHi2Base = (kBits == 3u) ? (kD32 * 192u) : (kD32 * 256u);
+    constexpr uint32_t kSvecBase = (kBits == 3u) ? (kD32 * 200u) : (kD32 * 264u);
 
     __shared__ uint8_t s_j1[kLutSize];
     __shared__ float s_tb[Tr::kBase * 2u];
+    __shared__ __half2 s_tb_h2[Tr::kBase];
+    __shared__ uint8_t s_hi2[kSubBlocks][16];
+    __shared__ uint32_t s_full_page;
+    __shared__ uint32_t s_page_id;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row_base = static_cast<uint32_t>(blockIdx.x) * 16u;
+    const uint32_t kv_head = static_cast<uint32_t>(blockIdx.y);
+    if (row_base >= common.rows || kv_head >= common.kv_heads) return;
+
     const uint8_t* g_lut = Tr::lut_const();
     for (uint32_t i = tid; i < kLutSize; i += 128u) {
         s_j1[i] = g_lut[i];
@@ -419,173 +458,47 @@ void kv_append_sr_kv_plane_kernel(
     for (uint32_t i = tid; i < Tr::kBase * 2u; i += 128u) {
         s_tb[i] = g_tb[i];
     }
+    constexpr float kH2Scale = kIsV ? 1.0f : (1.0f / 64.0f);
+    if (tid < Tr::kBase) {
+        s_tb_h2[tid] = __floats2half2_rn(g_tb[tid * 2u] * kH2Scale, g_tb[tid * 2u + 1u] * kH2Scale);
+    }
+    if (tid == 0u) {
+        uint32_t ok = (row_base + 16u <= common.rows) ? 1u : 0u;
+        uint32_t pg_id = common.num_pages;
+        if (ok != 0u) {
+            const uint32_t sl0 = common.row_sequence_slots[row_base];
+            const uint32_t p0 = common.row_positions[row_base];
+            if (sl0 >= common.max_sequences || (p0 & 15u) != 0u ||
+                (p0 >> 4u) >= common.block_table_stride) {
+                ok = 0u;
+            } else {
+                pg_id = common.block_tables
+                    [static_cast<uint64_t>(sl0) * common.block_table_stride + (p0 >> 4u)];
+                if (pg_id >= common.num_pages) {
+                    ok = 0u;
+                } else {
+                    for (uint32_t t = 1u; t < 16u; ++t) {
+                        if (common.row_sequence_slots[row_base + t] != sl0 ||
+                            common.row_positions[row_base + t] != p0 + t) {
+                            ok = 0u;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        s_full_page = ok;
+        s_page_id = pg_id;
+    }
     __syncthreads();
 
-    const uint32_t wave = tid >> 5u;
-    const uint32_t lane = tid & 31u;
-    const uint32_t task = static_cast<uint32_t>(blockIdx.x) * 4u + wave;
-    if (task >= total_tasks) return;
-
-    const uint32_t kv_head = task % common.kv_heads;
-    const uint32_t row = task / common.kv_heads;
-    if (row >= common.rows) return;
-
-    const uint32_t slot = common.row_sequence_slots[row];
-    if (slot >= common.max_sequences) return;
-    const uint32_t pos = common.row_positions[row];
-    const uint32_t page_idx = pos >> 4u;
-    if (page_idx >= common.block_table_stride) return;
-    const uint32_t* bt =
-        common.block_tables + static_cast<uint64_t>(slot) * common.block_table_stride;
-    const uint32_t page = bt[page_idx];
-    if (page >= common.num_pages) return;
-    const uint32_t tok_in_page = pos & 15u;
-
-    const uint32_t page0 = bt[0];
-    const uint32_t sid0 =
-        (page0 < common.num_pages && view.page_sink_ids != nullptr)
-            ? view.page_sink_ids[page0]
-            : 0xFFFFFFFFu;
-    const bool use_stats =
-        sid0 < view.sink_slots && view.stats_pool != nullptr && view.stats_state != nullptr &&
-        view.stats_state[(static_cast<uint64_t>(sid0) * common.num_attention_layers + common.layer) *
-                             common.kv_heads +
-                         kv_head] != 0u;
-
-    const float* stat_mu = nullptr;
-    const float* stat_u = nullptr;
-    if (use_stats) {
-        const uint64_t sbase =
-            ((static_cast<uint64_t>(sid0) * common.num_attention_layers + common.layer) *
-                 common.kv_heads +
-             kv_head) *
-            (4u * kHeadDim);
-        stat_mu = view.stats_pool + sbase + (kIsV ? 2u : 0u) * kHeadDim;
-        stat_u = view.stats_pool + sbase + (kIsV ? 3u : 1u) * kHeadDim;
-    }
-
-    const bf16_t* src_row = kIsV
-        ? (common.v_input + static_cast<uint64_t>(row) * common.v_row_stride)
-        : (common.k_input + static_cast<uint64_t>(row) * common.k_row_stride);
-    const bf16_t* src_vec =
-        src_row + static_cast<uint64_t>(kv_head) * kHeadDim + lane * kElemsPerLane;
-
-    float x[kElemsPerLane];
-#pragma unroll
-    for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
-        const uint32_t dim = lane * kElemsPerLane + j;
-        const float val = clamp_bf16_val(src_vec[j]);
-        x[j] = use_stats ? ((val - stat_mu[dim]) * stat_u[dim])
-                         : (val * detail::rotg4::sign_of(dim, kSalt));
-    }
-
-    if constexpr (kHeadDim == 256u) {
-        detail::rotg4::wht32_warp(x, lane);
-    } else {
-        detail::rotg4::wht128_warp(x, lane);
-    }
-
-#pragma unroll
-    for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
-        x[j] = fminf(65504.0f, fmaxf(-65504.0f, x[j]));
-    }
-
-    if (pos < view.format.sink_tokens && view.page_sink_ids != nullptr &&
-        view.sink_slots > 0u && tok_in_page < view.sink_slot_tokens) {
-        const uint32_t sid = view.page_sink_ids[page];
-        if (sid < view.sink_slots) {
-            uint16_t* sink_base = kIsV ? view.v_sink_pool : view.k_sink_pool;
-            if (sink_base != nullptr) {
-                const uint64_t sink_elems_tok =
-                    static_cast<uint64_t>(common.kv_heads) * kHeadDim;
-                const uint64_t sink_elems_slot =
-                    static_cast<uint64_t>(view.sink_slot_tokens) * sink_elems_tok;
-                const uint64_t sink_elems_layer =
-                    static_cast<uint64_t>(view.sink_slots) * sink_elems_slot;
-                uint16_t* dst = sink_base +
-                    static_cast<uint64_t>(common.layer) * sink_elems_layer +
-                    static_cast<uint64_t>(sid) * sink_elems_slot +
-                    static_cast<uint64_t>(tok_in_page) * sink_elems_tok +
-                    static_cast<uint64_t>(kv_head) * kHeadDim + lane * kElemsPerLane;
-                uint16_t hbuf[kElemsPerLane];
-#pragma unroll
-                for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
-                    hbuf[j] = __half_as_ushort(__float2half(x[j]));
-                }
-                __builtin_memcpy(dst, hbuf, sizeof(hbuf));
-            }
-        }
-    }
-
-    constexpr uint32_t kPlaneBytes = sr_kv_plane_page_bytes(kBits, kHeadDim);
-    uint8_t* plane_page = (kIsV ? view.v_pool : view.k_pool) +
-        ((static_cast<uint64_t>(common.layer) * common.num_pages + page) * common.kv_heads +
-         kv_head) *
-            kPlaneBytes;
-
-    float sq = 0.0f;
-    float amax = 0.0f;
-#pragma unroll
-    for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
-        sq = fmaf(x[j], x[j], sq);
-        amax = fmaxf(amax, fabsf(x[j]));
-    }
-    sq += __shfl_xor(sq, 1, 32);
-    sq += __shfl_xor(sq, 2, 32);
-    sq += __shfl_xor(sq, 4, 32);
-    sq += __shfl_xor(sq, 8, 32);
-    sq += __shfl_xor(sq, 16, 32);
-    amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
-    amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
-
-    constexpr uint32_t kSeedHi2Base = (kBits == 3u) ? (kD32 * 192u) : (kD32 * 256u);
-    constexpr uint32_t kSvecBase = (kBits == 3u) ? (kD32 * 200u) : (kD32 * 264u);
-
-    if (amax == 0.0f) {
-        if (lane == 0u) {
-            *reinterpret_cast<uint16_t*>(plane_page + kSvecBase + tok_in_page * 2u) = 0u;
-        }
-        if (lane < kD32 * 2u) {
-            const uint32_t d32 = lane >> 1u;
-            const uint32_t sub = lane & 1u;
-            const uint32_t blk_idx = (d32 * 2u + sub) * 16u + tok_in_page;
-            if constexpr (kBits == 3u) {
-                reinterpret_cast<uint32_t*>(plane_page)[blk_idx] = 0u;
-                reinterpret_cast<uint16_t*>(plane_page + kD32 * 128u)[blk_idx] = 0u;
-            } else {
-                reinterpret_cast<uint2*>(plane_page)[blk_idx] = make_uint2(0u, 0u);
-            }
-            atomic_update_hi2(
-                reinterpret_cast<uint32_t*>(plane_page + kSeedHi2Base) + lane,
-                tok_in_page, 0u);
-        }
-        return;
-    }
-
-    const float rms = sqrtf(sq * (1.0f / static_cast<float>(kHeadDim)));
-    const float s_raw = fminf(65504.0f, fmaxf(1e-7f, fmaxf(rms * Tr::kCMult, amax / Tr::kMaxRec)));
-    const __half s_h = __float2half(s_raw);
-    const float s_vec = __half2float(s_h);
-    const float inv_s = 1.0f / s_vec;
-    if (lane == 0u) {
-        *reinterpret_cast<uint16_t*>(plane_page + kSvecBase + tok_in_page * 2u) =
-            __half_as_ushort(s_h);
-    }
-
-#pragma unroll
-    for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
-        x[j] *= inv_s;
-    }
-
+    const bool full_page = (s_full_page != 0u);
     const float* c_td = Tr::td_const();
     const uint8_t* c_nbr = Tr::nbr_const();
 
-    auto lut_err8 = [&](const float y8[8], uint32_t s) -> float {
+    auto lut_err8_h2 = [&](const float y8[8], uint32_t s) -> float {
         const float* td = c_td + s * 8u;
-        float err = 0.0f;
+        __half2 err2 = __float2half2_rn(0.0f);
 #pragma unroll
         for (uint32_t p = 0u; p < 4u; ++p) {
             const float ax = fabsf(y8[2u * p] - td[2u * p]);
@@ -594,12 +507,14 @@ void kv_append_sr_kv_plane_kernel(
             int gy = static_cast<int>(ay * Tr::kInvStep);
             gx = gx < 0 ? 0 : (gx >= static_cast<int>(Tr::kLutG) ? static_cast<int>(Tr::kLutG) - 1 : gx);
             gy = gy < 0 ? 0 : (gy >= static_cast<int>(Tr::kLutG) ? static_cast<int>(Tr::kLutG) - 1 : gy);
-            const uint32_t j = static_cast<uint32_t>(s_j1[static_cast<uint32_t>(gy) * Tr::kLutG + static_cast<uint32_t>(gx)]);
-            const float dx = ax - s_tb[j * 2u];
-            const float dy = ay - s_tb[j * 2u + 1u];
-            err = fmaf(dx, dx, fmaf(dy, dy, err));
+            const uint32_t j =
+                static_cast<uint32_t>(s_j1[static_cast<uint32_t>(gy) * Tr::kLutG + static_cast<uint32_t>(gx)]);
+            const __half2 a2 = __floats2half2_rn(ax * kH2Scale, ay * kH2Scale);
+            const __half2 d2 = __hsub2(a2, s_tb_h2[j]);
+            err2 = __hfma2(d2, d2, err2);
         }
-        return err;
+        const float2 ef = __half22float2(err2);
+        return ef.x + ef.y;
     };
 
     auto confirm_pair = [&](float y0, float y1, float t0, float t1) -> uint32_t {
@@ -625,7 +540,8 @@ void kv_append_sr_kv_plane_kernel(
             int gy = static_cast<int>(ay * Tr::kInvStep);
             gx = gx < 0 ? 0 : (gx >= static_cast<int>(Tr::kLutG) ? static_cast<int>(Tr::kLutG) - 1 : gx);
             gy = gy < 0 ? 0 : (gy >= static_cast<int>(Tr::kLutG) ? static_cast<int>(Tr::kLutG) - 1 : gy);
-            const uint32_t j0 = static_cast<uint32_t>(s_j1[static_cast<uint32_t>(gy) * Tr::kLutG + static_cast<uint32_t>(gx)]);
+            const uint32_t j0 =
+                static_cast<uint32_t>(s_j1[static_cast<uint32_t>(gy) * Tr::kLutG + static_cast<uint32_t>(gx)]);
             const uint32_t cands[3] = {j0, c_nbr[j0 * 2u], c_nbr[j0 * 2u + 1u]};
             float best_d2 = 1e30f;
 #pragma unroll
@@ -646,136 +562,328 @@ void kv_append_sr_kv_plane_kernel(
         return best_j | (sgn0 << kSgnShift) | (sgn1 << (kSgnShift + 1u));
     };
 
-    for (uint32_t d32 = 0u; d32 < kD32; ++d32) {
-        for (uint32_t sub = 0u; sub < 2u; ++sub) {
-            float yA[8], yB[8];
-            if constexpr (kHeadDim == 256u) {
-                const int laneA = static_cast<int>(d32 * 4u + sub);
-                const int laneB = static_cast<int>(d32 * 4u + 2u + sub);
+    for (uint32_t tok_step = 0u; tok_step < 4u; ++tok_step) {
+        const uint32_t local_t = tok_step * 4u + wave;
+        const uint32_t row = row_base + local_t;
+        if (row >= common.rows) continue;
+
+        const uint32_t slot = common.row_sequence_slots[row];
+        if (slot >= common.max_sequences) continue;
+        const uint32_t pos = common.row_positions[row];
+        const uint32_t page_idx = pos >> 4u;
+        if (page_idx >= common.block_table_stride) continue;
+        const uint32_t* bt =
+            common.block_tables + static_cast<uint64_t>(slot) * common.block_table_stride;
+        const uint32_t page = full_page ? s_page_id : bt[page_idx];
+        if (page >= common.num_pages) continue;
+        const uint32_t tok_in_page = pos & 15u;
+
+        const uint32_t page0 = bt[0];
+        const uint32_t sid0 =
+            (page0 < common.num_pages && view.page_sink_ids != nullptr)
+                ? view.page_sink_ids[page0]
+                : 0xFFFFFFFFu;
+        const bool use_stats =
+            sid0 < view.sink_slots && view.stats_pool != nullptr && view.stats_state != nullptr &&
+            view.stats_state[(static_cast<uint64_t>(sid0) * common.num_attention_layers + common.layer) *
+                                 common.kv_heads +
+                             kv_head] != 0u;
+
+        const float* stat_mu = nullptr;
+        const float* stat_u = nullptr;
+        if (use_stats) {
+            const uint64_t sbase =
+                ((static_cast<uint64_t>(sid0) * common.num_attention_layers + common.layer) *
+                     common.kv_heads +
+                 kv_head) *
+                (4u * kHeadDim);
+            stat_mu = view.stats_pool + sbase + (kIsV ? 2u : 0u) * kHeadDim;
+            stat_u = view.stats_pool + sbase + (kIsV ? 3u : 1u) * kHeadDim;
+        }
+
+        const bf16_t* src_row = kIsV
+            ? (common.v_input + static_cast<uint64_t>(row) * common.v_row_stride)
+            : (common.k_input + static_cast<uint64_t>(row) * common.k_row_stride);
+        const bf16_t* src_vec =
+            src_row + static_cast<uint64_t>(kv_head) * kHeadDim + lane * kElemsPerLane;
+
+        float x[kElemsPerLane];
 #pragma unroll
-                for (uint32_t i = 0u; i < 8u; ++i) {
-                    yA[i] = __shfl(x[i], laneA, 32);
-                    yB[i] = __shfl(x[i], laneB, 32);
-                }
-            } else {
-                const int laneA0 = static_cast<int>(d32 * 8u + sub * 2u);
-                const int laneA1 = laneA0 + 1;
-                const int laneB0 = static_cast<int>(d32 * 8u + 4u + sub * 2u);
-                const int laneB1 = laneB0 + 1;
+        for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
+            const uint32_t dim = lane * kElemsPerLane + j;
+            const float val = clamp_bf16_val(src_vec[j]);
+            x[j] = use_stats ? ((val - stat_mu[dim]) * stat_u[dim])
+                             : (val * detail::rotg4::sign_of(dim, kSalt));
+        }
+
+        if constexpr (kHeadDim == 256u) {
+            detail::rotg4::wht32_warp(x, lane);
+        } else {
+            detail::rotg4::wht128_warp(x, lane);
+        }
+
 #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    yA[i] = __shfl(x[i], laneA0, 32);
-                    yA[4u + i] = __shfl(x[i], laneA1, 32);
-                    yB[i] = __shfl(x[i], laneB0, 32);
-                    yB[4u + i] = __shfl(x[i], laneB1, 32);
+        for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
+            x[j] = fminf(65504.0f, fmaxf(-65504.0f, x[j]));
+        }
+
+        if (pos < view.format.sink_tokens && view.page_sink_ids != nullptr &&
+            view.sink_slots > 0u && tok_in_page < view.sink_slot_tokens) {
+            const uint32_t sid = view.page_sink_ids[page];
+            if (sid < view.sink_slots) {
+                uint16_t* sink_base = kIsV ? view.v_sink_pool : view.k_sink_pool;
+                if (sink_base != nullptr) {
+                    const uint64_t sink_elems_tok =
+                        static_cast<uint64_t>(common.kv_heads) * kHeadDim;
+                    const uint64_t sink_elems_slot =
+                        static_cast<uint64_t>(view.sink_slot_tokens) * sink_elems_tok;
+                    const uint64_t sink_elems_layer =
+                        static_cast<uint64_t>(view.sink_slots) * sink_elems_slot;
+                    uint16_t* dst = sink_base +
+                        static_cast<uint64_t>(common.layer) * sink_elems_layer +
+                        static_cast<uint64_t>(sid) * sink_elems_slot +
+                        static_cast<uint64_t>(tok_in_page) * sink_elems_tok +
+                        static_cast<uint64_t>(kv_head) * kHeadDim + lane * kElemsPerLane;
+                    uint16_t hbuf[kElemsPerLane];
+#pragma unroll
+                    for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
+                        hbuf[j] = __half_as_ushort(__float2half(x[j]));
+                    }
+                    __builtin_memcpy(dst, hbuf, sizeof(hbuf));
                 }
             }
+        }
 
-            uint32_t win_sA = 0u, win_sB = 0u, snA = 0u, snB = 0u, hi2 = 0u;
-            if constexpr (kMode == SrKVSeedMode::Indep5) {
-                float eA = lut_err8(yA, lane);
-                uint32_t iA = lane;
-                float eB = lut_err8(yB, lane);
-                uint32_t iB = lane;
+        uint8_t* plane_page = (kIsV ? view.v_pool : view.k_pool) +
+            ((static_cast<uint64_t>(common.layer) * common.num_pages + page) * common.kv_heads +
+             kv_head) *
+                kPlaneBytes;
+
+        float sq = 0.0f;
+        float amax = 0.0f;
 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    const float oA = __shfl_xor(eA, off, 32);
-                    const uint32_t oiA = __shfl_xor(iA, off, 32);
-                    if (oA < eA || (oA == eA && oiA < iA)) { eA = oA; iA = oiA; }
-                    const float oB = __shfl_xor(eB, off, 32);
-                    const uint32_t oiB = __shfl_xor(iB, off, 32);
-                    if (oB < eB || (oB == eB && oiB < iB)) { eB = oB; iB = oiB; }
-                }
-                win_sA = iA;
-                win_sB = iB;
-                snA = win_sA & 15u;
-                snB = win_sB & 15u;
-                hi2 = ((win_sA >> 4u) & 1u) | (((win_sB >> 4u) & 1u) << 1u);
-            } else {
-                const uint32_t s0 = lane;
-                const uint32_t s1 = lane + 32u;
-                float eA0 = lut_err8(yA, s0);
-                uint32_t aA0 = s0;
-                float eA1 = lut_err8(yA, s1);
-                uint32_t aA1 = s1;
-#pragma unroll
-                for (int off = 8; off > 0; off >>= 1) {
-                    const float o0 = __shfl_xor(eA0, off, 32);
-                    const uint32_t oa0 = __shfl_xor(aA0, off, 32);
-                    if (o0 < eA0 || (o0 == eA0 && oa0 < aA0)) { eA0 = o0; aA0 = oa0; }
-                    const float o1 = __shfl_xor(eA1, off, 32);
-                    const uint32_t oa1 = __shfl_xor(aA1, off, 32);
-                    if (o1 < eA1 || (o1 == eA1 && oa1 < aA1)) { eA1 = o1; aA1 = oa1; }
-                }
-                const float mA0 = __shfl(eA0, 0, 32);
-                const uint32_t argA0 = __shfl(aA0, 0, 32);
-                const float mA1 = __shfl(eA0, 16, 32);
-                const uint32_t argA1 = __shfl(aA0, 16, 32);
-                const float mA2 = __shfl(eA1, 0, 32);
-                const uint32_t argA2 = __shfl(aA1, 0, 32);
-                const float mA3 = __shfl(eA1, 16, 32);
-                const uint32_t argA3 = __shfl(aA1, 16, 32);
+        for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
+            sq = fmaf(x[j], x[j], sq);
+            amax = fmaxf(amax, fabsf(x[j]));
+        }
+        sq += __shfl_xor(sq, 1, 32);
+        sq += __shfl_xor(sq, 2, 32);
+        sq += __shfl_xor(sq, 4, 32);
+        sq += __shfl_xor(sq, 8, 32);
+        sq += __shfl_xor(sq, 16, 32);
+        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 8, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 16, 32));
 
-                const float eB0 = lut_err8(yB, s0);
-                const float eB1 = lut_err8(yB, s1);
-                float eB = (eB1 < eB0) ? eB1 : eB0;
-                uint32_t aB = (eB1 < eB0) ? s1 : s0;
-#pragma unroll
-                for (int off = 16; off >= 4; off >>= 1) {
-                    const float oB = __shfl_xor(eB, off, 32);
-                    const uint32_t oaB = __shfl_xor(aB, off, 32);
-                    if (oB < eB || (oB == eB && oaB < aB)) { eB = oB; aB = oaB; }
-                }
-                const float tot0 = mA0 + __shfl(eB, 0, 32);
-                const float tot1 = mA1 + __shfl(eB, 1, 32);
-                const float tot2 = mA2 + __shfl(eB, 2, 32);
-                const float tot3 = mA3 + __shfl(eB, 3, 32);
-                float best_tot = tot0;
-                uint32_t best_g = 0u;
-                win_sA = argA0;
-                if (tot1 < best_tot) { best_tot = tot1; best_g = 1u; win_sA = argA1; }
-                if (tot2 < best_tot) { best_tot = tot2; best_g = 2u; win_sA = argA2; }
-                if (tot3 < best_tot) { best_tot = tot3; best_g = 3u; win_sA = argA3; }
-                win_sB = __shfl(aB, static_cast<int>(best_g), 32);
-                snA = win_sA & 15u;
-                snB = win_sB & 15u;
-                hi2 = (win_sB >> 4u) & 3u;
-            }
-
-            uint32_t my_code = 0u;
-            if (lane < 8u) {
-                const bool is_b = (lane >= 4u);
-                const uint32_t p = lane & 3u;
-                const uint32_t ws = is_b ? win_sB : win_sA;
-                const float* td = c_td + ws * 8u;
-                float yp0 = 0.0f;
-                float yp1 = 0.0f;
-                if (p == 0u) {
-                    yp0 = is_b ? yB[0] : yA[0];
-                    yp1 = is_b ? yB[1] : yA[1];
-                } else if (p == 1u) {
-                    yp0 = is_b ? yB[2] : yA[2];
-                    yp1 = is_b ? yB[3] : yA[3];
-                } else if (p == 2u) {
-                    yp0 = is_b ? yB[4] : yA[4];
-                    yp1 = is_b ? yB[5] : yA[5];
-                } else {
-                    yp0 = is_b ? yB[6] : yA[6];
-                    yp1 = is_b ? yB[7] : yA[7];
-                }
-                my_code = confirm_pair(yp0, yp1, td[2u * p], td[2u * p + 1u]);
-            }
-            const uint32_t cA0 = __shfl(my_code, 0, 32);
-            const uint32_t cA1 = __shfl(my_code, 1, 32);
-            const uint32_t cA2 = __shfl(my_code, 2, 32);
-            const uint32_t cA3 = __shfl(my_code, 3, 32);
-            const uint32_t cB0 = __shfl(my_code, 4, 32);
-            const uint32_t cB1 = __shfl(my_code, 5, 32);
-            const uint32_t cB2 = __shfl(my_code, 6, 32);
-            const uint32_t cB3 = __shfl(my_code, 7, 32);
-
+        if (amax == 0.0f) {
             if (lane == 0u) {
-                const uint32_t blk_idx = (d32 * 2u + sub) * 16u + tok_in_page;
+                *reinterpret_cast<uint16_t*>(plane_page + kSvecBase + tok_in_page * 2u) = 0u;
+            }
+            if (lane < kSubBlocks) {
+                const uint32_t blk_idx = lane * 16u + tok_in_page;
+                if constexpr (kBits == 3u) {
+                    reinterpret_cast<uint32_t*>(plane_page)[blk_idx] = 0u;
+                    reinterpret_cast<uint16_t*>(plane_page + kD32 * 128u)[blk_idx] = 0u;
+                } else {
+                    reinterpret_cast<uint2*>(plane_page)[blk_idx] = make_uint2(0u, 0u);
+                }
+                if (full_page) {
+                    s_hi2[lane][tok_in_page] = 0u;
+                } else {
+                    atomic_update_hi2(
+                        reinterpret_cast<uint32_t*>(plane_page + kSeedHi2Base) + lane,
+                        tok_in_page, 0u);
+                }
+            }
+            continue;
+        }
+
+        const float rms = sqrtf(sq * (1.0f / static_cast<float>(kHeadDim)));
+        const float s_raw = fminf(65504.0f, fmaxf(1e-7f, fmaxf(rms * Tr::kCMult, amax / Tr::kMaxRec)));
+        const __half s_h = __float2half(s_raw);
+        const float s_vec = __half2float(s_h);
+        const float inv_s = 1.0f / s_vec;
+        if (lane == 0u) {
+            *reinterpret_cast<uint16_t*>(plane_page + kSvecBase + tok_in_page * 2u) =
+                __half_as_ushort(s_h);
+        }
+
+#pragma unroll
+        for (uint32_t j = 0u; j < kElemsPerLane; ++j) {
+            x[j] *= inv_s;
+        }
+
+        constexpr uint32_t kBatches = kSubBlocks / 4u;
+        for (uint32_t batch = 0u; batch < kBatches; ++batch) {
+            uint32_t wsA0 = 0u, wsB0 = 0u, snA0 = 0u, snB0 = 0u, hi2_0 = 0u;
+            uint32_t wsA1 = 0u, wsB1 = 0u, snA1 = 0u, snB1 = 0u, hi2_1 = 0u;
+            uint32_t wsA2 = 0u, wsB2 = 0u, snA2 = 0u, snB2 = 0u, hi2_2 = 0u;
+            uint32_t wsA3 = 0u, wsB3 = 0u, snA3 = 0u, snB3 = 0u, hi2_3 = 0u;
+
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const uint32_t sb = batch * 4u + g;
+                const uint32_t d32 = sb >> 1u;
+                const uint32_t sub = sb & 1u;
+                float yA[8], yB[8];
+                if constexpr (kHeadDim == 256u) {
+                    const int laneA = static_cast<int>(d32 * 4u + sub);
+                    const int laneB = static_cast<int>(d32 * 4u + 2u + sub);
+#pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        yA[i] = __shfl(x[i], laneA, 32);
+                        yB[i] = __shfl(x[i], laneB, 32);
+                    }
+                } else {
+                    const int laneA0 = static_cast<int>(d32 * 8u + sub * 2u);
+                    const int laneA1 = laneA0 + 1;
+                    const int laneB0 = static_cast<int>(d32 * 8u + 4u + sub * 2u);
+                    const int laneB1 = laneB0 + 1;
+#pragma unroll
+                    for (uint32_t i = 0u; i < 4u; ++i) {
+                        yA[i] = __shfl(x[i], laneA0, 32);
+                        yA[4u + i] = __shfl(x[i], laneA1, 32);
+                        yB[i] = __shfl(x[i], laneB0, 32);
+                        yB[4u + i] = __shfl(x[i], laneB1, 32);
+                    }
+                }
+
+                uint32_t win_sA = 0u, win_sB = 0u, snA = 0u, snB = 0u, hi2 = 0u;
+                if constexpr (kMode == SrKVSeedMode::Indep5) {
+                    float eA = lut_err8_h2(yA, lane);
+                    uint32_t iA = lane;
+                    float eB = lut_err8_h2(yB, lane);
+                    uint32_t iB = lane;
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        const float oA = __shfl_xor(eA, off, 32);
+                        const uint32_t oiA = __shfl_xor(iA, off, 32);
+                        if (oA < eA || (oA == eA && oiA < iA)) { eA = oA; iA = oiA; }
+                        const float oB = __shfl_xor(eB, off, 32);
+                        const uint32_t oiB = __shfl_xor(iB, off, 32);
+                        if (oB < eB || (oB == eB && oiB < iB)) { eB = oB; iB = oiB; }
+                    }
+                    win_sA = iA;
+                    win_sB = iB;
+                    snA = win_sA & 15u;
+                    snB = win_sB & 15u;
+                    hi2 = ((win_sA >> 4u) & 1u) | (((win_sB >> 4u) & 1u) << 1u);
+                } else {
+                    const uint32_t s0 = lane;
+                    const uint32_t s1 = lane + 32u;
+                    float eA0 = lut_err8_h2(yA, s0);
+                    uint32_t aA0 = s0;
+                    float eA1 = lut_err8_h2(yA, s1);
+                    uint32_t aA1 = s1;
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) {
+                        const float o0 = __shfl_xor(eA0, off, 32);
+                        const uint32_t oa0 = __shfl_xor(aA0, off, 32);
+                        if (o0 < eA0 || (o0 == eA0 && oa0 < aA0)) { eA0 = o0; aA0 = oa0; }
+                        const float o1 = __shfl_xor(eA1, off, 32);
+                        const uint32_t oa1 = __shfl_xor(aA1, off, 32);
+                        if (o1 < eA1 || (o1 == eA1 && oa1 < aA1)) { eA1 = o1; aA1 = oa1; }
+                    }
+                    const float mA0 = __shfl(eA0, 0, 32);
+                    const uint32_t argA0 = __shfl(aA0, 0, 32);
+                    const float mA1 = __shfl(eA0, 16, 32);
+                    const uint32_t argA1 = __shfl(aA0, 16, 32);
+                    const float mA2 = __shfl(eA1, 0, 32);
+                    const uint32_t argA2 = __shfl(aA1, 0, 32);
+                    const float mA3 = __shfl(eA1, 16, 32);
+                    const uint32_t argA3 = __shfl(aA1, 16, 32);
+
+                    const float eB0 = lut_err8_h2(yB, s0);
+                    const float eB1 = lut_err8_h2(yB, s1);
+                    float eB = (eB1 < eB0) ? eB1 : eB0;
+                    uint32_t aB = (eB1 < eB0) ? s1 : s0;
+#pragma unroll
+                    for (int off = 16; off >= 4; off >>= 1) {
+                        const float oB = __shfl_xor(eB, off, 32);
+                        const uint32_t oaB = __shfl_xor(aB, off, 32);
+                        if (oB < eB || (oB == eB && oaB < aB)) { eB = oB; aB = oaB; }
+                    }
+                    const float tot0 = mA0 + __shfl(eB, 0, 32);
+                    const float tot1 = mA1 + __shfl(eB, 1, 32);
+                    const float tot2 = mA2 + __shfl(eB, 2, 32);
+                    const float tot3 = mA3 + __shfl(eB, 3, 32);
+                    float best_tot = tot0;
+                    uint32_t best_g = 0u;
+                    win_sA = argA0;
+                    if (tot1 < best_tot) { best_tot = tot1; best_g = 1u; win_sA = argA1; }
+                    if (tot2 < best_tot) { best_tot = tot2; best_g = 2u; win_sA = argA2; }
+                    if (tot3 < best_tot) { best_tot = tot3; best_g = 3u; win_sA = argA3; }
+                    win_sB = __shfl(aB, static_cast<int>(best_g), 32);
+                    snA = win_sA & 15u;
+                    snB = win_sB & 15u;
+                    hi2 = (win_sB >> 4u) & 3u;
+                }
+
+                if (g == 0u) { wsA0 = win_sA; wsB0 = win_sB; snA0 = snA; snB0 = snB; hi2_0 = hi2; }
+                else if (g == 1u) { wsA1 = win_sA; wsB1 = win_sB; snA1 = snA; snB1 = snB; hi2_1 = hi2; }
+                else if (g == 2u) { wsA2 = win_sA; wsB2 = win_sB; snA2 = snA; snB2 = snB; hi2_2 = hi2; }
+                else { wsA3 = win_sA; wsB3 = win_sB; snA3 = snA; snB3 = snB; hi2_3 = hi2; }
+            }
+
+            const uint32_t grp = lane >> 3u;
+            const uint32_t is_b = (lane >> 2u) & 1u;
+            const uint32_t p = lane & 3u;
+            const uint32_t sb_me = batch * 4u + grp;
+            const uint32_t d32_me = sb_me >> 1u;
+            const uint32_t sub_me = sb_me & 1u;
+
+            float yp0 = 0.0f;
+            float yp1 = 0.0f;
+            if constexpr (kHeadDim == 256u) {
+                const int src_lane = static_cast<int>(d32_me * 4u + is_b * 2u + sub_me);
+                const float v0 = __shfl(x[0], src_lane, 32);
+                const float v1 = __shfl(x[1], src_lane, 32);
+                const float v2 = __shfl(x[2], src_lane, 32);
+                const float v3 = __shfl(x[3], src_lane, 32);
+                const float v4 = __shfl(x[4], src_lane, 32);
+                const float v5 = __shfl(x[5], src_lane, 32);
+                const float v6 = __shfl(x[6], src_lane, 32);
+                const float v7 = __shfl(x[7], src_lane, 32);
+                if (p == 0u) { yp0 = v0; yp1 = v1; }
+                else if (p == 1u) { yp0 = v2; yp1 = v3; }
+                else if (p == 2u) { yp0 = v4; yp1 = v5; }
+                else { yp0 = v6; yp1 = v7; }
+            } else {
+                const int src_lane =
+                    static_cast<int>(d32_me * 8u + is_b * 4u + sub_me * 2u + (p >> 1u));
+                const float v0 = __shfl(x[0], src_lane, 32);
+                const float v1 = __shfl(x[1], src_lane, 32);
+                const float v2 = __shfl(x[2], src_lane, 32);
+                const float v3 = __shfl(x[3], src_lane, 32);
+                if ((p & 1u) == 0u) { yp0 = v0; yp1 = v1; }
+                else { yp0 = v2; yp1 = v3; }
+            }
+
+            uint32_t ws_me = 0u;
+            if (grp == 0u) ws_me = is_b ? wsB0 : wsA0;
+            else if (grp == 1u) ws_me = is_b ? wsB1 : wsA1;
+            else if (grp == 2u) ws_me = is_b ? wsB2 : wsA2;
+            else ws_me = is_b ? wsB3 : wsA3;
+
+            const float* td_me = c_td + ws_me * 8u;
+            const uint32_t my_code = confirm_pair(yp0, yp1, td_me[2u * p], td_me[2u * p + 1u]);
+
+            const uint32_t base_l = grp * 8u;
+            const uint32_t cA0 = __shfl(my_code, static_cast<int>(base_l + 0u), 32);
+            const uint32_t cA1 = __shfl(my_code, static_cast<int>(base_l + 1u), 32);
+            const uint32_t cA2 = __shfl(my_code, static_cast<int>(base_l + 2u), 32);
+            const uint32_t cA3 = __shfl(my_code, static_cast<int>(base_l + 3u), 32);
+            const uint32_t cB0 = __shfl(my_code, static_cast<int>(base_l + 4u), 32);
+            const uint32_t cB1 = __shfl(my_code, static_cast<int>(base_l + 5u), 32);
+            const uint32_t cB2 = __shfl(my_code, static_cast<int>(base_l + 6u), 32);
+            const uint32_t cB3 = __shfl(my_code, static_cast<int>(base_l + 7u), 32);
+
+            if ((lane & 7u) == 0u) {
+                const uint32_t snA = (grp == 0u) ? snA0 : ((grp == 1u) ? snA1 : ((grp == 2u) ? snA2 : snA3));
+                const uint32_t snB = (grp == 0u) ? snB0 : ((grp == 1u) ? snB1 : ((grp == 2u) ? snB2 : snB3));
+                const uint32_t hi2 = (grp == 0u) ? hi2_0 : ((grp == 1u) ? hi2_1 : ((grp == 2u) ? hi2_2 : hi2_3));
+                const uint32_t blk_idx = sb_me * 16u + tok_in_page;
                 if constexpr (kBits == 3u) {
                     const uint32_t segA = cA0 | (cA1 << 5u) | (cA2 << 10u) | (cA3 << 15u) | (snA << 20u);
                     const uint32_t segB = cB0 | (cB1 << 5u) | (cB2 << 10u) | (cB3 << 15u) | (snB << 20u);
@@ -787,10 +895,31 @@ void kv_append_sr_kv_plane_kernel(
                     const uint32_t wB = cB0 | (cB1 << 7u) | (cB2 << 14u) | (cB3 << 21u) | (snB << 28u);
                     reinterpret_cast<uint2*>(plane_page)[blk_idx] = make_uint2(wA, wB);
                 }
-                atomic_update_hi2(
-                    reinterpret_cast<uint32_t*>(plane_page + kSeedHi2Base) + (d32 * 2u + sub),
-                    tok_in_page, hi2);
+                if (full_page) {
+                    s_hi2[sb_me][tok_in_page] = static_cast<uint8_t>(hi2);
+                } else {
+                    atomic_update_hi2(
+                        reinterpret_cast<uint32_t*>(plane_page + kSeedHi2Base) + sb_me,
+                        tok_in_page, hi2);
+                }
             }
+        }
+    }
+
+    if (full_page) {
+        __syncthreads();
+        if (tid < kSubBlocks) {
+            uint32_t packed = 0u;
+#pragma unroll
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                packed |= (static_cast<uint32_t>(s_hi2[tid][t]) & 3u) << (2u * t);
+            }
+            uint8_t* plane_page = (kIsV ? view.v_pool : view.k_pool) +
+                ((static_cast<uint64_t>(common.layer) * common.num_pages + s_page_id) *
+                     common.kv_heads +
+                 kv_head) *
+                    kPlaneBytes;
+            reinterpret_cast<uint32_t*>(plane_page + kSeedHi2Base)[tid] = packed;
         }
     }
 }
@@ -799,24 +928,23 @@ template <uint32_t kHeadDim, bool kIsV>
 hipError_t dispatch_plane(
     const KvAppendCommonArgs& common,
     const SrKvAppendDeviceView& view,
-    uint32_t tasks,
     hipStream_t stream) {
-    const dim3 grid((tasks + 3u) / 4u);
+    const dim3 grid((common.rows + 15u) / 16u, common.kv_heads);
     const dim3 block(128u);
     const uint32_t bits = kIsV ? view.format.v_bits : view.format.k_bits;
     const SrKVSeedMode mode = view.format.seed_mode;
     if (bits == 3u && mode == SrKVSeedMode::Indep5) {
         kv_append_sr_kv_plane_kernel<kHeadDim, 3u, kIsV, SrKVSeedMode::Indep5>
-            <<<grid, block, 0u, stream>>>(common, view, tasks);
+            <<<grid, block, 0u, stream>>>(common, view);
     } else if (bits == 3u && mode == SrKVSeedMode::Ov424) {
         kv_append_sr_kv_plane_kernel<kHeadDim, 3u, kIsV, SrKVSeedMode::Ov424>
-            <<<grid, block, 0u, stream>>>(common, view, tasks);
+            <<<grid, block, 0u, stream>>>(common, view);
     } else if (bits == 4u && mode == SrKVSeedMode::Indep5) {
         kv_append_sr_kv_plane_kernel<kHeadDim, 4u, kIsV, SrKVSeedMode::Indep5>
-            <<<grid, block, 0u, stream>>>(common, view, tasks);
+            <<<grid, block, 0u, stream>>>(common, view);
     } else {
         kv_append_sr_kv_plane_kernel<kHeadDim, 4u, kIsV, SrKVSeedMode::Ov424>
-            <<<grid, block, 0u, stream>>>(common, view, tasks);
+            <<<grid, block, 0u, stream>>>(common, view);
     }
     return hipGetLastError();
 }
@@ -852,19 +980,15 @@ hipError_t launch_kv_append_sr_kv(
         if (serr != hipSuccess) return serr;
     }
 
-    const uint64_t tasks = static_cast<uint64_t>(common.rows) * common.kv_heads;
-    if (tasks > UINT32_MAX) return hipErrorInvalidValue;
-    const uint32_t tasks32 = static_cast<uint32_t>(tasks);
-
     hipError_t err = hipSuccess;
     if (common.head_dim == 128u) {
-        err = dispatch_plane<128u, false>(common, view, tasks32, stream);
+        err = dispatch_plane<128u, false>(common, view, stream);
         if (err != hipSuccess) return err;
-        return dispatch_plane<128u, true>(common, view, tasks32, stream);
+        return dispatch_plane<128u, true>(common, view, stream);
     }
-    err = dispatch_plane<256u, false>(common, view, tasks32, stream);
+    err = dispatch_plane<256u, false>(common, view, stream);
     if (err != hipSuccess) return err;
-    return dispatch_plane<256u, true>(common, view, tasks32, stream);
+    return dispatch_plane<256u, true>(common, view, stream);
 }
 
 }

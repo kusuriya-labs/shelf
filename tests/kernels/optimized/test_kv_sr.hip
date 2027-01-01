@@ -30,6 +30,7 @@ using shelf::kernel::SrKvAttentionDeviceView;
 using shelf::kernel::SrKVCacheFormat;
 using shelf::kernel::SrKVSeedMode;
 using shelf::kernel::launch_attention_paged_sr_kv_prefill;
+using shelf::kernel::launch_attention_paged_sr_kv_prefill_splitkv;
 using shelf::kernel::launch_attention_paged_sr_kv_reduce;
 using shelf::kernel::launch_attention_paged_sr_kv_split;
 using shelf::kernel::launch_kv_append_sr_kv;
@@ -544,6 +545,26 @@ void run_gate2_end_to_end() {
                                   hd, fmt.k_bits, fmt.v_bits, static_cast<unsigned>(fmt.seed_mode),
                                   cos_pf_db, max_pf_db, cos_pf_ref);
                     check(cos_pf_db >= 0.9995 && max_pf_db < 0.05f, lbl);
+
+                    void* d_sk_scratch = arena_alloc<uint8_t>(arena, 8ull * 1024ull * 1024ull);
+                    hip_ok(launch_attention_paged_sr_kv_prefill_splitkv(
+                               pf, att_view, d_sk_scratch, 8ull * 1024ull * 1024ull,
+                               kSeqLen, 0u, nullptr),
+                           "prefill_rot_splitkv");
+                    hip_ok(hipDeviceSynchronize(), "sync prefill_rot_splitkv");
+                    hip_ok(hipMemcpy(h_pf.data(), d_out_pf, h_pf.size() * sizeof(bf16_t), hipMemcpyDeviceToHost), "d2h sk");
+                    float max_sk_db = 0.0f;
+                    for (std::size_t i = 0; i < h_pf.size(); ++i) {
+                        f_pf[i] = from_bf16(h_pf[i]);
+                        max_sk_db = std::max(max_sk_db, std::fabs(f_pf[i] - f_db[i]));
+                    }
+                    const double cos_sk_db = cosine_sim(f_pf, f_db);
+                    const double cos_sk_ref = cosine_sim(ref_all, f_pf);
+                    std::snprintf(lbl, sizeof(lbl),
+                                  "Gate2 RotSplitKV-vs-Decode hd=%u k%uv%u m=%u (cos=%.6f max=%.4g ref_cos=%.6f)",
+                                  hd, fmt.k_bits, fmt.v_bits, static_cast<unsigned>(fmt.seed_mode),
+                                  cos_sk_db, max_sk_db, cos_sk_ref);
+                    check(cos_sk_db >= 0.9995 && max_sk_db < 0.05f, lbl);
 
                     PagedAttentionCommonArgs swa = pa;
                     swa.sliding_window = 32u;
