@@ -50,4 +50,20 @@ Status quantized_linear_exl3_swiglu_down(const weights::MatrixWeight& down,
                                          uint32_t rows, LinearWorkspace& workspace,
                                          hipStream_t stream);
 
+Status quantized_linear_srd_multi(const weights::MatrixWeight* const* weights,
+                                  bf16_t* const* outputs,
+                                  const uint32_t* output_strides,
+                                  uint32_t count,
+                                  bool shared_su,
+                                  const bf16_t* input, uint32_t input_stride,
+                                  uint32_t rows, LinearWorkspace& workspace,
+                                  hipStream_t stream);
+
+Status quantized_linear_srd_swiglu_down(const weights::MatrixWeight& down,
+                                        const bf16_t* gate, uint32_t gate_stride,
+                                        const bf16_t* up, uint32_t up_stride,
+                                        bf16_t* output, uint32_t output_stride,
+                                        uint32_t rows, LinearWorkspace& workspace,
+                                        hipStream_t stream);
+
 }

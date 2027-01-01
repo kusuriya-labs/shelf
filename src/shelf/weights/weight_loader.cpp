@@ -1211,8 +1211,12 @@ Result<SafetensorsCollection> SafetensorsCollection::open(const std::string& mod
         }
     } else {
         const fs::path single = fs::path(model_dir) / "model.safetensors";
+        const fs::path srd_single = fs::path(model_dir) / "srd_model.safetensors";
         if (fs::exists(single)) {
             col.single_shard_ = "model.safetensors";
+        } else if (fs::exists(srd_single) &&
+                   fs::exists(fs::path(model_dir) / "srd_config.json")) {
+            col.single_shard_ = "srd_model.safetensors";
         }
     }
 

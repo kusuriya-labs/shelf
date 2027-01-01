@@ -2265,7 +2265,7 @@ void run_srdt_v3_sandwich_multi_case(
         }
         ok = ok && hip_ok(launch_srd_norm_rotate_quant_multi(mn, nullptr), "sm launch norm");
 
-        if (M <= 4u) {
+        if (M <= 32u) {
             SrdtV3DecodeMultiParams mp{};
             mp.x_q = d_xq;
             mp.scale_a = d_sa;
@@ -2411,7 +2411,11 @@ int main() {
     run_srdt_v3_case("srdt_v3_4b_2pass_swiglu_perm_m192_k9984_gemmd", 192, 32, 32, 64, 9984, 4, 128, 32, true, true, 926, true, true, shelf::kernel::SrdInputMode::Swiglu, 3, true);
     run_srdt_v3_sandwich_multi_case("srdt_v3_sandwich_multi4_m1_k6656", 1, 6656, 4, 923);
     run_srdt_v3_sandwich_multi_case("srdt_v3_sandwich_multi4_m4_k6656", 4, 6656, 4, 924);
+    run_srdt_v3_sandwich_multi_case("srdt_v3_sandwich_multi4_m16_k6656", 16, 6656, 4, 927);
+    run_srdt_v3_sandwich_multi_case("srdt_v3_sandwich_multi4_m29_k6656", 29, 6656, 4, 928);
     run_srdt_v3_sandwich_multi_case("srdt_v3_sandwich_gemmd4_m192_k6656", 192, 6656, 4, 925);
+    run_srdt_v3_case("srdt_v3_4b_m16_k33280_fc_bf16", 16, 32, 64, 32, 33280, 4, 128, 32, true, true, 929);
+    run_srdt_v3_case("srdt_v3_3b_m29_wmma_kcoop_f32", 29, 32, 64, 96, 512, 3, 128, 32, true, false, 930);
 
     run_case("decode_m1_dmode0_f32", 1, 128, 256, 32, 128, 16, 0, true, false, 101);
     run_case("decode_m1_dmode1_bf16", 1, 512, 512, 64, 128, 16, 1, true, true, 121);

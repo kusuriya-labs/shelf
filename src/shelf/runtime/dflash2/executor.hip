@@ -540,6 +540,40 @@ Result<DFlash2Executor> create_dflash2_executor(
         if (!st.ok()) return st;
     }
 
+    ex.srd_shared_qkv_su.assign(config.num_hidden_layers, 0u);
+    ex.srd_shared_kv_su.assign(config.num_hidden_layers, 0u);
+    ex.srd_shared_gu_su.assign(config.num_hidden_layers, 0u);
+    auto check_srd_su_pair = [](const shelf::weights::MatrixWeight& a,
+                                const shelf::weights::MatrixWeight& b) -> bool {
+        if (a.encoding != shelf::weights::MatrixEncoding::Srd ||
+            b.encoding != shelf::weights::MatrixEncoding::Srd ||
+            a.cols == 0u || a.cols != b.cols || a.k_padded != a.cols || b.k_padded != b.cols ||
+            a.srd_had_k != b.srd_had_k || a.srd_two_pass_h128 != b.srd_two_pass_h128 ||
+            a.srd_act_mu.ndim() != 0u || b.srd_act_mu.ndim() != 0u) {
+            return false;
+        }
+        if (a.srd_su.ndim() == 0u && b.srd_su.ndim() == 0u) return true;
+        if (a.srd_su.ndim() == 0u || b.srd_su.ndim() == 0u) return false;
+        if (a.srd_su.data<void>() == b.srd_su.data<void>()) return true;
+        const std::size_t su_bytes = static_cast<std::size_t>(a.cols) * sizeof(uint16_t);
+        std::vector<uint8_t> ha(su_bytes);
+        std::vector<uint8_t> hb(su_bytes);
+        if (hipMemcpy(ha.data(), a.srd_su.data<void>(), su_bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(hb.data(), b.srd_su.data<void>(), su_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+            return false;
+        }
+        return std::memcmp(ha.data(), hb.data(), su_bytes) == 0;
+    };
+    for (std::size_t li = 0u; li < config.num_hidden_layers; ++li) {
+        const auto& lw = weights.layers[li];
+        const bool kv_same = check_srd_su_pair(lw.attn_k_proj, lw.attn_v_proj);
+        ex.srd_shared_kv_su[li] = kv_same ? 1u : 0u;
+        ex.srd_shared_qkv_su[li] =
+            (kv_same && check_srd_su_pair(lw.attn_q_proj, lw.attn_k_proj)) ? 1u : 0u;
+        ex.srd_shared_gu_su[li] =
+            check_srd_su_pair(lw.mlp_gate_proj, lw.mlp_up_proj) ? 1u : 0u;
+    }
+
     st = allocate_contiguous_tensor<uint32_t>(arena, {rows}, ex.conv_row_has_prev);
     if (!st.ok()) return st;
     st = allocate_contiguous_tensor<uint8_t>(
@@ -854,6 +888,13 @@ bool is_fp8_fast_weight(const shelf::weights::MatrixWeight& w) noexcept {
            (w.rows % 16u) == 0u && w.codes.ndim() != 0u && w.scales.ndim() != 0u;
 }
 
+bool is_srd_fast_weight(const shelf::weights::MatrixWeight& w) noexcept {
+    return w.encoding == shelf::weights::MatrixEncoding::Srd &&
+           w.k_padded == w.cols && (w.cols % 32u) == 0u &&
+           w.scales.ndim() != 0u && w.srd_tp_biased.ndim() != 0u &&
+           (w.codes.ndim() != 0u || w.srd_dense_codes.ndim() != 0u);
+}
+
 Status layer_attention_tail(
     DFlash2Executor& executor,
     const DFlash2LayerWeights& layer,
@@ -935,6 +976,35 @@ Status layer_attention_tail(
         if (!st.ok()) return st;
         if (is_exl3_fast_weight(layer.mlp_down_proj) && (intermediate % 4u) == 0u) {
             st = shelf::execution::quantized_linear_exl3_swiglu_down(
+                layer.mlp_down_proj, executor.mlp_gate.data<bf16_t>(), intermediate,
+                executor.mlp_up.data<bf16_t>(), intermediate, executor.mlp_down.data<bf16_t>(),
+                hidden, block_rows, executor.linear_workspace, stream);
+            if (!st.ok()) return st;
+            mlp_down_done = true;
+        } else {
+            err = shelf::kernel::launch_dflash2_swiglu_bf16(
+                executor.mlp_gate.data<bf16_t>(), intermediate, executor.mlp_up.data<bf16_t>(),
+                intermediate, executor.mlp_swiglu.data<bf16_t>(), intermediate, block_rows,
+                intermediate, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("dflash2 mlp swiglu launch", hipGetErrorString(err),
+                                         __FILE__, __LINE__);
+            }
+        }
+    } else if (is_srd_fast_weight(layer.mlp_gate_proj) && is_srd_fast_weight(layer.mlp_up_proj) &&
+               layer.mlp_gate_proj.cols == layer.mlp_up_proj.cols) {
+        const std::size_t layer_idx = static_cast<std::size_t>(&layer - executor.weights->layers.data());
+        const bool shared_gu = layer_idx < executor.srd_shared_gu_su.size() &&
+                               executor.srd_shared_gu_su[layer_idx] != 0u;
+        const shelf::weights::MatrixWeight* ws[2] = {&layer.mlp_gate_proj, &layer.mlp_up_proj};
+        bf16_t* outs[2] = {executor.mlp_gate.data<bf16_t>(), executor.mlp_up.data<bf16_t>()};
+        const uint32_t strides[2] = {intermediate, intermediate};
+        st = shelf::execution::quantized_linear_srd_multi(
+            ws, outs, strides, 2u, shared_gu, mlp_prepared, hidden, block_rows,
+            executor.linear_workspace, stream);
+        if (!st.ok()) return st;
+        if (is_srd_fast_weight(layer.mlp_down_proj) && (intermediate % 8u) == 0u) {
+            st = shelf::execution::quantized_linear_srd_swiglu_down(
                 layer.mlp_down_proj, executor.mlp_gate.data<bf16_t>(), intermediate,
                 executor.mlp_up.data<bf16_t>(), intermediate, executor.mlp_down.data<bf16_t>(),
                 hidden, block_rows, executor.linear_workspace, stream);
@@ -1108,6 +1178,17 @@ Status dflash2_context_append(
             const uint32_t strides[2] = {kv_features, kv_features};
             st = shelf::execution::quantized_linear_exl3_multi(
                 ws, outs, strides, 2u, feature, hidden, effective_rows,
+                executor.linear_workspace, stream);
+            if (!st.ok()) return st;
+        } else if (is_srd_fast_weight(layer.attn_k_proj) &&
+                   is_srd_fast_weight(layer.attn_v_proj)) {
+            const bool shared_kv = li < executor.srd_shared_kv_su.size() &&
+                                   executor.srd_shared_kv_su[li] != 0u;
+            const shelf::weights::MatrixWeight* ws[2] = {&layer.attn_k_proj, &layer.attn_v_proj};
+            bf16_t* outs[2] = {executor.k_ctx_raw.data<bf16_t>(), executor.v_ctx.data<bf16_t>()};
+            const uint32_t strides[2] = {kv_features, kv_features};
+            st = shelf::execution::quantized_linear_srd_multi(
+                ws, outs, strides, 2u, shared_kv, feature, hidden, effective_rows,
                 executor.linear_workspace, stream);
             if (!st.ok()) return st;
         } else {
@@ -2016,6 +2097,22 @@ Status dflash2_forward_layer_cached(
             ws, outs, strides, 3u, attention_prepared, hidden, block_rows,
             executor.linear_workspace, stream);
         if (!st.ok()) return st;
+    } else if (is_srd_fast_weight(layer.attn_q_proj) &&
+               is_srd_fast_weight(layer.attn_k_proj) &&
+               is_srd_fast_weight(layer.attn_v_proj)) {
+        const std::size_t layer_idx = static_cast<std::size_t>(&layer - executor.weights->layers.data());
+        const bool shared_qkv = layer_idx < executor.srd_shared_qkv_su.size() &&
+                                executor.srd_shared_qkv_su[layer_idx] != 0u;
+        const shelf::weights::MatrixWeight* ws[3] = {
+            &layer.attn_q_proj, &layer.attn_k_proj, &layer.attn_v_proj};
+        bf16_t* outs[3] = {
+            executor.q_raw.data<bf16_t>(), executor.k_noise_raw.data<bf16_t>(),
+            executor.v_noise.data<bf16_t>()};
+        const uint32_t strides[3] = {q_features, kv_features, kv_features};
+        st = shelf::execution::quantized_linear_srd_multi(
+            ws, outs, strides, 3u, shared_qkv, attention_prepared, hidden, block_rows,
+            executor.linear_workspace, stream);
+        if (!st.ok()) return st;
     } else {
         st = executor_linear(executor, layer.attn_q_proj, attention_prepared, hidden,
                              executor.q_raw.data<bf16_t>(), q_features, block_rows, "q_proj",
@@ -2307,6 +2404,22 @@ Status dflash2_forward_layer_cached_batch(
         const uint32_t strides[3] = {q_features, kv_features, kv_features};
         st = shelf::execution::quantized_linear_exl3_multi(
             ws, outs, strides, 3u, attention_prepared, hidden, total_rows,
+            executor.linear_workspace, stream);
+        if (!st.ok()) return st;
+    } else if (is_srd_fast_weight(layer.attn_q_proj) &&
+               is_srd_fast_weight(layer.attn_k_proj) &&
+               is_srd_fast_weight(layer.attn_v_proj)) {
+        const std::size_t layer_idx = static_cast<std::size_t>(&layer - executor.weights->layers.data());
+        const bool shared_qkv = layer_idx < executor.srd_shared_qkv_su.size() &&
+                                executor.srd_shared_qkv_su[layer_idx] != 0u;
+        const shelf::weights::MatrixWeight* ws[3] = {
+            &layer.attn_q_proj, &layer.attn_k_proj, &layer.attn_v_proj};
+        bf16_t* outs[3] = {
+            executor.q_raw.data<bf16_t>(), executor.k_noise_raw.data<bf16_t>(),
+            executor.v_noise.data<bf16_t>()};
+        const uint32_t strides[3] = {q_features, kv_features, kv_features};
+        st = shelf::execution::quantized_linear_srd_multi(
+            ws, outs, strides, 3u, shared_qkv, attention_prepared, hidden, total_rows,
             executor.linear_workspace, stream);
         if (!st.ok()) return st;
     } else {
@@ -3238,6 +3351,17 @@ Status dflash2_append_target_taps_multi(
                 st = shelf::execution::quantized_linear_exl3_multi(
                     ws, outs, strides, 2u, executor.target_feature.data<bf16_t>(), hidden,
                     total_rows, executor.linear_workspace, stream);
+                if (!st.ok()) return st;
+            } else if (is_srd_fast_weight(layer.attn_k_proj) &&
+                       is_srd_fast_weight(layer.attn_v_proj)) {
+                const bool shared_kv = layer_index < executor.srd_shared_kv_su.size() &&
+                                       executor.srd_shared_kv_su[layer_index] != 0u;
+                const shelf::weights::MatrixWeight* ws[2] = {&layer.attn_k_proj, &layer.attn_v_proj};
+                bf16_t* outs[2] = {executor.k_ctx_raw.data<bf16_t>(), executor.v_ctx.data<bf16_t>()};
+                const uint32_t strides[2] = {kv_features, kv_features};
+                st = shelf::execution::quantized_linear_srd_multi(
+                    ws, outs, strides, 2u, shared_kv, executor.target_feature.data<bf16_t>(),
+                    hidden, total_rows, executor.linear_workspace, stream);
                 if (!st.ok()) return st;
             } else {
                 st = executor_linear(

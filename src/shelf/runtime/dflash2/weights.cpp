@@ -160,12 +160,17 @@ Result<shelf::quantization::bundle::QuantizedModelReader> open_draft_reader(
         return qb::QuantizedModelReader::open(model_dir, verify);
     std::vector<std::string> logical;
     std::set<std::string> allowed;
+    allowed.insert("srd.tp_biased");
+    allowed.insert("srd.tp_i8");
     for (const auto& e : dflash2_expected_tensors(config)) {
         logical.push_back(e.name);
         allowed.insert(e.name);
         if (quantizable_linear(e.name)) {
             const std::string prefix = e.name.substr(0, e.name.size() - 7u);
-            for (const char* suffix : {".trellis", ".suh", ".svh", ".mul1"})
+            for (const char* suffix : {".trellis", ".suh", ".svh", ".mul1",
+                                       ".weight_payload", ".scales", ".dense_q_i8",
+                                       ".dense_scales", ".inv_row_perm", ".su", ".sv",
+                                       ".act_mu", ".mean_bias"})
                 allowed.insert(prefix + suffix);
             allowed.insert(e.name + "_scale_inv");
         }
@@ -185,7 +190,7 @@ Result<shelf::quantization::bundle::QuantizedModelReader> open_draft_reader(
     auto source = qb::synthesize_hf_quantized_source(model_dir, logical, verify);
     if (!source.ok()) return source.status();
     for (const auto& name : names.value()) {
-        if (!source.value().shard_for_physical.count(name))
+        if (!source.value().shard_for_physical.count(name) && name != "srd.tp_i8")
             return Status::invalid_argument(
                 ("DFlash2 checkpoint has unused or ambiguous tensor: " + name).c_str(),
                 __FILE__, __LINE__);
@@ -241,7 +246,8 @@ Status validate_quantized_contract(
         const auto& v = view_result.value();
         const bool allowed_linear =
             quantizable_linear(e.name) && (v.encoding == QuantizedEncoding::Exl3 ||
-                                           v.encoding == QuantizedEncoding::Fp8);
+                                           v.encoding == QuantizedEncoding::Fp8 ||
+                                           v.encoding == QuantizedEncoding::Srd);
         const bool allowed_codebook =
             is_codebook_tensor(e.name) && v.encoding == QuantizedEncoding::Int8W32;
         if (v.encoding != QuantizedEncoding::Bf16 && !allowed_linear && !allowed_codebook) {
@@ -560,6 +566,9 @@ Result<DFlash2Weights> load_dflash2_weights(
         src.arena = &arena;
         src.stream = stream;
         src.options = options;
+        if (src.options.shared_srd_tp_biased == nullptr) {
+            src.options.shared_srd_tp_biased = &weights.shared_srd_tp_biased;
+        }
 
         Status st = load_dflash2_weights_from(src, config, weights, skip_selector);
         if (!st.ok()) return st;

@@ -188,6 +188,10 @@ struct DFlash2Executor {
     gpu::Tensor batch_descriptors;
     gpu::Tensor rope_inv_freq;
 
+    std::vector<uint8_t> srd_shared_qkv_su;
+    std::vector<uint8_t> srd_shared_kv_su;
+    std::vector<uint8_t> srd_shared_gu_su;
+
     DFlash2TpAllReduceState tp_ar{};
     DFlash2TpPeerRuntime* tp_peer = nullptr;
 

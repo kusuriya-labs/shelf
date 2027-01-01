@@ -594,8 +594,10 @@ Result<SpeculationResult> SpeculationRunner::run_dflash2(
         const char* env = std::getenv("SHELF_DFLASH2_TP2_BACKBONE");
         return (env == nullptr || env[0] == '\0') ? true : (std::atoi(env) != 0);
     }();
+    const bool draft_is_srd =
+        std::filesystem::exists(std::filesystem::path(impl.config_.dflash2_model_dir) / "srd_config.json");
     const bool use_tp2_backbone =
-        tp2_backbone_env &&
+        tp2_backbone_env && !draft_is_srd &&
         tp != nullptr && tp->tp_size() == 2 && tp_proposal != nullptr &&
         tp->peer_writable(0, 1) && tp->peer_writable(1, 0) &&
         (dflash_config.num_attention_heads % 2u) == 0u &&

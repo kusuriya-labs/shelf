@@ -5,10 +5,66 @@
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/projection.h>
 #include <shelf/kernels/optimized/linear/fp8.h>
+#include <shelf/kernels/optimized/linear/srd.h>
 #include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <algorithm>
 
 namespace shelf::execution {
+
+namespace {
+
+void fill_srd_linear_params(
+    const weights::MatrixWeight& w,
+    const void* input,
+    uint32_t input_stride,
+    bf16_t* output,
+    uint32_t output_stride,
+    uint32_t rows,
+    LinearWorkspace& workspace,
+    bool need_tmp,
+    kernel::SrdLinearParams& params) noexcept {
+    params = kernel::SrdLinearParams{};
+    params.input = input;
+    params.codes = w.codes.ndim() != 0u ? w.codes.data<void>() : nullptr;
+    params.dense_codes = w.srd_dense_codes.ndim() != 0u ? w.srd_dense_codes.data<void>() : nullptr;
+    params.scales = w.scales.ndim() != 0u ? w.scales.data<uint16_t>() : nullptr;
+    params.su = w.srd_su.ndim() != 0u ? w.srd_su.data<uint16_t>() : nullptr;
+    params.sv = w.srd_sv.ndim() != 0u ? w.srd_sv.data<uint16_t>() : nullptr;
+    params.act_mu = w.srd_act_mu.ndim() != 0u ? w.srd_act_mu.data<float>() : nullptr;
+    params.mean_bias = w.srd_mean_bias.ndim() != 0u ? w.srd_mean_bias.data<float>() : nullptr;
+    params.row_perm = w.srd_row_perm.ndim() != 0u ? w.srd_row_perm.data<int32_t>() : nullptr;
+    params.tp_biased = w.srd_tp_biased.ndim() != 0u ? w.srd_tp_biased.data<int32_t>() : nullptr;
+    params.output = output;
+    params.x_q_scratch = workspace.codes.data<int8_t>();
+    params.scale_a_scratch = workspace.scales.data<float>();
+    params.tmp_accum_scratch = need_tmp ? workspace.accum.data<float>() : nullptr;
+    params.rows = rows;
+    params.out_features = w.rows;
+    params.in_features = w.cols;
+    params.dense_rows = w.srd_dense_rows;
+    params.had_k = w.srd_had_k;
+    params.had_n = w.srd_had_n;
+    params.dmode = w.srd_dmode;
+    params.trellis_version = w.srd_trellis_version;
+    params.trellis_base_bits = w.srd_base_bits;
+    params.trellis_mid_rows = w.srd_mid_rows;
+    params.trellis_base_rows = w.srd_base_rows;
+    params.two_pass_h128 = w.srd_two_pass_h128;
+    params.input_row_stride = input_stride;
+    params.output_row_stride = output_stride;
+    params.output_dtype = kernel::SrdOutputDType::BF16;
+}
+
+bool srd_linear_needs_tmp(const weights::MatrixWeight& w, uint32_t rows) noexcept {
+    if (w.srd_trellis_version == 0u && w.srd_had_n <= 16u) return false;
+    if (w.srd_trellis_version == 3u && rows <= 32u &&
+        (w.srd_had_n <= 1u || w.srd_had_n == 32u)) {
+        return false;
+    }
+    return true;
+}
+
+}
 
 Status quantized_linear(const weights::MatrixWeight& w, const bf16_t* input,
                         uint32_t input_stride, bf16_t* output, uint32_t output_stride,
@@ -57,6 +113,18 @@ Status quantized_linear(const weights::MatrixWeight& w, const bf16_t* input,
             kernel::Fp8FinegrainedGemmOutputDType::BF16, rows, w.rows, w.k_padded,
             w.storage_scale_stride_bytes, layout.code_row_stride_bytes, layout.scale_row_stride_bytes,
             output_stride, stream);
+    } else if (w.encoding == weights::MatrixEncoding::Srd) {
+        if (w.k_padded != w.cols || !w.scales.ndim() || !w.srd_tp_biased.ndim())
+            return Status::invalid_argument("drafter linear: invalid SRD layout", __FILE__, __LINE__);
+        const bool need_tmp = srd_linear_needs_tmp(w, rows);
+        if (need_tmp && (!workspace.accum.ndim() ||
+                         workspace.accum.dim(0) < static_cast<std::size_t>(rows) * w.rows)) {
+            return Status::insufficient_memory("drafter linear: SRD accum workspace", __FILE__, __LINE__);
+        }
+        kernel::SrdLinearParams params{};
+        fill_srd_linear_params(w, input, input_stride, output, output_stride, rows,
+                               workspace, need_tmp, params);
+        err = kernel::launch_linear_srd(params, stream);
     } else {
         return Status::unsupported("drafter linear: unsupported encoding", __FILE__, __LINE__);
     }
@@ -303,6 +371,168 @@ Status quantized_linear_exl3_swiglu_down(const weights::MatrixWeight& w,
     }
     if (err != hipSuccess)
         return Status::hip_error("drafter exl3 swiglu down launch", hipGetErrorString(err), __FILE__, __LINE__);
+    return Status::make_ok();
+}
+
+Status quantized_linear_srd_multi(const weights::MatrixWeight* const* weights,
+                                  bf16_t* const* outputs,
+                                  const uint32_t* output_strides,
+                                  uint32_t count,
+                                  bool shared_su,
+                                  const bf16_t* input, uint32_t input_stride,
+                                  uint32_t rows, LinearWorkspace& workspace,
+                                  hipStream_t stream) {
+    if (rows == 0u || count == 0u) return Status::make_ok();
+    if (!weights || !outputs || !output_strides || !input || count > 4u)
+        return Status::invalid_argument("drafter srd multi: invalid arguments", __FILE__, __LINE__);
+    if (!shared_su || count < 2u || !weights[0]) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (!weights[i] || !outputs[i])
+                return Status::invalid_argument("drafter srd multi: null target", __FILE__, __LINE__);
+            Status st = quantized_linear(*weights[i], input, input_stride, outputs[i],
+                                         output_strides[i], rows, workspace, stream);
+            if (!st.ok()) return st;
+        }
+        return Status::make_ok();
+    }
+
+    const auto& w0 = *weights[0];
+    const uint32_t k = w0.cols;
+    const auto layout = runtime::Int8ActivationWorkspaceLayout::make(k, rows);
+    if (!workspace.codes.ndim() || !workspace.scales.ndim() ||
+        workspace.codes.dim(0) < layout.codes_bytes() ||
+        workspace.scales.dim(0) * sizeof(float) < layout.scales_bytes()) {
+        return Status::insufficient_memory("drafter srd multi: activation workspace", __FILE__, __LINE__);
+    }
+
+    bool can_prequant =
+        w0.encoding == weights::MatrixEncoding::Srd && w0.k_padded == k &&
+        input_stride >= k && w0.scales.ndim() != 0u && w0.srd_tp_biased.ndim() != 0u;
+    bool can_multi_gemm =
+        can_prequant && rows <= 32u && w0.srd_trellis_version == 3u &&
+        (w0.srd_base_bits == 3u || w0.srd_base_bits == 4u);
+
+    for (uint32_t i = 0u; i < count && can_prequant; ++i) {
+        const auto* w = weights[i];
+        if (!w || !outputs[i] || w->encoding != weights::MatrixEncoding::Srd ||
+            w->cols != k || w->k_padded != k || w->srd_had_k != w0.srd_had_k ||
+            w->srd_two_pass_h128 != w0.srd_two_pass_h128 ||
+            w->srd_act_mu.ndim() != 0u || output_strides[i] < w->rows ||
+            !w->scales.ndim() || !w->srd_tp_biased.ndim()) {
+            can_prequant = false;
+            can_multi_gemm = false;
+            break;
+        }
+        if (can_multi_gemm) {
+            if (w->srd_trellis_version != 3u || w->srd_base_bits != w0.srd_base_bits ||
+                (w->rows & 31u) != 0u || (w->srd_had_n != 32u && w->srd_had_n > 1u) ||
+                !w->codes.ndim() || w->srd_tp_biased.data<void>() != w0.srd_tp_biased.data<void>()) {
+                can_multi_gemm = false;
+            }
+        }
+    }
+
+    if (!can_prequant) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            Status st = quantized_linear(*weights[i], input, input_stride, outputs[i],
+                                         output_strides[i], rows, workspace, stream);
+            if (!st.ok()) return st;
+        }
+        return Status::make_ok();
+    }
+
+    kernel::SrdLinearParams qparams{};
+    fill_srd_linear_params(w0, input, input_stride, outputs[0], output_strides[0], rows,
+                           workspace, false, qparams);
+    hipError_t err = kernel::launch_srd_input_rotate_quant(qparams, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("drafter srd multi quant launch", hipGetErrorString(err), __FILE__, __LINE__);
+    }
+
+    if (can_multi_gemm) {
+        kernel::SrdtV3DecodeMultiParams mp{};
+        mp.x_q = workspace.codes.data<int8_t>();
+        mp.scale_a = workspace.scales.data<float>();
+        mp.tp_biased = w0.srd_tp_biased.data<int32_t>();
+        mp.rows = rows;
+        mp.in_features = k;
+        mp.base_bits = w0.srd_base_bits;
+        mp.proj_count = count;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const auto& w = *weights[i];
+            mp.projs[i].codes = w.codes.data<void>();
+            mp.projs[i].scales = w.scales.data<uint16_t>();
+            mp.projs[i].sv = w.srd_sv.ndim() != 0u ? w.srd_sv.data<uint16_t>() : nullptr;
+            mp.projs[i].mean_bias = w.srd_mean_bias.ndim() != 0u ? w.srd_mean_bias.data<float>() : nullptr;
+            mp.projs[i].row_perm = w.srd_row_perm.ndim() != 0u ? w.srd_row_perm.data<int32_t>() : nullptr;
+            mp.projs[i].output = outputs[i];
+            mp.projs[i].out_features = w.rows;
+            mp.projs[i].dense_rows = w.srd_dense_rows;
+            mp.projs[i].mid_rows = w.srd_mid_rows;
+            mp.projs[i].base_rows = w.srd_base_rows;
+            mp.projs[i].had_n = w.srd_had_n;
+            mp.projs[i].output_row_stride = output_strides[i];
+            mp.projs[i].output_dtype = kernel::SrdOutputDType::BF16;
+        }
+        err = kernel::launch_srdt_v3_decode_multi(mp, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("drafter srd multi gemm launch", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+        return Status::make_ok();
+    }
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& w = *weights[i];
+        const bool need_tmp = srd_linear_needs_tmp(w, rows);
+        if (need_tmp && (!workspace.accum.ndim() ||
+                         workspace.accum.dim(0) < static_cast<std::size_t>(rows) * w.rows)) {
+            return Status::insufficient_memory("drafter srd multi: accum workspace", __FILE__, __LINE__);
+        }
+        kernel::SrdLinearParams lparams{};
+        fill_srd_linear_params(w, input, input_stride, outputs[i], output_strides[i], rows,
+                               workspace, need_tmp, lparams);
+        lparams.skip_input_quant = true;
+        err = kernel::launch_linear_srd(lparams, stream);
+        if (err != hipSuccess) {
+            return Status::hip_error("drafter srd prequant linear launch", hipGetErrorString(err), __FILE__, __LINE__);
+        }
+    }
+    return Status::make_ok();
+}
+
+Status quantized_linear_srd_swiglu_down(const weights::MatrixWeight& w,
+                                        const bf16_t* gate, uint32_t gate_stride,
+                                        const bf16_t* up, uint32_t up_stride,
+                                        bf16_t* output, uint32_t output_stride,
+                                        uint32_t rows, LinearWorkspace& workspace,
+                                        hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    if (!gate || !up || !output || gate_stride < w.cols || up_stride < w.cols ||
+        (gate_stride % 4u) != 0u || (up_stride % 4u) != 0u || output_stride < w.rows ||
+        w.encoding != weights::MatrixEncoding::Srd || w.k_padded != w.cols ||
+        !w.scales.ndim() || !w.srd_tp_biased.ndim() ||
+        !workspace.codes.ndim() || !workspace.scales.ndim()) {
+        return Status::invalid_argument("drafter srd swiglu down: invalid arguments", __FILE__, __LINE__);
+    }
+    const auto layout = runtime::Int8ActivationWorkspaceLayout::make(w.k_padded, rows);
+    const bool need_tmp = srd_linear_needs_tmp(w, rows);
+    if (workspace.codes.dim(0) < layout.codes_bytes() ||
+        workspace.scales.dim(0) * sizeof(float) < layout.scales_bytes() ||
+        (need_tmp && (!workspace.accum.ndim() ||
+                      workspace.accum.dim(0) < static_cast<std::size_t>(rows) * w.rows))) {
+        return Status::insufficient_memory("drafter srd swiglu down: workspace", __FILE__, __LINE__);
+    }
+    kernel::SrdLinearParams params{};
+    fill_srd_linear_params(w, gate, gate_stride, output, output_stride, rows,
+                           workspace, need_tmp, params);
+    params.swiglu_up = up;
+    params.swiglu_up_row_stride = up_stride;
+    params.swiglu_bf16_intermediate = false;
+    params.input_mode = kernel::SrdInputMode::Swiglu;
+    const hipError_t err = kernel::launch_linear_srd(params, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("drafter srd swiglu down launch", hipGetErrorString(err), __FILE__, __LINE__);
+    }
     return Status::make_ok();
 }
 

@@ -1279,7 +1279,7 @@ Status direct_linear_srd(
     const bool v1_no_tmp =
         e.payload.srd.trellis_version == 0u && e.payload.srd.had_n <= 16u;
     const bool kcoop_no_tmp =
-        e.payload.srd.trellis_version == 3u && rows <= 4u &&
+        e.payload.srd.trellis_version == 3u && rows <= 32u &&
         (e.payload.srd.had_n <= 1u || e.payload.srd.had_n == 32u);
     const bool gemmd_all_no_tmp =
         rows > 128u && gemmd_shape_ok && (rows <= max_rows_in || max_rows_tmp >= 128ull);
@@ -1372,7 +1372,7 @@ Status direct_linear_srd(
         params.residual_add_input = (m1_res_epi != nullptr) ? m1_res_epi->add_input : nullptr;
         const bool cur_no_tmp =
             v1_no_tmp ||
-            (e.payload.srd.trellis_version == 3u && cur <= 4u &&
+            (e.payload.srd.trellis_version == 3u && cur <= 32u &&
              (e.payload.srd.had_n <= 1u || e.payload.srd.had_n == 32u)) ||
             (cur > 128u && gemmd_shape_ok);
         if (prequant != nullptr) {
@@ -1860,7 +1860,7 @@ Status direct_srd_prequant_projections(
     static const bool multi_dec_enabled =
         std::getenv("SHELF_DISABLE_SRDT_V3_DECODE_MULTI") == nullptr;
     if (multi_dec_enabled && srd_fusion_allowed(ctx) &&
-        rows <= 4u && count >= 2u && count <= 4u &&
+        rows <= 32u && count >= 2u && count <= 4u &&
         targets != nullptr && prequant != nullptr && targets[0].weight != nullptr) {
         const auto& w0 = *targets[0].weight;
         bool multi_ok =

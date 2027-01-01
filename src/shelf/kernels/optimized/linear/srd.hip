@@ -5286,6 +5286,254 @@ struct SrdtV3DecodeProjArg {
     uint32_t out_bf16;
 };
 
+template <int BASE_BITS, int MT>
+__device__ __forceinline__ void srdt_v3_wmma_kcoop_body(
+    SrdtV3BandPtrs bp,
+    const uint32_t* __restrict__ g_tp4_biased,
+    const uint16_t* __restrict__ row_scales_fp16,
+    const uint16_t* __restrict__ sv,
+    const float* __restrict__ mean_bias,
+    const int32_t* __restrict__ row_perm,
+    const int8_t* __restrict__ x_q,
+    const float* __restrict__ scale_a,
+    void* __restrict__ output,
+    uint32_t M,
+    uint32_t n_base_row,
+    uint32_t n_den,
+    uint32_t n_mid,
+    uint32_t n_base,
+    uint32_t K,
+    uint32_t had_n,
+    uint32_t output_row_stride,
+    bool out_bf16,
+    uint32_t* __restrict__ s_tp4,
+    int32_t* __restrict__ s_row_sum_a) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t col_in_tile = lane & 15u;
+    const uint32_t sub_half = lane >> 4u;
+    const uint32_t band =
+        (n_base_row < n_den) ? 0u : ((n_base_row < n_den + n_mid) ? 1u : 2u);
+
+    const uint32_t K4 = K >> 2u;
+    const int32_t* A_i32 = reinterpret_cast<const int32_t*>(x_q);
+    for (uint32_t r = wave_id; r < static_cast<uint32_t>(MT * 16); r += 8u) {
+        int32_t rsum = 0;
+        if (r < M) {
+            const int32_t* a_row = A_i32 + static_cast<uint64_t>(r) * K4;
+            for (uint32_t c = lane; c < K4; c += 32u) {
+                rsum = __builtin_amdgcn_sudot4(false, 0x01010101, true, a_row[c], rsum, false);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) rsum += __shfl_xor(rsum, off, 32);
+        if (lane == 0u) s_row_sum_a[r] = rsum;
+    }
+    if (band != 0u) {
+        const uint4* tp4 = reinterpret_cast<const uint4*>(g_tp4_biased);
+        uint4* stp4 = reinterpret_cast<uint4*>(s_tp4);
+        #pragma unroll
+        for (uint32_t i = tid; i < 1024u; i += 256u) {
+            stp4[i] = tp4[i];
+        }
+    }
+    detail::lds_barrier();
+
+    const uint32_t lane_salt = (lane * 0x9E3779u) & 0xFFFFFFu;
+    const uint32_t n = n_base_row + lane;
+    const uint32_t n_local =
+        (band == 0u) ? n : ((band == 1u) ? (n - n_den) : (n - n_den - n_mid));
+
+    I8 acc_lo[MT];
+    I8 acc_hi[MT];
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        acc_lo[mt] = I8{0, 0, 0, 0, 0, 0, 0, 0};
+        acc_hi[mt] = I8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    const uint32_t K32 = K >> 5u;
+    for (uint32_t k32 = wave_id; k32 < K32; k32 += 8u) {
+        int32_t qv[8];
+        if (band == 0u) {
+            const uint64_t idx = static_cast<uint64_t>(k32) * n_den + n_local;
+            const uint4 lo = bp.den_lo[idx];
+            const uint4 hi = bp.den_hi[idx];
+            qv[0] = static_cast<int32_t>(lo.x ^ 0x80808080u);
+            qv[1] = static_cast<int32_t>(lo.y ^ 0x80808080u);
+            qv[2] = static_cast<int32_t>(lo.z ^ 0x80808080u);
+            qv[3] = static_cast<int32_t>(lo.w ^ 0x80808080u);
+            qv[4] = static_cast<int32_t>(hi.x ^ 0x80808080u);
+            qv[5] = static_cast<int32_t>(hi.y ^ 0x80808080u);
+            qv[6] = static_cast<int32_t>(hi.z ^ 0x80808080u);
+            qv[7] = static_cast<int32_t>(hi.w ^ 0x80808080u);
+        } else if (band == 1u) {
+            const uint64_t idx = static_cast<uint64_t>(k32) * n_mid + n_local;
+            if constexpr (BASE_BITS == 4) {
+                srdt_v3_decode_row_5b<false>(bp.s5_st2[idx], bp.s5_m0[idx], bp.s5_m12[idx], lane, lane_salt, s_tp4, qv);
+            } else {
+                srdt_v3_decode_row_4b<false>(bp.s4_u4[idx], lane, lane_salt, s_tp4, qv);
+            }
+        } else {
+            const uint64_t idx = static_cast<uint64_t>(k32) * n_base + n_local;
+            if constexpr (BASE_BITS == 4) {
+                srdt_v3_decode_row_4b<false>(bp.s4_u4[idx], lane, lane_salt, s_tp4, qv);
+            } else {
+                srdt_v3_decode_row_3b<false>(bp.s3_st[idx], bp.s3_pv[idx], lane, lane_salt, s_tp4, qv);
+            }
+        }
+
+        const int32_t x0 = srdt_v3_permlanex16_swap(sub_half ? qv[0] : qv[2]);
+        const int32_t x1 = srdt_v3_permlanex16_swap(sub_half ? qv[1] : qv[3]);
+        const int32_t x4 = srdt_v3_permlanex16_swap(sub_half ? qv[4] : qv[6]);
+        const int32_t x5 = srdt_v3_permlanex16_swap(sub_half ? qv[5] : qv[7]);
+
+        const I2 b0_lo = sub_half ? I2{x0, x1} : I2{qv[0], qv[1]};
+        const I2 b1_lo = sub_half ? I2{x4, x5} : I2{qv[4], qv[5]};
+        const I2 b0_hi = sub_half ? I2{qv[2], qv[3]} : I2{x0, x1};
+        const I2 b1_hi = sub_half ? I2{qv[6], qv[7]} : I2{x4, x5};
+
+        const uint32_t k_base = k32 << 5u;
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const uint32_t row = static_cast<uint32_t>(mt * 16) + col_in_tile;
+            I2 a0{0, 0};
+            if (row < M) {
+                const int32_t* ap0 = reinterpret_cast<const int32_t*>(
+                    x_q + static_cast<uint64_t>(row) * K + k_base + sub_half * 8u);
+                a0 = I2{ap0[0], ap0[1]};
+            }
+            acc_lo[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, false, b0_lo, acc_lo[mt], false);
+            acc_hi[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, false, b0_hi, acc_hi[mt], false);
+        }
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            const uint32_t row = static_cast<uint32_t>(mt * 16) + col_in_tile;
+            I2 a1{0, 0};
+            if (row < M) {
+                const int32_t* ap1 = reinterpret_cast<const int32_t*>(
+                    x_q + static_cast<uint64_t>(row) * K + k_base + 16u + sub_half * 8u);
+                a1 = I2{ap1[0], ap1[1]};
+            }
+            acc_lo[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, false, b1_lo, acc_lo[mt], false);
+            acc_hi[mt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, false, b1_hi, acc_hi[mt], false);
+        }
+    }
+
+    detail::lds_barrier();
+    int32_t* s_red = reinterpret_cast<int32_t*>(s_tp4);
+    const float rscale = load_fp16_f32(row_scales_fp16[n]);
+    const float sv_val = (sv != nullptr) ? load_fp16_f32(sv[n]) : 1.0f;
+    const float mb_val = (mean_bias != nullptr) ? mean_bias[n] : 0.0f;
+    const uint32_t out_col = (row_perm != nullptr) ? static_cast<uint32_t>(row_perm[n]) : n;
+
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        if (mt > 0) detail::lds_barrier();
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t r_in = sub_half * 8u + static_cast<uint32_t>(i);
+            const uint32_t base_idx = (wave_id * 16u + r_in) * 32u;
+            s_red[base_idx + col_in_tile] = acc_lo[mt][i];
+            s_red[base_idx + 16u + col_in_tile] = acc_hi[mt][i];
+        }
+        detail::lds_barrier();
+
+        #pragma unroll
+        for (uint32_t step = 0u; step < 2u; ++step) {
+            const uint32_t r_in = wave_id * 2u + step;
+            const uint32_t rg = static_cast<uint32_t>(mt * 16) + r_in;
+            float val = 0.0f;
+            if (rg < M) {
+                int32_t tot_acc = 0;
+                #pragma unroll
+                for (uint32_t wv = 0u; wv < 8u; ++wv) {
+                    tot_acc += s_red[(wv * 16u + r_in) * 32u + lane];
+                }
+                tot_acc -= (s_row_sum_a[rg] << 7);
+                val = static_cast<float>(tot_acc) * scale_a[rg] * rscale;
+            }
+            if (had_n == 32u) {
+                #pragma unroll
+                for (int d = 1; d < 32; d <<= 1) {
+                    const float peer = __shfl_xor(val, d, 32);
+                    val = (lane & static_cast<uint32_t>(d)) ? (peer - val) : (val + peer);
+                }
+                val *= 0.1767766952966369f;
+            }
+            if (rg < M) {
+                val = val * sv_val + mb_val;
+                store_output(output, static_cast<uint64_t>(rg) * output_row_stride + out_col, val, out_bf16);
+            }
+        }
+    }
+}
+
+template <int BASE_BITS, int MT>
+__global__ void __launch_bounds__(256) srdt_v3_wmma_kcoop_kernel(
+    SrdtV3BandPtrs bp,
+    const uint32_t* __restrict__ g_tp4_biased,
+    const uint16_t* __restrict__ row_scales_fp16,
+    const uint16_t* __restrict__ sv,
+    const float* __restrict__ mean_bias,
+    const int32_t* __restrict__ row_perm,
+    const int8_t* __restrict__ x_q,
+    const float* __restrict__ scale_a,
+    void* __restrict__ output,
+    uint32_t M,
+    uint32_t n_den, uint32_t n_mid, uint32_t n_base, uint32_t K,
+    uint32_t had_n, uint32_t output_row_stride, bool out_bf16) {
+    __shared__ uint32_t s_tp4[4096];
+    __shared__ int32_t s_row_sum_a[MT * 16];
+    srdt_v3_wmma_kcoop_body<BASE_BITS, MT>(
+        bp, g_tp4_biased, row_scales_fp16, sv, mean_bias, row_perm,
+        x_q, scale_a, output, M, blockIdx.x << 5u,
+        n_den, n_mid, n_base, K, had_n, output_row_stride, out_bf16,
+        s_tp4, s_row_sum_a);
+}
+
+template <int BASE_BITS, int COUNT, int MT>
+__global__ void __launch_bounds__(256) srdt_v3_wmma_kcoop_multi_kernel(
+    const uint32_t* __restrict__ g_tp4_biased,
+    const int8_t* __restrict__ x_q,
+    const float* __restrict__ scale_a,
+    uint32_t M,
+    uint32_t K,
+    SrdtV3DecodeProjArg p0,
+    SrdtV3DecodeProjArg p1,
+    SrdtV3DecodeProjArg p2,
+    SrdtV3DecodeProjArg p3) {
+    __shared__ uint32_t s_tp4[4096];
+    __shared__ int32_t s_row_sum_a[MT * 16];
+    const uint32_t b = blockIdx.x;
+    SrdtV3DecodeProjArg pr = p0;
+    uint32_t local_blk = b;
+    if constexpr (COUNT >= 2) {
+        if (b >= p0.block_end) {
+            pr = p1;
+            local_blk = b - p0.block_end;
+        }
+    }
+    if constexpr (COUNT >= 3) {
+        if (b >= p1.block_end) {
+            pr = p2;
+            local_blk = b - p1.block_end;
+        }
+    }
+    if constexpr (COUNT >= 4) {
+        if (b >= p2.block_end) {
+            pr = p3;
+            local_blk = b - p2.block_end;
+        }
+    }
+    srdt_v3_wmma_kcoop_body<BASE_BITS, MT>(
+        pr.bp, g_tp4_biased, pr.row_scales_fp16, pr.sv, pr.mean_bias, pr.row_perm,
+        x_q, scale_a, pr.output, M, local_blk << 5u,
+        pr.n_den, pr.n_mid, pr.n_base, K, pr.had_n, pr.output_row_stride, pr.out_bf16 != 0u,
+        s_tp4, s_row_sum_a);
+}
+
 template <int BASE_BITS, int COUNT>
 __global__ void __launch_bounds__(256) srdt_v3_decode_m1_kcoop_multi_kernel(
     const uint32_t* __restrict__ g_tp4_biased,
@@ -6150,7 +6398,9 @@ hipError_t launch_linear_srdt_v3(const SrdLinearParams& params, hipStream_t stre
 
     const uint32_t M = params.rows;
     const bool out_bf16 = params.output_dtype == SrdOutputDType::BF16;
-    const bool use_kcoop_decode = M <= 4u && (params.had_n == 32u || params.had_n <= 1u);
+    const bool use_kcoop_m4 = M <= 4u && (params.had_n == 32u || params.had_n <= 1u);
+    const bool use_kcoop_wmma = M > 4u && M <= 32u && (params.had_n == 32u || params.had_n <= 1u);
+    const bool use_kcoop_decode = use_kcoop_m4 || use_kcoop_wmma;
     const bool use_gemmd = !use_kcoop_decode && use_gemmd_prefill(params);
     const bool use_super64 = !use_kcoop_decode && !use_gemmd && use_super64_prefill(params);
     const uint32_t had_n_mode =
@@ -6206,7 +6456,7 @@ hipError_t launch_linear_srdt_v3(const SrdLinearParams& params, hipStream_t stre
     const SrdtV3BandPtrs bp = unpack_srdt_v3_ptrs(params.codes, k, n_den, n_mid, n_base, base_bits);
     const auto* tp4 = reinterpret_cast<const uint32_t*>(params.tp_biased);
 
-    if (use_kcoop_decode) {
+    if (use_kcoop_m4) {
         const dim3 grid(n >> 5u, M, 1u);
         const dim3 block(256u, 1u, 1u);
         const auto* x_i32 = reinterpret_cast<const int32_t*>(params.x_q_scratch);
@@ -6220,6 +6470,37 @@ hipError_t launch_linear_srdt_v3(const SrdLinearParams& params, hipStream_t stre
                                bp, tp4, params.scales, params.sv, params.mean_bias, params.row_perm,
                                x_i32, params.scale_a_scratch, params.output,
                                n_den, n_mid, n_base, k, params.had_n, params.output_row_stride, out_bf16);
+        }
+        return hipGetLastError();
+    }
+
+    if (use_kcoop_wmma) {
+        const dim3 grid(n >> 5u, 1u, 1u);
+        const dim3 block(256u, 1u, 1u);
+        if (M <= 16u) {
+            if (base_bits == 4u) {
+                hipLaunchKernelGGL((srdt_v3_wmma_kcoop_kernel<4, 1>), grid, block, 0, stream,
+                                   bp, tp4, params.scales, params.sv, params.mean_bias, params.row_perm,
+                                   params.x_q_scratch, params.scale_a_scratch, params.output,
+                                   M, n_den, n_mid, n_base, k, params.had_n, params.output_row_stride, out_bf16);
+            } else {
+                hipLaunchKernelGGL((srdt_v3_wmma_kcoop_kernel<3, 1>), grid, block, 0, stream,
+                                   bp, tp4, params.scales, params.sv, params.mean_bias, params.row_perm,
+                                   params.x_q_scratch, params.scale_a_scratch, params.output,
+                                   M, n_den, n_mid, n_base, k, params.had_n, params.output_row_stride, out_bf16);
+            }
+        } else {
+            if (base_bits == 4u) {
+                hipLaunchKernelGGL((srdt_v3_wmma_kcoop_kernel<4, 2>), grid, block, 0, stream,
+                                   bp, tp4, params.scales, params.sv, params.mean_bias, params.row_perm,
+                                   params.x_q_scratch, params.scale_a_scratch, params.output,
+                                   M, n_den, n_mid, n_base, k, params.had_n, params.output_row_stride, out_bf16);
+            } else {
+                hipLaunchKernelGGL((srdt_v3_wmma_kcoop_kernel<3, 2>), grid, block, 0, stream,
+                                   bp, tp4, params.scales, params.sv, params.mean_bias, params.row_perm,
+                                   params.x_q_scratch, params.scale_a_scratch, params.output,
+                                   M, n_den, n_mid, n_base, k, params.had_n, params.output_row_stride, out_bf16);
+            }
         }
         return hipGetLastError();
     }
@@ -6346,7 +6627,7 @@ uint32_t srd_launch_count(const SrdLinearParams& params) {
     if (params.rows == 0u) return 0u;
     const uint32_t s1 = params.skip_input_quant ? 0u : 1u;
     if (params.trellis_version == 3u) {
-        if (params.rows <= 4u && (params.had_n == 32u || params.had_n <= 1u)) {
+        if (params.rows <= 32u && (params.had_n == 32u || params.had_n <= 1u)) {
             return s1 + 1u;
         }
         if (use_gemmd_prefill(params)) {
@@ -6700,10 +6981,40 @@ hipError_t launch_srd_norm_rotate_quant_multi(const SrdMultiNormParams& p, hipSt
     return hipGetLastError();
 }
 
+hipError_t launch_srd_input_rotate_quant(const SrdLinearParams& params, hipStream_t stream) {
+    using namespace quantization::srd;
+    if (params.rows == 0u) return hipSuccess;
+    if (params.input == nullptr || params.x_q_scratch == nullptr || params.scale_a_scratch == nullptr ||
+        params.in_features == 0u || (params.in_features % kSrdBlockWeights) != 0u ||
+        !srd_valid_had_k(params.had_k) || (params.in_features % params.had_k) != 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (params.two_pass_h128 &&
+        (params.had_k != 128u || static_cast<uint64_t>(params.in_features) * sizeof(uint16_t) > 64512ull)) {
+        return hipErrorInvalidValue;
+    }
+    const SrdInputMode input_mode = effective_input_mode(params);
+    if ((input_mode == SrdInputMode::Swiglu || input_mode == SrdInputMode::AttnGate ||
+         input_mode == SrdInputMode::GdnNormGate) &&
+        params.swiglu_up == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (input_mode == SrdInputMode::Swiglu) {
+        dispatch_input_rotate_quant<1>(params, nullptr, 0u, stream);
+    } else if (input_mode == SrdInputMode::AttnGate) {
+        dispatch_input_rotate_quant<2>(params, nullptr, 0u, stream);
+    } else if (input_mode == SrdInputMode::GdnNormGate) {
+        dispatch_input_rotate_quant<3>(params, nullptr, 0u, stream);
+    } else {
+        dispatch_input_rotate_quant<0>(params, nullptr, 0u, stream);
+    }
+    return hipGetLastError();
+}
+
 hipError_t launch_srdt_v3_decode_multi(const SrdtV3DecodeMultiParams& p, hipStream_t stream) {
     using namespace quantization::srd;
     if (p.rows == 0u) return hipSuccess;
-    if (p.rows > 4u || p.x_q == nullptr || p.scale_a == nullptr || p.tp_biased == nullptr ||
+    if (p.rows > 32u || p.x_q == nullptr || p.scale_a == nullptr || p.tp_biased == nullptr ||
         p.in_features == 0u || (p.in_features % kSrdBlockWeights) != 0u ||
         (p.base_bits != 3u && p.base_bits != 4u) ||
         p.proj_count < 2u || p.proj_count > 4u) {
@@ -6739,38 +7050,67 @@ hipError_t launch_srdt_v3_decode_multi(const SrdtV3DecodeMultiParams& p, hipStre
         args[i].block_end = total_blocks;
         args[i].out_bf16 = (pr.output_dtype == SrdOutputDType::BF16) ? 1u : 0u;
     }
-    const dim3 grid(total_blocks, p.rows, 1u);
     const dim3 block(256u, 1u, 1u);
     const auto* tp4 = reinterpret_cast<const uint32_t*>(p.tp_biased);
-    const auto* x_i32 = reinterpret_cast<const int32_t*>(p.x_q);
-    if (p.base_bits == 4u) {
+    if (p.rows <= 4u) {
+        const dim3 grid(total_blocks, p.rows, 1u);
+        const auto* x_i32 = reinterpret_cast<const int32_t*>(p.x_q);
+        if (p.base_bits == 4u) {
+            if (p.proj_count == 2u) {
+                hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<4, 2>), grid, block, 0, stream,
+                                   tp4, x_i32, p.scale_a, p.in_features,
+                                   args[0], args[1], args[2], args[3]);
+            } else if (p.proj_count == 3u) {
+                hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<4, 3>), grid, block, 0, stream,
+                                   tp4, x_i32, p.scale_a, p.in_features,
+                                   args[0], args[1], args[2], args[3]);
+            } else {
+                hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<4, 4>), grid, block, 0, stream,
+                                   tp4, x_i32, p.scale_a, p.in_features,
+                                   args[0], args[1], args[2], args[3]);
+            }
+        } else {
+            if (p.proj_count == 2u) {
+                hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<3, 2>), grid, block, 0, stream,
+                                   tp4, x_i32, p.scale_a, p.in_features,
+                                   args[0], args[1], args[2], args[3]);
+            } else if (p.proj_count == 3u) {
+                hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<3, 3>), grid, block, 0, stream,
+                                   tp4, x_i32, p.scale_a, p.in_features,
+                                   args[0], args[1], args[2], args[3]);
+            } else {
+                hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<3, 4>), grid, block, 0, stream,
+                                   tp4, x_i32, p.scale_a, p.in_features,
+                                   args[0], args[1], args[2], args[3]);
+            }
+        }
+        return hipGetLastError();
+    }
+
+    const dim3 grid(total_blocks, 1u, 1u);
+    auto launch_wmma_multi = [&](auto base_tag, auto mt_tag) {
+        constexpr int kBase = decltype(base_tag)::value;
+        constexpr int kMt = decltype(mt_tag)::value;
         if (p.proj_count == 2u) {
-            hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<4, 2>), grid, block, 0, stream,
-                               tp4, x_i32, p.scale_a, p.in_features,
+            hipLaunchKernelGGL((srdt_v3_wmma_kcoop_multi_kernel<kBase, 2, kMt>), grid, block, 0, stream,
+                               tp4, p.x_q, p.scale_a, p.rows, p.in_features,
                                args[0], args[1], args[2], args[3]);
         } else if (p.proj_count == 3u) {
-            hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<4, 3>), grid, block, 0, stream,
-                               tp4, x_i32, p.scale_a, p.in_features,
+            hipLaunchKernelGGL((srdt_v3_wmma_kcoop_multi_kernel<kBase, 3, kMt>), grid, block, 0, stream,
+                               tp4, p.x_q, p.scale_a, p.rows, p.in_features,
                                args[0], args[1], args[2], args[3]);
         } else {
-            hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<4, 4>), grid, block, 0, stream,
-                               tp4, x_i32, p.scale_a, p.in_features,
+            hipLaunchKernelGGL((srdt_v3_wmma_kcoop_multi_kernel<kBase, 4, kMt>), grid, block, 0, stream,
+                               tp4, p.x_q, p.scale_a, p.rows, p.in_features,
                                args[0], args[1], args[2], args[3]);
         }
+    };
+    if (p.rows <= 16u) {
+        if (p.base_bits == 4u) launch_wmma_multi(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+        else launch_wmma_multi(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
     } else {
-        if (p.proj_count == 2u) {
-            hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<3, 2>), grid, block, 0, stream,
-                               tp4, x_i32, p.scale_a, p.in_features,
-                               args[0], args[1], args[2], args[3]);
-        } else if (p.proj_count == 3u) {
-            hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<3, 3>), grid, block, 0, stream,
-                               tp4, x_i32, p.scale_a, p.in_features,
-                               args[0], args[1], args[2], args[3]);
-        } else {
-            hipLaunchKernelGGL((srdt_v3_decode_m1_kcoop_multi_kernel<3, 4>), grid, block, 0, stream,
-                               tp4, x_i32, p.scale_a, p.in_features,
-                               args[0], args[1], args[2], args[3]);
-        }
+        if (p.base_bits == 4u) launch_wmma_multi(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+        else launch_wmma_multi(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{});
     }
     return hipGetLastError();
 }

@@ -67,6 +67,7 @@ inline void bind_dflash2_selector_codebooks(
 struct DFlash2Weights {
     bool present = false;
 
+    gpu::Tensor shared_srd_tp_biased;
     gpu::Tensor hidden_norm_weight;
     gpu::Tensor final_norm_weight;
 

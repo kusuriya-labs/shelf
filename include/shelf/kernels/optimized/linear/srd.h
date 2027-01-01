@@ -160,6 +160,7 @@ struct SrdtV3DecodeMultiParams {
 };
 
 hipError_t launch_linear_srd(const SrdLinearParams& params, hipStream_t stream);
+hipError_t launch_srd_input_rotate_quant(const SrdLinearParams& params, hipStream_t stream);
 hipError_t launch_srd_norm_rotate_quant_multi(const SrdMultiNormParams& params, hipStream_t stream);
 hipError_t launch_srd_norm_decode_m1_multi(const SrdM1MultiParams& params, hipStream_t stream);
 hipError_t launch_srdt_v3_decode_multi(const SrdtV3DecodeMultiParams& params, hipStream_t stream);
