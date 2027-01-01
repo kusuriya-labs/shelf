@@ -1732,7 +1732,9 @@ void run_srdt_v3_case(
     uint32_t seed,
     bool two_pass_h128 = false,
     bool with_wshuf = false,
-    shelf::kernel::SrdInputMode in_mode = shelf::kernel::SrdInputMode::Direct) {
+    shelf::kernel::SrdInputMode in_mode = shelf::kernel::SrdInputMode::Direct,
+    int ctl_mode = 0,
+    bool with_swiglu_perm = false) {
     using namespace shelf::quantization::srd;
     using namespace shelf::kernel;
     const uint32_t N = n_den + n_mid + n_base;
@@ -1786,6 +1788,27 @@ void run_srdt_v3_case(
         check(srd_invert_row_perm(inv_row_perm.data(), row_perm.data(), N), "v3 invert_row_perm");
     }
 
+    std::vector<int32_t> gate_perm;
+    std::vector<int32_t> up_perm;
+    std::vector<uint16_t> x_unperm(x_bf16.size());
+    std::vector<uint16_t> aux_unperm(aux_bf16.size());
+    if (with_swiglu_perm) {
+        gate_perm.resize(K);
+        up_perm.resize(K);
+        std::iota(gate_perm.begin(), gate_perm.end(), 0);
+        std::iota(up_perm.begin(), up_perm.end(), 0);
+        std::shuffle(gate_perm.begin(), gate_perm.end(), rng);
+        std::shuffle(up_perm.begin(), up_perm.end(), rng);
+        for (uint32_t m = 0u; m < M; ++m) {
+            for (uint32_t k = 0u; k < K; ++k) {
+                x_unperm[static_cast<size_t>(m) * K + static_cast<uint32_t>(gate_perm[k])] =
+                    x_bf16[static_cast<size_t>(m) * K + k];
+                aux_unperm[static_cast<size_t>(m) * K + static_cast<uint32_t>(up_perm[k])] =
+                    aux_bf16[static_cast<size_t>(m) * K + k];
+            }
+        }
+    }
+
     std::vector<int8_t> w_i8(static_cast<size_t>(N) * K);
     srdt_v3_decode_3band_cpu(payload.data(), tp_biased.data(), K, n_den, n_mid, n_base, base_bits, w_i8.data());
 
@@ -1799,8 +1822,8 @@ void run_srdt_v3_case(
             const size_t idx = static_cast<size_t>(m) * K + k;
             float v = 0.0f;
             if (in_mode == SrdInputMode::Swiglu) {
-                const float g = bf16_to_f32(x_bf16[idx]);
-                const float u = bf16_to_f32(aux_bf16[idx]);
+                const float g = bf16_to_f32(with_swiglu_perm ? x_unperm[idx] : x_bf16[idx]);
+                const float u = bf16_to_f32(with_swiglu_perm ? aux_unperm[idx] : aux_bf16[idx]);
                 const float act = g / (1.0f + std::exp(-g));
                 v = bf16_to_f32(shelf::f32_to_bf16_rne(u * act));
             } else if (in_mode == SrdInputMode::AttnGate) {
@@ -1869,11 +1892,26 @@ void run_srdt_v3_case(
     float* d_sa = nullptr;
     float* d_tmp = nullptr;
     int8_t* d_wshuf = nullptr;
+    uint32_t* d_ctl = nullptr;
+    int32_t* d_gperm = nullptr;
+    int32_t* d_uperm = nullptr;
 
     const bool f32_in = (in_mode == SrdInputMode::AttnGate);
     const size_t x_bytes = f32_in ? (x_f32.size() * sizeof(float)) : (x_bf16.size() * sizeof(uint16_t));
     const size_t out_elem = out_bf16 ? 2u : 4u;
     const uint64_t wshuf_bytes = with_wshuf ? (static_cast<uint64_t>(N) * static_cast<uint64_t>(K)) : 0ull;
+    uint64_t ctl_bytes = 0ull;
+    if (ctl_mode == 1) {
+        ctl_bytes = ((static_cast<uint64_t>(N / 128u) * 3ull * sizeof(uint32_t)) + 255ull) & ~255ull;
+    } else if (ctl_mode == 2) {
+        ctl_bytes = (((static_cast<uint64_t>(N / 128u) * 3ull * sizeof(uint32_t)) + 255ull) & ~255ull) +
+                    static_cast<uint64_t>(M) * N * out_elem + 256ull;
+    } else if (ctl_mode == 3) {
+        ctl_bytes = 16ull * 1024ull * 1024ull;
+    }
+    const bool expect_gemmd =
+        with_wshuf && ctl_mode > 0 && M > 128u &&
+        (had_n <= 16u || had_n == 32u) && (N % 128u) == 0u && (K % 128u) == 0u;
     bool ok = true;
     ok = ok && hip_ok(hipMalloc(&d_x, x_bytes), "v3 malloc x");
     if (in_mode != SrdInputMode::Direct) {
@@ -1884,12 +1922,22 @@ void run_srdt_v3_case(
     ok = ok && hip_ok(hipMalloc(&d_su, su_fp16.size() * sizeof(uint16_t)), "v3 malloc su");
     ok = ok && hip_ok(hipMalloc(&d_sv, sv_fp16.size() * sizeof(uint16_t)), "v3 malloc sv");
     if (with_perm) ok = ok && hip_ok(hipMalloc(&d_perm, row_perm.size() * sizeof(int32_t)), "v3 malloc perm");
+    if (with_swiglu_perm) {
+        ok = ok && hip_ok(hipMalloc(&d_gperm, gate_perm.size() * sizeof(int32_t)), "v3 malloc gperm");
+        ok = ok && hip_ok(hipMalloc(&d_uperm, up_perm.size() * sizeof(int32_t)), "v3 malloc uperm");
+    }
     ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * sizeof(int32_t)), "v3 malloc tp");
     ok = ok && hip_ok(hipMalloc(&d_out, static_cast<size_t>(M) * N * out_elem), "v3 malloc out");
     ok = ok && hip_ok(hipMalloc(&d_xq, static_cast<size_t>(M) * K), "v3 malloc xq");
     ok = ok && hip_ok(hipMalloc(&d_sa, static_cast<size_t>(M) * sizeof(float)), "v3 malloc sa");
-    ok = ok && hip_ok(hipMalloc(&d_tmp, static_cast<size_t>(M) * N * sizeof(float)), "v3 malloc tmp");
+    if (!expect_gemmd && M > 4u) {
+        ok = ok && hip_ok(hipMalloc(&d_tmp, static_cast<size_t>(M) * N * sizeof(float)), "v3 malloc tmp");
+    }
     if (with_wshuf) ok = ok && hip_ok(hipMalloc(&d_wshuf, static_cast<size_t>(wshuf_bytes)), "v3 malloc wshuf");
+    if (ctl_bytes > 0ull) {
+        ok = ok && hip_ok(hipMalloc(&d_ctl, static_cast<size_t>(ctl_bytes)), "v3 malloc ctl");
+        ok = ok && hip_ok(hipMemset(d_ctl, 0xA5, static_cast<size_t>(ctl_bytes)), "v3 poison ctl");
+    }
 
     if (ok) {
         ok = ok && hip_ok(hipMemcpy(d_x, f32_in ? static_cast<const void*>(x_f32.data())
@@ -1904,6 +1952,10 @@ void run_srdt_v3_case(
         ok = ok && hip_ok(hipMemcpy(d_su, su_fp16.data(), su_fp16.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "v3 h2d su");
         ok = ok && hip_ok(hipMemcpy(d_sv, sv_fp16.data(), sv_fp16.size() * sizeof(uint16_t), hipMemcpyHostToDevice), "v3 h2d sv");
         if (with_perm) ok = ok && hip_ok(hipMemcpy(d_perm, row_perm.data(), row_perm.size() * sizeof(int32_t), hipMemcpyHostToDevice), "v3 h2d perm");
+        if (with_swiglu_perm) {
+            ok = ok && hip_ok(hipMemcpy(d_gperm, gate_perm.data(), gate_perm.size() * sizeof(int32_t), hipMemcpyHostToDevice), "v3 h2d gperm");
+            ok = ok && hip_ok(hipMemcpy(d_uperm, up_perm.data(), up_perm.size() * sizeof(int32_t), hipMemcpyHostToDevice), "v3 h2d uperm");
+        }
         ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * sizeof(int32_t), hipMemcpyHostToDevice), "v3 h2d tp");
 
         SrdLinearParams params{};
@@ -1920,8 +1972,12 @@ void run_srdt_v3_case(
         params.tmp_accum_scratch = d_tmp;
         params.wshuf_scratch = d_wshuf;
         params.wshuf_scratch_bytes = wshuf_bytes;
+        params.gemmd_ctl_scratch = d_ctl;
+        params.gemmd_ctl_scratch_bytes = ctl_bytes;
         params.swiglu_up = d_aux;
         params.swiglu_up_row_stride = d_aux ? K : 0u;
+        params.swiglu_gate_perm = d_gperm;
+        params.swiglu_up_perm = d_uperm;
         params.input_mode = in_mode;
         params.rows = M;
         params.out_features = N;
@@ -1990,6 +2046,337 @@ void run_srdt_v3_case(
     if (d_sa) (void)hipFree(d_sa);
     if (d_tmp) (void)hipFree(d_tmp);
     if (d_wshuf) (void)hipFree(d_wshuf);
+    if (d_ctl) (void)hipFree(d_ctl);
+    if (d_gperm) (void)hipFree(d_gperm);
+    if (d_uperm) (void)hipFree(d_uperm);
+}
+
+void run_srdt_v3_sandwich_multi_case(
+    const char* name,
+    uint32_t M,
+    uint32_t K,
+    uint32_t base_bits,
+    uint32_t seed) {
+    using namespace shelf::quantization::srd;
+    using namespace shelf::kernel;
+    constexpr uint32_t kCount = 4u;
+    const uint32_t ns[kCount] = {256u, 128u, 128u, 256u};
+    const uint32_t n_dens[kCount] = {32u, 0u, 32u, 64u};
+    const uint32_t n_mids[kCount] = {96u, 64u, 32u, 64u};
+    const uint32_t n_bases[kCount] = {128u, 64u, 64u, 128u};
+    const float post_eps = 1e-8f;
+    const float pre_eps = 1e-5f;
+
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> x_dist(0.0f, 1.0f);
+    std::uniform_real_distribution<float> w_dist(-0.4f, 0.4f);
+    std::uniform_real_distribution<float> sc_dist(0.01f, 0.15f);
+    std::uniform_int_distribution<int> tp_dist(-64, 63);
+    std::uniform_int_distribution<uint32_t> u8_dist(0u, 255u);
+    std::uniform_int_distribution<int> sign_dist(0, 1);
+
+    std::vector<uint16_t> a_bf16(static_cast<size_t>(M) * K);
+    std::vector<uint16_t> b_bf16(static_cast<size_t>(M) * K);
+    std::vector<uint16_t> post_w_bf16(K);
+    std::vector<uint16_t> pre_w_bf16(K);
+    std::vector<uint16_t> su_fp16(K);
+    for (size_t i = 0u; i < a_bf16.size(); ++i) {
+        a_bf16[i] = shelf::f32_to_bf16_rne(x_dist(rng));
+        b_bf16[i] = shelf::f32_to_bf16_rne(x_dist(rng));
+    }
+    for (uint32_t k = 0u; k < K; ++k) {
+        post_w_bf16[k] = shelf::f32_to_bf16_rne(w_dist(rng));
+        pre_w_bf16[k] = shelf::f32_to_bf16_rne(w_dist(rng));
+        su_fp16[k] = f32_to_fp16(sign_dist(rng) ? 1.0f : -1.0f);
+    }
+
+    std::vector<uint16_t> ref_res(static_cast<size_t>(M) * K);
+    std::vector<int8_t> ref_xq(static_cast<size_t>(M) * K);
+    std::vector<float> ref_sa(M);
+    std::vector<float> x_rot(K);
+    for (uint32_t m = 0u; m < M; ++m) {
+        double sq_b = 0.0;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float bv = bf16_to_f32(b_bf16[static_cast<size_t>(m) * K + k]);
+            sq_b += static_cast<double>(bv) * static_cast<double>(bv);
+        }
+        const float inv_post =
+            static_cast<float>(1.0 / std::sqrt(sq_b / static_cast<double>(K) + static_cast<double>(post_eps)));
+        double sq_r = 0.0;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float bv = bf16_to_f32(b_bf16[static_cast<size_t>(m) * K + k]);
+            const float pw = bf16_to_f32(post_w_bf16[k]);
+            const uint16_t bn = shelf::f32_to_bf16_rne((bv * inv_post) * (1.0f + pw));
+            const float av = bf16_to_f32(a_bf16[static_cast<size_t>(m) * K + k]);
+            const uint16_t rv = shelf::f32_to_bf16_rne(av + bf16_to_f32(bn));
+            ref_res[static_cast<size_t>(m) * K + k] = rv;
+            const float rf = bf16_to_f32(rv);
+            sq_r += static_cast<double>(rf) * static_cast<double>(rf);
+        }
+        const float inv_pre =
+            static_cast<float>(1.0 / std::sqrt(sq_r / static_cast<double>(K) + static_cast<double>(pre_eps)));
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float rf = bf16_to_f32(ref_res[static_cast<size_t>(m) * K + k]);
+            const float nw = bf16_to_f32(pre_w_bf16[k]);
+            const uint16_t nv = shelf::f32_to_bf16_rne((rf * inv_pre) * (1.0f + nw));
+            x_rot[k] = bf16_to_f32(nv) * fp16_to_f32(su_fp16[k]);
+        }
+        for (uint32_t b = 0u; b < K; b += 128u) fwht_sylvester(x_rot.data() + b, 128u);
+        float amax = 0.0f;
+        for (uint32_t k = 0u; k < K; ++k) amax = std::max(amax, std::fabs(x_rot[k]));
+        amax = std::max(amax, 1e-8f);
+        const float sa = amax / 127.0f;
+        ref_sa[m] = sa;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const float q = std::nearbyint(std::clamp(x_rot[k] / sa, -127.0f, 127.0f));
+            ref_xq[static_cast<size_t>(m) * K + k] = static_cast<int8_t>(static_cast<int32_t>(q));
+        }
+    }
+
+    std::vector<int32_t> tp_biased(kSrdCodebookSize);
+    for (uint32_t i = 0u; i < kSrdCodebookSize; ++i) {
+        uint32_t packed = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            packed |= (static_cast<uint32_t>(tp_dist(rng) + 128) & 0xFFu) << (b * 8u);
+        }
+        tp_biased[i] = static_cast<int32_t>(packed);
+    }
+
+    struct ProjHost {
+        std::vector<uint8_t> payload;
+        std::vector<uint16_t> scales;
+        std::vector<uint16_t> sv;
+        std::vector<int32_t> row_perm;
+        std::vector<float> ref_out;
+        uint8_t* d_codes = nullptr;
+        uint16_t* d_scales = nullptr;
+        uint16_t* d_sv = nullptr;
+        int32_t* d_perm = nullptr;
+        uint16_t* d_out = nullptr;
+    } ph[kCount];
+
+    for (uint32_t p = 0u; p < kCount; ++p) {
+        const uint32_t N = ns[p];
+        const uint64_t pb = srdt_v3_payload_bytes(K, n_dens[p], n_mids[p], n_bases[p], base_bits);
+        ph[p].payload.resize(static_cast<size_t>(pb));
+        for (auto& b : ph[p].payload) b = static_cast<uint8_t>(u8_dist(rng));
+        ph[p].scales.resize(N);
+        ph[p].sv.resize(N);
+        for (uint32_t n = 0u; n < N; ++n) {
+            ph[p].scales[n] = f32_to_fp16(sc_dist(rng));
+            ph[p].sv[n] = f32_to_fp16((sign_dist(rng) ? 1.0f : -1.0f) * sc_dist(rng));
+        }
+        std::vector<int64_t> inv_perm(N);
+        std::iota(inv_perm.begin(), inv_perm.end(), 0);
+        std::shuffle(inv_perm.begin(), inv_perm.end(), rng);
+        ph[p].row_perm.resize(N);
+        check(srd_invert_row_perm(inv_perm.data(), ph[p].row_perm.data(), N), "v3 multi perm");
+        std::vector<int8_t> w_i8(static_cast<size_t>(N) * K);
+        srdt_v3_decode_3band_cpu(
+            ph[p].payload.data(), tp_biased.data(), K, n_dens[p], n_mids[p], n_bases[p], base_bits, w_i8.data());
+        ph[p].ref_out.resize(static_cast<size_t>(M) * N);
+        std::vector<float> y_perm(N);
+        for (uint32_t m = 0u; m < M; ++m) {
+            const int8_t* xq_m = ref_xq.data() + static_cast<size_t>(m) * K;
+            for (uint32_t n = 0u; n < N; ++n) {
+                int64_t acc = 0;
+                const int8_t* wr = w_i8.data() + static_cast<size_t>(n) * K;
+                for (uint32_t k = 0u; k < K; ++k) {
+                    acc += static_cast<int64_t>(xq_m[k]) * static_cast<int64_t>(wr[k]);
+                }
+                y_perm[n] = static_cast<float>(acc) * ref_sa[m] * fp16_to_f32(ph[p].scales[n]);
+            }
+            for (uint32_t b = 0u; b < N; b += 32u) fwht_sylvester(y_perm.data() + b, 32u);
+            for (uint32_t n = 0u; n < N; ++n) {
+                const float val = y_perm[n] * fp16_to_f32(ph[p].sv[n]);
+                ph[p].ref_out[static_cast<size_t>(m) * N + static_cast<uint32_t>(ph[p].row_perm[n])] = val;
+            }
+        }
+    }
+
+    uint16_t *d_a = nullptr, *d_b = nullptr, *d_res = nullptr, *d_pw = nullptr, *d_nw = nullptr, *d_su = nullptr;
+    int32_t* d_tp = nullptr;
+    int8_t* d_xq = nullptr;
+    float* d_sa = nullptr;
+    int8_t* d_wshuf = nullptr;
+    uint32_t* d_ctl = nullptr;
+    const uint64_t wshuf_bytes = static_cast<uint64_t>(256u) * K;
+    const uint64_t ctl_bytes = 8ull * 1024ull * 1024ull;
+
+    bool ok = true;
+    ok = ok && hip_ok(hipMalloc(&d_a, a_bf16.size() * 2u), "sm malloc a");
+    ok = ok && hip_ok(hipMalloc(&d_b, b_bf16.size() * 2u), "sm malloc b");
+    ok = ok && hip_ok(hipMalloc(&d_res, ref_res.size() * 2u), "sm malloc res");
+    ok = ok && hip_ok(hipMalloc(&d_pw, K * 2u), "sm malloc pw");
+    ok = ok && hip_ok(hipMalloc(&d_nw, K * 2u), "sm malloc nw");
+    ok = ok && hip_ok(hipMalloc(&d_su, K * 2u), "sm malloc su");
+    ok = ok && hip_ok(hipMalloc(&d_tp, tp_biased.size() * 4u), "sm malloc tp");
+    ok = ok && hip_ok(hipMalloc(&d_xq, static_cast<size_t>(M) * K), "sm malloc xq");
+    ok = ok && hip_ok(hipMalloc(&d_sa, static_cast<size_t>(M) * 4u), "sm malloc sa");
+    if (M > 128u) {
+        ok = ok && hip_ok(hipMalloc(&d_wshuf, static_cast<size_t>(wshuf_bytes)), "sm malloc wshuf");
+        ok = ok && hip_ok(hipMalloc(&d_ctl, static_cast<size_t>(ctl_bytes)), "sm malloc ctl");
+        ok = ok && hip_ok(hipMemset(d_ctl, 0xA5, static_cast<size_t>(ctl_bytes)), "sm poison ctl");
+    }
+    for (uint32_t p = 0u; p < kCount; ++p) {
+        ok = ok && hip_ok(hipMalloc(&ph[p].d_codes, ph[p].payload.size()), "sm malloc codes");
+        ok = ok && hip_ok(hipMalloc(&ph[p].d_scales, ns[p] * 2u), "sm malloc scales");
+        ok = ok && hip_ok(hipMalloc(&ph[p].d_sv, ns[p] * 2u), "sm malloc sv");
+        ok = ok && hip_ok(hipMalloc(&ph[p].d_perm, ns[p] * 4u), "sm malloc perm");
+        ok = ok && hip_ok(hipMalloc(&ph[p].d_out, static_cast<size_t>(M) * ns[p] * 2u), "sm malloc out");
+    }
+
+    if (ok) {
+        ok = ok && hip_ok(hipMemcpy(d_a, a_bf16.data(), a_bf16.size() * 2u, hipMemcpyHostToDevice), "sm cp a");
+        ok = ok && hip_ok(hipMemcpy(d_b, b_bf16.data(), b_bf16.size() * 2u, hipMemcpyHostToDevice), "sm cp b");
+        ok = ok && hip_ok(hipMemcpy(d_pw, post_w_bf16.data(), K * 2u, hipMemcpyHostToDevice), "sm cp pw");
+        ok = ok && hip_ok(hipMemcpy(d_nw, pre_w_bf16.data(), K * 2u, hipMemcpyHostToDevice), "sm cp nw");
+        ok = ok && hip_ok(hipMemcpy(d_su, su_fp16.data(), K * 2u, hipMemcpyHostToDevice), "sm cp su");
+        ok = ok && hip_ok(hipMemcpy(d_tp, tp_biased.data(), tp_biased.size() * 4u, hipMemcpyHostToDevice), "sm cp tp");
+        for (uint32_t p = 0u; p < kCount; ++p) {
+            ok = ok && hip_ok(hipMemcpy(ph[p].d_codes, ph[p].payload.data(), ph[p].payload.size(), hipMemcpyHostToDevice), "sm cp codes");
+            ok = ok && hip_ok(hipMemcpy(ph[p].d_scales, ph[p].scales.data(), ns[p] * 2u, hipMemcpyHostToDevice), "sm cp scales");
+            ok = ok && hip_ok(hipMemcpy(ph[p].d_sv, ph[p].sv.data(), ns[p] * 2u, hipMemcpyHostToDevice), "sm cp sv");
+            ok = ok && hip_ok(hipMemcpy(ph[p].d_perm, ph[p].row_perm.data(), ns[p] * 4u, hipMemcpyHostToDevice), "sm cp perm");
+        }
+
+        constexpr uint64_t kCtlStride = 1536ull;
+        SrdMultiNormParams mn{};
+        mn.input_a = d_a;
+        mn.input_b = d_b;
+        mn.residual_output = d_res;
+        mn.post_norm_weight = d_pw;
+        mn.post_eps = post_eps;
+        mn.norm_weight = d_nw;
+        mn.eps = pre_eps;
+        mn.a_row_stride = K;
+        mn.b_row_stride = K;
+        mn.residual_row_stride = K;
+        mn.rows = M;
+        mn.features = K;
+        mn.plane_count = 1u;
+        mn.planes[0].su = d_su;
+        mn.planes[0].had_k = 128u;
+        mn.planes[0].x_q = d_xq;
+        mn.planes[0].scale_a = d_sa;
+        if (M > 128u) {
+            mn.reset_ctl = d_ctl;
+            mn.reset_ctl_words = static_cast<uint32_t>((kCount * kCtlStride) / sizeof(uint32_t));
+        }
+        ok = ok && hip_ok(launch_srd_norm_rotate_quant_multi(mn, nullptr), "sm launch norm");
+
+        if (M <= 4u) {
+            SrdtV3DecodeMultiParams mp{};
+            mp.x_q = d_xq;
+            mp.scale_a = d_sa;
+            mp.tp_biased = d_tp;
+            mp.rows = M;
+            mp.in_features = K;
+            mp.base_bits = base_bits;
+            mp.proj_count = kCount;
+            for (uint32_t p = 0u; p < kCount; ++p) {
+                mp.projs[p].codes = ph[p].d_codes;
+                mp.projs[p].scales = ph[p].d_scales;
+                mp.projs[p].sv = ph[p].d_sv;
+                mp.projs[p].row_perm = ph[p].d_perm;
+                mp.projs[p].output = ph[p].d_out;
+                mp.projs[p].out_features = ns[p];
+                mp.projs[p].dense_rows = n_dens[p];
+                mp.projs[p].mid_rows = n_mids[p];
+                mp.projs[p].base_rows = n_bases[p];
+                mp.projs[p].had_n = 32u;
+                mp.projs[p].output_row_stride = ns[p];
+                mp.projs[p].output_dtype = SrdOutputDType::BF16;
+            }
+            ok = ok && hip_ok(launch_srdt_v3_decode_multi(mp, nullptr), "sm launch decode multi");
+        } else {
+            for (uint32_t p = 0u; p < kCount; ++p) {
+                SrdLinearParams lp{};
+                lp.input = d_xq;
+                lp.codes = ph[p].d_codes;
+                lp.scales = ph[p].d_scales;
+                lp.sv = ph[p].d_sv;
+                lp.row_perm = ph[p].d_perm;
+                lp.tp_biased = d_tp;
+                lp.output = ph[p].d_out;
+                lp.x_q_scratch = d_xq;
+                lp.scale_a_scratch = d_sa;
+                lp.wshuf_scratch = d_wshuf;
+                lp.wshuf_scratch_bytes = wshuf_bytes;
+                lp.gemmd_ctl_scratch =
+                    reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(d_ctl) + p * kCtlStride);
+                lp.gemmd_ctl_scratch_bytes = ctl_bytes - p * kCtlStride;
+                lp.gemmd_ctl_reserved_bytes = (kCount - p) * kCtlStride;
+                lp.skip_input_quant = true;
+                lp.rows = M;
+                lp.out_features = ns[p];
+                lp.in_features = K;
+                lp.dense_rows = n_dens[p];
+                lp.had_k = 128u;
+                lp.had_n = 32u;
+                lp.trellis_version = 3u;
+                lp.trellis_base_bits = base_bits;
+                lp.trellis_mid_rows = n_mids[p];
+                lp.trellis_base_rows = n_bases[p];
+                lp.input_row_stride = K;
+                lp.output_row_stride = ns[p];
+                lp.output_dtype = SrdOutputDType::BF16;
+                ok = ok && hip_ok(launch_linear_srd(lp, nullptr), "sm launch gemmd");
+            }
+        }
+        ok = ok && hip_ok(hipDeviceSynchronize(), "sm sync");
+
+        if (ok) {
+            std::vector<uint16_t> got_res(ref_res.size());
+            ok = ok && hip_ok(hipMemcpy(got_res.data(), d_res, got_res.size() * 2u, hipMemcpyDeviceToHost), "sm d2h res");
+            double max_res = 0.0;
+            for (size_t i = 0u; i < got_res.size(); ++i) {
+                max_res = std::max(max_res, std::fabs(static_cast<double>(bf16_to_f32(got_res[i])) -
+                                                      static_cast<double>(bf16_to_f32(ref_res[i]))));
+            }
+            check(max_res <= 0.02, "sandwich residual match");
+
+            double max_rel = 0.0;
+            for (uint32_t p = 0u; p < kCount; ++p) {
+                std::vector<uint16_t> got(static_cast<size_t>(M) * ns[p]);
+                ok = ok && hip_ok(hipMemcpy(got.data(), ph[p].d_out, got.size() * 2u, hipMemcpyDeviceToHost), "sm d2h out");
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0u; i < got.size(); ++i) {
+                    const double gv = static_cast<double>(bf16_to_f32(got[i]));
+                    const double rv = static_cast<double>(bf16_to_f32(shelf::f32_to_bf16_rne(ph[p].ref_out[i])));
+                    const double d = gv - rv;
+                    num += d * d;
+                    den += rv * rv;
+                }
+                max_rel = std::max(max_rel, std::sqrt(num / std::max(den, 1e-12)));
+            }
+            if (max_rel > 1.5e-2) {
+                std::printf("FAIL %s: max_rel_l2=%.3e\n", name, max_rel);
+                ++failed;
+            } else {
+                std::printf("PASS %s: max_rel_l2=%.3e\n", name, max_rel);
+            }
+        }
+    }
+
+    if (d_a) (void)hipFree(d_a);
+    if (d_b) (void)hipFree(d_b);
+    if (d_res) (void)hipFree(d_res);
+    if (d_pw) (void)hipFree(d_pw);
+    if (d_nw) (void)hipFree(d_nw);
+    if (d_su) (void)hipFree(d_su);
+    if (d_tp) (void)hipFree(d_tp);
+    if (d_xq) (void)hipFree(d_xq);
+    if (d_sa) (void)hipFree(d_sa);
+    if (d_wshuf) (void)hipFree(d_wshuf);
+    if (d_ctl) (void)hipFree(d_ctl);
+    for (uint32_t p = 0u; p < kCount; ++p) {
+        if (ph[p].d_codes) (void)hipFree(ph[p].d_codes);
+        if (ph[p].d_scales) (void)hipFree(ph[p].d_scales);
+        if (ph[p].d_sv) (void)hipFree(ph[p].d_sv);
+        if (ph[p].d_perm) (void)hipFree(ph[p].d_perm);
+        if (ph[p].d_out) (void)hipFree(ph[p].d_out);
+    }
 }
 
 int main() {
@@ -2015,6 +2402,16 @@ int main() {
     run_srdt_v3_case("srdt_v3_3b_m1_f32", 1, 32, 64, 160, 512, 3, 128, 32, true, false, 908);
     run_srdt_v3_case("srdt_v3_3b_m64_f32", 64, 32, 64, 160, 512, 3, 128, 32, true, false, 909);
     run_srdt_v3_case("srdt_v3_3b_m128_f32", 128, 32, 64, 160, 512, 3, 128, 32, true, false, 910);
+    run_srdt_v3_case("srdt_v3_4b_m192_gemmd_direct_f32", 192, 64, 64, 128, 512, 4, 128, 32, true, false, 917, false, true, shelf::kernel::SrdInputMode::Direct, 1);
+    run_srdt_v3_case("srdt_v3_4b_m277_gemmd_ldsperm_bf16", 277, 64, 64, 128, 512, 4, 128, 32, true, true, 918, false, true, shelf::kernel::SrdInputMode::Direct, 2);
+    run_srdt_v3_case("srdt_v3_4b_m256_gemmd_splitk_f32", 256, 32, 32, 64, 4096, 4, 128, 32, true, false, 919, true, true, shelf::kernel::SrdInputMode::AttnGate, 3);
+    run_srdt_v3_case("srdt_v3_3b_m192_gemmd_ldsperm_f32", 192, 32, 96, 128, 512, 3, 128, 32, true, false, 920, false, true, shelf::kernel::SrdInputMode::Direct, 2);
+    run_srdt_v3_case("srdt_v3_4b_2pass_swiglu_m1_k19968_f32", 1, 32, 32, 64, 19968, 4, 128, 32, true, false, 921, true, false, shelf::kernel::SrdInputMode::Swiglu);
+    run_srdt_v3_case("srdt_v3_4b_2pass_swiglu_m192_k9984_gemmd", 192, 32, 32, 64, 9984, 4, 128, 32, true, true, 922, true, true, shelf::kernel::SrdInputMode::Swiglu, 3);
+    run_srdt_v3_case("srdt_v3_4b_2pass_swiglu_perm_m192_k9984_gemmd", 192, 32, 32, 64, 9984, 4, 128, 32, true, true, 926, true, true, shelf::kernel::SrdInputMode::Swiglu, 3, true);
+    run_srdt_v3_sandwich_multi_case("srdt_v3_sandwich_multi4_m1_k6656", 1, 6656, 4, 923);
+    run_srdt_v3_sandwich_multi_case("srdt_v3_sandwich_multi4_m4_k6656", 4, 6656, 4, 924);
+    run_srdt_v3_sandwich_multi_case("srdt_v3_sandwich_gemmd4_m192_k6656", 192, 6656, 4, 925);
 
     run_case("decode_m1_dmode0_f32", 1, 128, 256, 32, 128, 16, 0, true, false, 101);
     run_case("decode_m1_dmode1_bf16", 1, 512, 512, 64, 128, 16, 1, true, true, 121);

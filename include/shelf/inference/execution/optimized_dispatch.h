@@ -225,6 +225,47 @@ Result<bool> direct_srd_norm_prefill_multi(
     HostExecutionContext& ctx,
     hipStream_t stream);
 
+struct DirectSrdSharedNormFusion {
+    const ::shelf::bf16_t* res_base = nullptr;
+    uint32_t res_base_stride = 0u;
+    const ::shelf::bf16_t* post_in = nullptr;
+    uint32_t post_in_stride = 0u;
+    const int32_t* post_in_row_perm = nullptr;
+    const ::shelf::bf16_t* post_norm_weight = nullptr;
+    float post_eps = 1e-6f;
+    ::shelf::bf16_t* res_out = nullptr;
+    uint32_t res_out_stride = 0u;
+    const ::shelf::bf16_t* pre_norm_weight = nullptr;
+    float pre_eps = 1e-6f;
+};
+
+bool srd_shared_norm_eligible(
+    uint32_t rows,
+    uint32_t features,
+    uint32_t max_out_features,
+    uint32_t consumer_count,
+    const HostExecutionContext& ctx) noexcept;
+
+Result<bool> direct_srd_shared_norm_quant(
+    const DirectSrdSharedNormFusion& norm,
+    const ::shelf::runtime::WeightSlot& ref_weight,
+    uint32_t max_out_features,
+    uint32_t consumer_count,
+    uint32_t rows,
+    uint32_t features,
+    SrdPrequantOverride (&out_prequant)[4],
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
+Status direct_srd_prequant_projections(
+    uint32_t rows,
+    uint32_t features,
+    uint32_t count,
+    const DirectSrdGroupTarget* targets,
+    const SrdPrequantOverride* prequant,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
+
 struct DirectExl3GroupTarget {
     const ::shelf::runtime::WeightSlot* weight = nullptr;
     ::shelf::bf16_t* output = nullptr;

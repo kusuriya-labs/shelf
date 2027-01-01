@@ -36,6 +36,8 @@ struct DirectLayerSlots {
     std::uint32_t swa_layer_index = UINT32_MAX;
     float rope_theta = 0.0f;
     bool apply_rope = false;
+    bool qkv_srd_shared_su = false;
+    bool gu_srd_shared_su = false;
 };
 
 struct DirectModelState {

@@ -84,6 +84,8 @@ struct SrdMultiNormParams {
     const void* input_b = nullptr;
     const int32_t* b_row_perm = nullptr;
     void* residual_output = nullptr;
+    const uint16_t* post_norm_weight = nullptr;
+    float post_eps = 1e-6f;
     const uint16_t* norm_weight = nullptr;
     void* norm_output = nullptr;
     float eps = 1e-6f;
@@ -130,9 +132,37 @@ struct SrdM1MultiParams {
     uint32_t proj_count = 0u;
 };
 
+struct SrdtV3MultiProj {
+    const void* codes = nullptr;
+    const uint16_t* scales = nullptr;
+    const uint16_t* sv = nullptr;
+    const float* mean_bias = nullptr;
+    const int32_t* row_perm = nullptr;
+    void* output = nullptr;
+    uint32_t out_features = 0u;
+    uint32_t dense_rows = 0u;
+    uint32_t mid_rows = 0u;
+    uint32_t base_rows = 0u;
+    uint32_t had_n = 32u;
+    uint32_t output_row_stride = 0u;
+    SrdOutputDType output_dtype = SrdOutputDType::BF16;
+};
+
+struct SrdtV3DecodeMultiParams {
+    const int8_t* x_q = nullptr;
+    const float* scale_a = nullptr;
+    const int32_t* tp_biased = nullptr;
+    uint32_t rows = 0u;
+    uint32_t in_features = 0u;
+    uint32_t base_bits = 4u;
+    SrdtV3MultiProj projs[4]{};
+    uint32_t proj_count = 0u;
+};
+
 hipError_t launch_linear_srd(const SrdLinearParams& params, hipStream_t stream);
 hipError_t launch_srd_norm_rotate_quant_multi(const SrdMultiNormParams& params, hipStream_t stream);
 hipError_t launch_srd_norm_decode_m1_multi(const SrdM1MultiParams& params, hipStream_t stream);
+hipError_t launch_srdt_v3_decode_multi(const SrdtV3DecodeMultiParams& params, hipStream_t stream);
 uint32_t srd_launch_count(const SrdLinearParams& params);
 
 }

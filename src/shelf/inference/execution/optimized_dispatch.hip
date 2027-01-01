@@ -1259,18 +1259,38 @@ Status direct_linear_srd(
         return Status::invalid_state("srd linear: missing exl3 scratch workspace",
                                      __FILE__, __LINE__);
     }
-    const bool need_tmp = e.payload.srd.had_n > 16u || e.payload.srd.trellis_version == 3u;
+    const uint64_t max_rows_xrot = ctx.exl3_xrot_bytes / e.cols;
+    const uint64_t max_rows_scale = ctx.exl3_rowsum_bytes / sizeof(float);
+    const uint64_t max_rows_in = std::min(max_rows_xrot, max_rows_scale);
+    const uint64_t max_rows_tmp =
+        ctx.exl3_accum != nullptr
+            ? (ctx.exl3_accum_bytes / (static_cast<uint64_t>(e.rows) * sizeof(float)))
+            : 0ull;
+    const uint64_t gemmd_wshuf_need =
+        static_cast<uint64_t>(e.rows) * static_cast<uint64_t>(e.cols);
+    const uint64_t gemmd_ctl_need =
+        static_cast<uint64_t>(e.rows / 128u) * 3ull * sizeof(uint32_t);
+    const bool gemmd_shape_ok =
+        (e.payload.srd.had_n <= 16u || e.payload.srd.had_n == 32u) &&
+        (e.rows != 0u && (e.rows & 127u) == 0u) &&
+        (e.cols != 0u && (e.cols & 127u) == 0u) &&
+        ctx.exl3_dense != nullptr && ctx.exl3_dense_bytes >= gemmd_wshuf_need &&
+        ctx.exl3_accum != nullptr && ctx.exl3_accum_bytes >= gemmd_ctl_need;
+    const bool v1_no_tmp =
+        e.payload.srd.trellis_version == 0u && e.payload.srd.had_n <= 16u;
+    const bool kcoop_no_tmp =
+        e.payload.srd.trellis_version == 3u && rows <= 4u &&
+        (e.payload.srd.had_n <= 1u || e.payload.srd.had_n == 32u);
+    const bool gemmd_all_no_tmp =
+        rows > 128u && gemmd_shape_ok && (rows <= max_rows_in || max_rows_tmp >= 128ull);
+    const bool need_tmp = !v1_no_tmp && !kcoop_no_tmp && !gemmd_all_no_tmp;
     if (need_tmp && ctx.exl3_accum == nullptr) {
         return Status::invalid_state("srd linear: missing exl3 accum workspace",
                                      __FILE__, __LINE__);
     }
 
-    const uint64_t max_rows_xrot = ctx.exl3_xrot_bytes / e.cols;
-    const uint64_t max_rows_scale = ctx.exl3_rowsum_bytes / sizeof(float);
-    uint64_t chunk64 = std::min<uint64_t>(rows, std::min(max_rows_xrot, max_rows_scale));
+    uint64_t chunk64 = std::min<uint64_t>(rows, max_rows_in);
     if (need_tmp) {
-        const uint64_t max_rows_tmp =
-            ctx.exl3_accum_bytes / (static_cast<uint64_t>(e.rows) * sizeof(float));
         chunk64 = std::min(chunk64, max_rows_tmp);
     }
     if (chunk64 == 0u) {
@@ -1350,6 +1370,11 @@ Status direct_linear_srd(
                             ? m1_res_epi->output
                             : (out_base + static_cast<uint64_t>(r0) * output_row_stride * out_elem_bytes);
         params.residual_add_input = (m1_res_epi != nullptr) ? m1_res_epi->add_input : nullptr;
+        const bool cur_no_tmp =
+            v1_no_tmp ||
+            (e.payload.srd.trellis_version == 3u && cur <= 4u &&
+             (e.payload.srd.had_n <= 1u || e.payload.srd.had_n == 32u)) ||
+            (cur > 128u && gemmd_shape_ok);
         if (prequant != nullptr) {
             if (rows > chunk) {
                 return Status::invalid_state("srd linear: prequant chunk mismatch",
@@ -1358,7 +1383,7 @@ Status direct_linear_srd(
             params.x_q_scratch = prequant->x_q;
             params.scale_a_scratch = prequant->scale_a;
             params.skip_input_quant = true;
-            if (!need_tmp) {
+            if (cur_no_tmp && ctx.exl3_accum != nullptr) {
                 params.gemmd_ctl_scratch = reinterpret_cast<uint32_t*>(
                     static_cast<uint8_t*>(ctx.exl3_accum) + prequant->ctl_offset);
                 params.gemmd_ctl_scratch_bytes =
@@ -1371,10 +1396,10 @@ Status direct_linear_srd(
             params.x_q_scratch = static_cast<int8_t*>(ctx.exl3_xrot);
             params.scale_a_scratch = static_cast<float*>(ctx.exl3_rowsum);
             params.gemmd_ctl_scratch =
-                need_tmp ? nullptr : static_cast<uint32_t*>(ctx.exl3_accum);
-            params.gemmd_ctl_scratch_bytes = need_tmp ? 0u : ctx.exl3_accum_bytes;
+                cur_no_tmp ? static_cast<uint32_t*>(ctx.exl3_accum) : nullptr;
+            params.gemmd_ctl_scratch_bytes = cur_no_tmp ? ctx.exl3_accum_bytes : 0u;
         }
-        params.tmp_accum_scratch = need_tmp ? static_cast<float*>(ctx.exl3_accum) : nullptr;
+        params.tmp_accum_scratch = cur_no_tmp ? nullptr : static_cast<float*>(ctx.exl3_accum);
         params.wshuf_scratch = static_cast<int8_t*>(ctx.exl3_dense);
         params.wshuf_scratch_bytes = ctx.exl3_dense_bytes;
         params.swiglu_up =
@@ -1712,6 +1737,208 @@ Result<bool> direct_srd_norm_prefill_multi(
     }
     out_launched_count = count;
     return true;
+}
+
+bool srd_shared_norm_eligible(
+    uint32_t rows,
+    uint32_t features,
+    uint32_t max_out_features,
+    uint32_t consumer_count,
+    const HostExecutionContext& ctx) noexcept {
+    static const bool enabled = std::getenv("SHELF_DISABLE_SRD_SHARED_NORM") == nullptr;
+    if (!enabled || !srd_fusion_allowed(ctx) ||
+        rows == 0u || features == 0u || features > 8192u || (features & 127u) != 0u ||
+        consumer_count == 0u || consumer_count > 4u ||
+        ctx.exl3_xrot == nullptr || ctx.exl3_rowsum == nullptr) {
+        return false;
+    }
+    if (static_cast<uint64_t>(rows) * features > ctx.exl3_xrot_bytes) return false;
+    if (static_cast<uint64_t>(rows) * sizeof(float) > ctx.exl3_rowsum_bytes) return false;
+    if (rows > 128u) {
+        const uint64_t ctl_stride =
+            (((static_cast<uint64_t>((max_out_features + 127u) / 128u) * 3ull + 256ull) *
+              sizeof(uint32_t)) + 255ull) & ~255ull;
+        if (ctx.exl3_accum == nullptr ||
+            ctx.exl3_accum_bytes < static_cast<uint64_t>(consumer_count) * ctl_stride) {
+            return false;
+        }
+    } else if (rows > 4u) {
+        if (ctx.exl3_accum == nullptr ||
+            ctx.exl3_accum_bytes < static_cast<uint64_t>(rows) * max_out_features * sizeof(float)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Result<bool> direct_srd_shared_norm_quant(
+    const DirectSrdSharedNormFusion& norm,
+    const ::shelf::runtime::WeightSlot& ref_weight,
+    uint32_t max_out_features,
+    uint32_t consumer_count,
+    uint32_t rows,
+    uint32_t features,
+    SrdPrequantOverride (&out_prequant)[4],
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (!srd_shared_norm_eligible(rows, features, max_out_features, consumer_count, ctx)) {
+        return false;
+    }
+    if (norm.res_base == nullptr || norm.pre_norm_weight == nullptr ||
+        ref_weight.format != ::shelf::quantization::WeightFormat::Srd ||
+        ref_weight.payload.srd.two_pass_h128 ||
+        ref_weight.cols != features) {
+        return false;
+    }
+    if (norm.post_in != nullptr &&
+        (norm.post_norm_weight == nullptr || norm.res_out == nullptr)) {
+        return false;
+    }
+    if (norm.post_in_row_perm != nullptr &&
+        (norm.post_in == nullptr || static_cast<uint64_t>(features) * 2ull > 64512ull)) {
+        return false;
+    }
+
+    const uint64_t ctl_stride =
+        (rows > 128u)
+            ? ((((static_cast<uint64_t>((max_out_features + 127u) / 128u) * 3ull + 256ull) *
+                 sizeof(uint32_t)) + 255ull) & ~255ull)
+            : 0ull;
+    const uint64_t total_ctl_bytes = static_cast<uint64_t>(consumer_count) * ctl_stride;
+
+    ::shelf::kernel::SrdMultiNormParams multi{};
+    multi.input_a = norm.res_base;
+    multi.a_row_stride = norm.res_base_stride;
+    multi.input_b = norm.post_in;
+    multi.b_row_stride = norm.post_in_stride;
+    multi.b_row_perm = norm.post_in_row_perm;
+    multi.residual_output = norm.res_out;
+    multi.residual_row_stride = norm.res_out_stride;
+    multi.post_norm_weight = reinterpret_cast<const uint16_t*>(norm.post_norm_weight);
+    multi.post_eps = norm.post_eps;
+    multi.norm_weight = reinterpret_cast<const uint16_t*>(norm.pre_norm_weight);
+    multi.eps = norm.pre_eps;
+    multi.rows = rows;
+    multi.features = features;
+    multi.plane_count = 1u;
+    multi.planes[0].su = static_cast<const uint16_t*>(ref_weight.payload.srd.su);
+    multi.planes[0].act_mu = static_cast<const float*>(ref_weight.payload.srd.act_mu);
+    multi.planes[0].had_k = ref_weight.payload.srd.had_k;
+    multi.planes[0].x_q = static_cast<int8_t*>(ctx.exl3_xrot);
+    multi.planes[0].scale_a = static_cast<float*>(ctx.exl3_rowsum);
+    if (rows > 128u) {
+        multi.reset_ctl = static_cast<uint32_t*>(ctx.exl3_accum);
+        multi.reset_ctl_words = static_cast<uint32_t>(total_ctl_bytes / sizeof(uint32_t));
+    }
+
+    const hipError_t err = ::shelf::kernel::launch_srd_norm_rotate_quant_multi(multi, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("direct srd shared norm quant launch",
+                                 hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    record_physical_launch(1u);
+    record_optimized_op();
+
+    for (uint32_t p = 0u; p < consumer_count; ++p) {
+        out_prequant[p].x_q = multi.planes[0].x_q;
+        out_prequant[p].scale_a = multi.planes[0].scale_a;
+        out_prequant[p].ctl_offset = static_cast<uint64_t>(p) * ctl_stride;
+        out_prequant[p].ctl_reserved = static_cast<uint64_t>(consumer_count - p) * ctl_stride;
+    }
+    return true;
+}
+
+Status direct_srd_prequant_projections(
+    uint32_t rows,
+    uint32_t features,
+    uint32_t count,
+    const DirectSrdGroupTarget* targets,
+    const SrdPrequantOverride* prequant,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (rows == 0u || count == 0u) return Status::make_ok();
+    static const bool multi_dec_enabled =
+        std::getenv("SHELF_DISABLE_SRDT_V3_DECODE_MULTI") == nullptr;
+    if (multi_dec_enabled && srd_fusion_allowed(ctx) &&
+        rows <= 4u && count >= 2u && count <= 4u &&
+        targets != nullptr && prequant != nullptr && targets[0].weight != nullptr) {
+        const auto& w0 = *targets[0].weight;
+        bool multi_ok =
+            w0.format == ::shelf::quantization::WeightFormat::Srd &&
+            w0.payload.srd.trellis_version == 3u &&
+            w0.payload.srd.tp_biased != nullptr &&
+            (w0.payload.srd.base_bits == 3u || w0.payload.srd.base_bits == 4u) &&
+            prequant[0].x_q != nullptr && prequant[0].scale_a != nullptr;
+        ::shelf::kernel::SrdtV3DecodeMultiParams mp{};
+        mp.x_q = prequant[0].x_q;
+        mp.scale_a = prequant[0].scale_a;
+        mp.tp_biased = static_cast<const int32_t*>(w0.payload.srd.tp_biased);
+        mp.rows = rows;
+        mp.in_features = features;
+        mp.base_bits = w0.payload.srd.base_bits;
+        mp.proj_count = count;
+        for (uint32_t p = 0u; p < count && multi_ok; ++p) {
+            const auto& t = targets[p];
+            if (t.weight == nullptr || t.output == nullptr || t.skip_row_perm) {
+                multi_ok = false;
+                break;
+            }
+            const bool out_bf16 = t.output_dtype == ::shelf::runtime::ValueDType::BF16;
+            const bool out_f32 = t.output_dtype == ::shelf::runtime::ValueDType::F32;
+            const auto& w = *t.weight;
+            if ((!out_bf16 && !out_f32) ||
+                w.format != ::shelf::quantization::WeightFormat::Srd ||
+                w.payload.srd.trellis_version != 3u ||
+                w.cols != features ||
+                w.rows == 0u || (w.rows & 31u) != 0u ||
+                (w.payload.srd.had_n != 32u && w.payload.srd.had_n > 1u) ||
+                w.output_col_total != 0u || w.output_col_offset != 0u ||
+                w.payload.srd.base_bits != w0.payload.srd.base_bits ||
+                w.payload.srd.tp_biased != w0.payload.srd.tp_biased ||
+                w.payload.srd.codes == nullptr || w.payload.srd.scales == nullptr ||
+                prequant[p].x_q != prequant[0].x_q ||
+                prequant[p].scale_a != prequant[0].scale_a) {
+                multi_ok = false;
+                break;
+            }
+            mp.projs[p].codes = w.payload.srd.codes;
+            mp.projs[p].scales = static_cast<const uint16_t*>(w.payload.srd.scales);
+            mp.projs[p].sv = static_cast<const uint16_t*>(w.payload.srd.sv);
+            mp.projs[p].mean_bias = static_cast<const float*>(w.payload.srd.mean_bias);
+            mp.projs[p].row_perm = static_cast<const int32_t*>(w.payload.srd.row_perm);
+            mp.projs[p].output = t.output;
+            mp.projs[p].out_features = w.rows;
+            mp.projs[p].dense_rows = w.payload.srd.dense_rows;
+            mp.projs[p].mid_rows = w.payload.srd.mid_rows;
+            mp.projs[p].base_rows = w.payload.srd.base_rows;
+            mp.projs[p].had_n = w.payload.srd.had_n;
+            mp.projs[p].output_row_stride = t.output_stride;
+            mp.projs[p].output_dtype =
+                out_bf16 ? ::shelf::kernel::SrdOutputDType::BF16
+                         : ::shelf::kernel::SrdOutputDType::F32;
+        }
+        if (multi_ok) {
+            const hipError_t herr = ::shelf::kernel::launch_srdt_v3_decode_multi(mp, stream);
+            if (herr != hipSuccess) {
+                return Status::hip_error("direct srdt v3 decode multi launch",
+                                         hipGetErrorString(herr), __FILE__, __LINE__);
+            }
+            record_physical_launch(1u);
+            for (uint32_t p = 0u; p < count; ++p) record_optimized_op();
+            return Status::make_ok();
+        }
+    }
+
+    for (uint32_t p = 0u; p < count; ++p) {
+        const auto& t = targets[p];
+        Status st = direct_linear_srd(
+            *t.weight, nullptr, features, t.output, t.output_dtype,
+            t.output_stride, rows, ctx, stream,
+            nullptr, nullptr, nullptr, t.skip_row_perm,
+            nullptr, nullptr, nullptr, &prequant[p]);
+        if (!st.ok()) return st;
+    }
+    return Status::make_ok();
 }
 
 }

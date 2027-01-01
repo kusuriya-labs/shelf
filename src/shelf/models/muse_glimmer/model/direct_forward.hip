@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace shelf::muse_glimmer {
@@ -291,6 +292,8 @@ Status run_muse_glimmer_body(
                 direct_exl3_rb32_eligible(ctx.weights[ly.mlp_up_proj], rows, f, ctx);
         };
         bool next_qkv_ready = false;
+        bool next_srd_qkv_ready = false;
+        SrdPrequantOverride carried_srd_prequant[4]{};
         int8_t* carried_qkv_codes[4]{};
         float* carried_qkv_scales[4]{};
         DirectWorkspace::Scope carry_scope(ws);
@@ -326,6 +329,13 @@ Status run_muse_glimmer_body(
             }
             const bool fuse_gu_this_layer =
                 reduce_dtype == RT::ValueDType::BF16 && carried_qkv_codes[0] != nullptr && gu_exl3_ok(l);
+            const bool fuse_srd_gu_this_layer =
+                !tp_on && !fuse_gu_this_layer && reduce_dtype == RT::ValueDType::BF16 &&
+                l.gu_srd_shared_su && srd_shared_norm_eligible(rows, h, f, 2u, ctx) &&
+                ctx.weights[l.mlp_gate_proj].format == ::shelf::quantization::WeightFormat::Srd &&
+                !ctx.weights[l.mlp_gate_proj].payload.srd.two_pass_h128 &&
+                ctx.weights[l.mlp_gate_proj].cols == h;
+            const int32_t* deferred_o_perm = nullptr;
 
             {
                 DirectWorkspace::Scope attn_scope(ws);
@@ -401,48 +411,85 @@ Status run_muse_glimmer_body(
                         agw, carried_qkv_codes[3], carried_qkv_scales[3], h, exl3_scale_stride_bytes,
                         attn_gate, q, rows, ctx, stream);
                     if (!s.ok()) return s;
-                } else {
-                    DirectWorkspace::Scope qkv_scope(ws);
-                    auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-                    if (!norm_res.ok()) return norm_res.status();
-                    bf16_t* norm_buf = norm_res.value();
-                    s = direct_rmsnorm(
-                        token_hidden, kernel::RmsNormDataType::BF16,
-                        ctx.host_parameters[l.input_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
-                        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-                        norm_buf, kernel::RmsNormDataType::BF16,
-                        rows, h, h, h, h, st.rms_norm_eps, stream);
-                    if (!s.ok()) return s;
-
-                    const DirectExl3GroupTarget qkv_targets[4] = {
-                        {&qw, qraw, q},
-                        {&kw, kraw, kv},
-                        {&vw, v, kv},
-                        {&agw, attn_gate, q},
+                } else if (next_srd_qkv_ready) {
+                    next_srd_qkv_ready = false;
+                    const DirectSrdGroupTarget qkv_srd_targets[4] = {
+                        {&qw, qraw, RT::ValueDType::BF16, q, false},
+                        {&kw, kraw, RT::ValueDType::BF16, kv, false},
+                        {&vw, v, RT::ValueDType::BF16, kv, false},
+                        {&agw, attn_gate, RT::ValueDType::BF16, q, false},
                     };
-                    auto qkv_grp = direct_exl3_grouped_projections(
-                        norm_buf, h, rows, 4u, qkv_targets, ctx, stream);
-                    if (!qkv_grp.ok()) return qkv_grp.status();
-                    if (!qkv_grp.value()) {
-                        DirectLinearOptions qkv_opts{};
-                        const std::uint64_t qkv_qbytes = direct_activation_quant_workspace_bytes(qw, rows);
-                        if (qkv_qbytes > 0u) {
-                            auto qws = ws.alloc_bytes(qkv_qbytes);
-                            if (!qws.ok()) return qws.status();
-                            qkv_opts.act_quant_workspace = qws.value();
-                            qkv_opts.act_quant_max_rows = rows;
-                            s = direct_quantize_activation_for_weight(qw, norm_buf, h, qws.value(), rows, rows, stream);
+                    s = direct_srd_prequant_projections(
+                        rows, h, 4u, qkv_srd_targets, carried_srd_prequant, ctx, stream);
+                    if (!s.ok()) return s;
+                } else {
+                    bool srd_qkv_done = false;
+                    if (!tp_on && l.qkv_srd_shared_su) {
+                        DirectSrdSharedNormFusion nf{};
+                        nf.res_base = token_hidden;
+                        nf.res_base_stride = h;
+                        nf.pre_norm_weight =
+                            static_cast<const bf16_t*>(ctx.host_parameters[l.input_layernorm].device_ptr);
+                        nf.pre_eps = st.rms_norm_eps;
+                        auto qres = direct_srd_shared_norm_quant(
+                            nf, qw, std::max(q, kv), 4u, rows, h, carried_srd_prequant, ctx, stream);
+                        if (!qres.ok()) return qres.status();
+                        if (qres.value()) {
+                            const DirectSrdGroupTarget qkv_srd_targets[4] = {
+                                {&qw, qraw, RT::ValueDType::BF16, q, false},
+                                {&kw, kraw, RT::ValueDType::BF16, kv, false},
+                                {&vw, v, RT::ValueDType::BF16, kv, false},
+                                {&agw, attn_gate, RT::ValueDType::BF16, q, false},
+                            };
+                            s = direct_srd_prequant_projections(
+                                rows, h, 4u, qkv_srd_targets, carried_srd_prequant, ctx, stream);
                             if (!s.ok()) return s;
-                            qkv_opts.act_quant_prequantized = true;
+                            srd_qkv_done = true;
                         }
-                        s = direct_linear(qw, norm_buf, h, qraw, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
+                    }
+                    if (!srd_qkv_done) {
+                        DirectWorkspace::Scope qkv_scope(ws);
+                        auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                        if (!norm_res.ok()) return norm_res.status();
+                        bf16_t* norm_buf = norm_res.value();
+                        s = direct_rmsnorm(
+                            token_hidden, kernel::RmsNormDataType::BF16,
+                            ctx.host_parameters[l.input_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
+                            kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+                            norm_buf, kernel::RmsNormDataType::BF16,
+                            rows, h, h, h, h, st.rms_norm_eps, stream);
                         if (!s.ok()) return s;
-                        s = direct_linear(kw, norm_buf, h, kraw, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
-                        if (!s.ok()) return s;
-                        s = direct_linear(vw, norm_buf, h, v, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
-                        if (!s.ok()) return s;
-                        s = direct_linear(agw, norm_buf, h, attn_gate, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
-                        if (!s.ok()) return s;
+
+                        const DirectExl3GroupTarget qkv_targets[4] = {
+                            {&qw, qraw, q},
+                            {&kw, kraw, kv},
+                            {&vw, v, kv},
+                            {&agw, attn_gate, q},
+                        };
+                        auto qkv_grp = direct_exl3_grouped_projections(
+                            norm_buf, h, rows, 4u, qkv_targets, ctx, stream);
+                        if (!qkv_grp.ok()) return qkv_grp.status();
+                        if (!qkv_grp.value()) {
+                            DirectLinearOptions qkv_opts{};
+                            const std::uint64_t qkv_qbytes = direct_activation_quant_workspace_bytes(qw, rows);
+                            if (qkv_qbytes > 0u) {
+                                auto qws = ws.alloc_bytes(qkv_qbytes);
+                                if (!qws.ok()) return qws.status();
+                                qkv_opts.act_quant_workspace = qws.value();
+                                qkv_opts.act_quant_max_rows = rows;
+                                s = direct_quantize_activation_for_weight(qw, norm_buf, h, qws.value(), rows, rows, stream);
+                                if (!s.ok()) return s;
+                                qkv_opts.act_quant_prequantized = true;
+                            }
+                            s = direct_linear(qw, norm_buf, h, qraw, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
+                            if (!s.ok()) return s;
+                            s = direct_linear(kw, norm_buf, h, kraw, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
+                            if (!s.ok()) return s;
+                            s = direct_linear(vw, norm_buf, h, v, RT::ValueDType::BF16, kv, rows, ctx, stream, qkv_opts);
+                            if (!s.ok()) return s;
+                            s = direct_linear(agw, norm_buf, h, attn_gate, RT::ValueDType::BF16, q, rows, ctx, stream, qkv_opts);
+                            if (!s.ok()) return s;
+                        }
                     }
                 }
 
@@ -563,6 +610,16 @@ Status run_muse_glimmer_body(
                     (ow.format == ::shelf::quantization::WeightFormat::Exl3Mul24 ||
                      ow.format == ::shelf::quantization::WeightFormat::Srd) &&
                     (q % 128u) == 0u;
+                const bool defer_o_perm =
+                    rows > 128u && fuse_srd_gu_this_layer &&
+                    ow.format == ::shelf::quantization::WeightFormat::Srd &&
+                    ow.payload.srd.row_perm != nullptr &&
+                    ow.output_col_total == 0u && ow.rows == h &&
+                    static_cast<uint64_t>(h) * 2ull <= 64512ull;
+                if (defer_o_perm) {
+                    o_opts.skip_row_perm = true;
+                    deferred_o_perm = static_cast<const int32_t*>(ow.payload.srd.row_perm);
+                }
                 if (fuse_o_attn) {
                     ::shelf::kernel::Exl3AttnProducer attn_prod{};
                     attn_prod.input = context;
@@ -599,7 +656,7 @@ Status run_muse_glimmer_body(
                     s = tp->combine_hidden_sum(o_out, rows, h, h, reduce_dtype, stream);
                     if (!s.ok()) return s;
                 }
-                if (!fuse_gu_this_layer) {
+                if (!fuse_gu_this_layer && !fuse_srd_gu_this_layer) {
                     DirectWorkspace::Scope post_scope(ws);
                     auto post_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
                     if (!post_res.ok()) return post_res.status();
@@ -637,6 +694,31 @@ Status run_muse_glimmer_body(
 
                 const auto& gw = ctx.weights[l.mlp_gate_proj];
                 const auto& uw = ctx.weights[l.mlp_up_proj];
+                const auto& dw = ctx.weights[l.mlp_down_proj];
+                const bool fuse_down_swiglu =
+                    !ctx.tp_peer_armed &&
+                    (dw.format == ::shelf::quantization::WeightFormat::Exl3Mul24 ||
+                     dw.format == ::shelf::quantization::WeightFormat::Srd) &&
+                    (f % 128u) == 0u;
+                const bool can_defer_swiglu_perm =
+                    !tp_on && rows > 128u && fuse_down_swiglu &&
+                    srd_fusion_allowed(ctx) &&
+                    dw.format == ::shelf::quantization::WeightFormat::Srd &&
+                    dw.cols == f && (f & 7u) == 0u &&
+                    (dw.payload.srd.two_pass_h128 || f <= 20480u) &&
+                    static_cast<uint64_t>(f) * 2ull <= 64512ull;
+                const bool defer_gate_perm =
+                    can_defer_swiglu_perm &&
+                    gw.format == ::shelf::quantization::WeightFormat::Srd &&
+                    gw.payload.srd.row_perm != nullptr &&
+                    gw.output_col_total == 0u && gw.rows == f;
+                const bool defer_up_perm =
+                    can_defer_swiglu_perm &&
+                    uw.format == ::shelf::quantization::WeightFormat::Srd &&
+                    uw.payload.srd.row_perm != nullptr &&
+                    uw.output_col_total == 0u && uw.rows == f;
+                const int32_t* deferred_gate_perm = nullptr;
+                const int32_t* deferred_up_perm = nullptr;
                 Status s = Status::make_ok();
 
                 if (fuse_gu_this_layer) {
@@ -657,57 +739,138 @@ Status run_muse_glimmer_body(
                         uw, carried_qkv_codes[1], carried_qkv_scales[1], h, exl3_scale_stride_bytes,
                         mlp_up, f, rows, ctx, stream);
                     if (!s.ok()) return s;
-                } else {
-                    DirectWorkspace::Scope gu_scope(ws);
-                    auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
-                    if (!norm_res.ok()) return norm_res.status();
-                    bf16_t* norm_buf = norm_res.value();
-                    s = direct_rmsnorm(
-                        ar, kernel::RmsNormDataType::BF16,
-                        ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
-                        kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
-                        norm_buf, kernel::RmsNormDataType::BF16,
-                        rows, h, h, h, h, st.rms_norm_eps, stream);
-                    if (!s.ok()) return s;
-
-                    const DirectExl3GroupTarget gu_targets[2] = {
-                        {&gw, mlp_gate, f},
-                        {&uw, mlp_up, f},
+                } else if (fuse_srd_gu_this_layer) {
+                    SrdPrequantOverride gu_prequant[4]{};
+                    DirectSrdSharedNormFusion nf{};
+                    nf.res_base = token_hidden;
+                    nf.res_base_stride = h;
+                    nf.post_in = static_cast<const bf16_t*>(o_out_shared);
+                    nf.post_in_stride = h;
+                    nf.post_in_row_perm = deferred_o_perm;
+                    nf.post_norm_weight =
+                        static_cast<const bf16_t*>(ctx.host_parameters[l.post_attention_layernorm].device_ptr);
+                    nf.post_eps = st.post_norm_eps;
+                    nf.res_out = ar;
+                    nf.res_out_stride = h;
+                    nf.pre_norm_weight =
+                        static_cast<const bf16_t*>(ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr);
+                    nf.pre_eps = st.rms_norm_eps;
+                    auto gres = direct_srd_shared_norm_quant(
+                        nf, gw, f, 2u, rows, h, gu_prequant, ctx, stream);
+                    if (!gres.ok()) return gres.status();
+                    if (!gres.value()) {
+                        return Status::invalid_state("muse_glimmer: srd gu norm fusion declined",
+                                                     __FILE__, __LINE__);
+                    }
+                    const DirectSrdGroupTarget gu_srd_targets[2] = {
+                        {&gw, mlp_gate, RT::ValueDType::BF16, f, defer_gate_perm},
+                        {&uw, mlp_up, RT::ValueDType::BF16, f, defer_up_perm},
                     };
-                    auto gu_grp = direct_exl3_grouped_projections(
-                        norm_buf, h, rows, 2u, gu_targets, ctx, stream);
-                    if (!gu_grp.ok()) return gu_grp.status();
-                    if (!gu_grp.value()) {
-                        DirectLinearOptions gu_opts{};
-                        const std::uint64_t gu_qbytes = direct_activation_quant_workspace_bytes(gw, rows);
-                        if (gu_qbytes > 0u) {
-                            auto gws = ws.alloc_bytes(gu_qbytes);
-                            if (!gws.ok()) return gws.status();
-                            gu_opts.act_quant_workspace = gws.value();
-                            gu_opts.act_quant_max_rows = rows;
-                            s = direct_quantize_activation_for_weight(gw, norm_buf, h, gws.value(), rows, rows, stream);
+                    s = direct_srd_prequant_projections(
+                        rows, h, 2u, gu_srd_targets, gu_prequant, ctx, stream);
+                    if (!s.ok()) return s;
+                    if (defer_gate_perm) {
+                        deferred_gate_perm = static_cast<const int32_t*>(gw.payload.srd.row_perm);
+                    }
+                    if (defer_up_perm) {
+                        deferred_up_perm = static_cast<const int32_t*>(uw.payload.srd.row_perm);
+                    }
+                } else {
+                    bool srd_gu_done = false;
+                    if (!tp_on && l.gu_srd_shared_su) {
+                        SrdPrequantOverride gu_prequant[4]{};
+                        DirectSrdSharedNormFusion nf{};
+                        nf.res_base = ar;
+                        nf.res_base_stride = h;
+                        nf.pre_norm_weight =
+                            static_cast<const bf16_t*>(ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr);
+                        nf.pre_eps = st.rms_norm_eps;
+                        auto gres = direct_srd_shared_norm_quant(
+                            nf, gw, f, 2u, rows, h, gu_prequant, ctx, stream);
+                        if (!gres.ok()) return gres.status();
+                        if (gres.value()) {
+                            const DirectSrdGroupTarget gu_srd_targets[2] = {
+                                {&gw, mlp_gate, RT::ValueDType::BF16, f, defer_gate_perm},
+                                {&uw, mlp_up, RT::ValueDType::BF16, f, defer_up_perm},
+                            };
+                            s = direct_srd_prequant_projections(
+                                rows, h, 2u, gu_srd_targets, gu_prequant, ctx, stream);
                             if (!s.ok()) return s;
-                            gu_opts.act_quant_prequantized = true;
+                            if (defer_gate_perm) {
+                                deferred_gate_perm = static_cast<const int32_t*>(gw.payload.srd.row_perm);
+                            }
+                            if (defer_up_perm) {
+                                deferred_up_perm = static_cast<const int32_t*>(uw.payload.srd.row_perm);
+                            }
+                            srd_gu_done = true;
                         }
-                        s = direct_linear(gw, norm_buf, h, mlp_gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
+                    }
+                    if (!srd_gu_done) {
+                        DirectWorkspace::Scope gu_scope(ws);
+                        auto norm_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
+                        if (!norm_res.ok()) return norm_res.status();
+                        bf16_t* norm_buf = norm_res.value();
+                        s = direct_rmsnorm(
+                            ar, kernel::RmsNormDataType::BF16,
+                            ctx.host_parameters[l.pre_feedforward_layernorm].device_ptr, kernel::RmsNormDataType::BF16,
+                            kernel::RmsNormWeightLayout::PER_FEATURE, kernel::RmsNormWeightMode::ONE_PLUS,
+                            norm_buf, kernel::RmsNormDataType::BF16,
+                            rows, h, h, h, h, st.rms_norm_eps, stream);
                         if (!s.ok()) return s;
-                        s = direct_linear(uw, norm_buf, h, mlp_up, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
-                        if (!s.ok()) return s;
+
+                        const DirectExl3GroupTarget gu_targets[2] = {
+                            {&gw, mlp_gate, f},
+                            {&uw, mlp_up, f},
+                        };
+                        auto gu_grp = direct_exl3_grouped_projections(
+                            norm_buf, h, rows, 2u, gu_targets, ctx, stream);
+                        if (!gu_grp.ok()) return gu_grp.status();
+                        if (!gu_grp.value()) {
+                            DirectLinearOptions gu_opts{};
+                            const std::uint64_t gu_qbytes = direct_activation_quant_workspace_bytes(gw, rows);
+                            if (gu_qbytes > 0u) {
+                                auto gws = ws.alloc_bytes(gu_qbytes);
+                                if (!gws.ok()) return gws.status();
+                                gu_opts.act_quant_workspace = gws.value();
+                                gu_opts.act_quant_max_rows = rows;
+                                s = direct_quantize_activation_for_weight(gw, norm_buf, h, gws.value(), rows, rows, stream);
+                                if (!s.ok()) return s;
+                                gu_opts.act_quant_prequantized = true;
+                            }
+                            s = direct_linear(gw, norm_buf, h, mlp_gate, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
+                            if (!s.ok()) return s;
+                            s = direct_linear(uw, norm_buf, h, mlp_up, RT::ValueDType::BF16, f, rows, ctx, stream, gu_opts);
+                            if (!s.ok()) return s;
+                        }
                     }
                 }
 
-                const auto& dw = ctx.weights[l.mlp_down_proj];
                 DirectLinearOptions d_opts{};
                 if (tp_on && rows <= 64u) {
                     s = tp->arm_peer_write(combine_bytes, stream);
                     if (!s.ok()) return s;
                     d_opts.output_slot = kDirectTpPeerSlot;
                 }
-                const bool fuse_down_swiglu =
-                    !ctx.tp_peer_armed &&
-                    (dw.format == ::shelf::quantization::WeightFormat::Exl3Mul24 ||
-                     dw.format == ::shelf::quantization::WeightFormat::Srd) &&
-                    (f % 128u) == 0u;
+                const bool fuse_srd_next_qkv =
+                    !tp_on && reduce_dtype == RT::ValueDType::BF16 &&
+                    i + 1u < num_layers &&
+                    !(carried_qkv_codes[0] != nullptr && qkv_exl3_ok(st.layers[i + 1u])) &&
+                    st.layers[i + 1u].qkv_srd_shared_su &&
+                    srd_shared_norm_eligible(rows, h, std::max(q, kv), 4u, ctx) &&
+                    ctx.weights[st.layers[i + 1u].q_proj].format == ::shelf::quantization::WeightFormat::Srd &&
+                    !ctx.weights[st.layers[i + 1u].q_proj].payload.srd.two_pass_h128 &&
+                    ctx.weights[st.layers[i + 1u].q_proj].cols == h;
+                const bool defer_down_perm =
+                    rows > 128u && fuse_srd_next_qkv &&
+                    dw.format == ::shelf::quantization::WeightFormat::Srd &&
+                    dw.payload.srd.row_perm != nullptr &&
+                    dw.output_col_total == 0u && dw.rows == h &&
+                    static_cast<uint64_t>(h) * 2ull <= 64512ull;
+                const int32_t* deferred_down_perm = nullptr;
+                if (defer_down_perm) {
+                    d_opts.skip_row_perm = true;
+                    deferred_down_perm = static_cast<const int32_t*>(dw.payload.srd.row_perm);
+                }
                 if (fuse_down_swiglu) {
                     ::shelf::kernel::Exl3SwigluProducer swiglu_prod{};
                     swiglu_prod.gate = mlp_gate;
@@ -716,6 +879,8 @@ Status run_muse_glimmer_body(
                     swiglu_prod.up_stride = f;
                     swiglu_prod.intermediate = false;
                     d_opts.exl3_swiglu = &swiglu_prod;
+                    d_opts.swiglu_gate_perm = deferred_gate_perm;
+                    d_opts.swiglu_up_perm = deferred_up_perm;
                     s = direct_linear(dw, mlp_gate, f, mlp_down, reduce_dtype, h, rows, ctx, stream, d_opts);
                     if (!s.ok()) return s;
                 } else {
@@ -756,6 +921,31 @@ Status run_muse_glimmer_body(
                         rows, h, h, exl3_scale_stride_bytes, ctx, stream);
                     if (!s.ok()) return s;
                     next_qkv_ready = true;
+                } else if (fuse_srd_next_qkv) {
+                    const auto& nl = st.layers[i + 1u];
+                    DirectSrdSharedNormFusion nf{};
+                    nf.res_base = ar;
+                    nf.res_base_stride = h;
+                    nf.post_in = static_cast<const bf16_t*>(mlp_down);
+                    nf.post_in_stride = h;
+                    nf.post_in_row_perm = deferred_down_perm;
+                    nf.post_norm_weight =
+                        static_cast<const bf16_t*>(ctx.host_parameters[l.post_feedforward_layernorm].device_ptr);
+                    nf.post_eps = st.post_norm_eps;
+                    nf.res_out = token_hidden;
+                    nf.res_out_stride = h;
+                    nf.pre_norm_weight =
+                        static_cast<const bf16_t*>(ctx.host_parameters[nl.input_layernorm].device_ptr);
+                    nf.pre_eps = st.rms_norm_eps;
+                    auto nres = direct_srd_shared_norm_quant(
+                        nf, ctx.weights[nl.q_proj], std::max(q, kv), 4u, rows, h,
+                        carried_srd_prequant, ctx, stream);
+                    if (!nres.ok()) return nres.status();
+                    if (!nres.value()) {
+                        return Status::invalid_state("muse_glimmer: srd next qkv norm fusion declined",
+                                                     __FILE__, __LINE__);
+                    }
+                    next_srd_qkv_ready = true;
                 } else {
                     DirectWorkspace::Scope post_scope(ws);
                     auto post_res = ws.alloc<bf16_t>(static_cast<std::uint64_t>(rows) * h);
@@ -1044,6 +1234,48 @@ Result<DirectBuildResult> build_direct_forward(
 
     state->embed_weight = add_weight(w.embed_tokens);
     state->layers.resize(w.layers.size());
+    std::vector<std::uint16_t> su_ref_host;
+    std::vector<std::uint16_t> su_cmp_host;
+    auto srd_su_group_equal = [&](std::uint32_t count, const std::uint32_t* slot_ids) -> bool {
+        if (count < 2u || state->hidden_size == 0u) return false;
+        const auto& w0 = out.weights[slot_ids[0]];
+        if (w0.format != quantization::WeightFormat::Srd ||
+            w0.payload.srd.two_pass_h128 ||
+            w0.payload.srd.act_mu != nullptr ||
+            w0.cols != state->hidden_size ||
+            w0.output_col_total != 0u || w0.output_col_offset != 0u) {
+            return false;
+        }
+        const std::size_t bytes = static_cast<std::size_t>(state->hidden_size) * sizeof(std::uint16_t);
+        if (w0.payload.srd.su != nullptr) {
+            su_ref_host.resize(state->hidden_size);
+            if (hipMemcpy(su_ref_host.data(), w0.payload.srd.su, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                return false;
+            }
+        }
+        for (std::uint32_t p = 1u; p < count; ++p) {
+            const auto& wi = out.weights[slot_ids[p]];
+            if (wi.format != quantization::WeightFormat::Srd ||
+                wi.payload.srd.two_pass_h128 ||
+                wi.payload.srd.act_mu != nullptr ||
+                wi.payload.srd.had_k != w0.payload.srd.had_k ||
+                wi.cols != state->hidden_size ||
+                wi.output_col_total != 0u || wi.output_col_offset != 0u ||
+                (wi.payload.srd.su == nullptr) != (w0.payload.srd.su == nullptr)) {
+                return false;
+            }
+            if (wi.payload.srd.su != nullptr && wi.payload.srd.su != w0.payload.srd.su) {
+                su_cmp_host.resize(state->hidden_size);
+                if (hipMemcpy(su_cmp_host.data(), wi.payload.srd.su, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                    return false;
+                }
+                if (std::memcmp(su_ref_host.data(), su_cmp_host.data(), bytes) != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
     for (std::size_t i = 0u; i < w.layers.size(); ++i) {
         const auto& l = w.layers[i];
         auto& dst = state->layers[i];
@@ -1059,6 +1291,10 @@ Result<DirectBuildResult> build_direct_forward(
         dst.mlp_up_proj = add_weight(l.mlp_up_proj);
         dst.mlp_down_proj = add_weight(l.mlp_down_proj);
         dst.post_feedforward_layernorm = add_param(l.post_feedforward_layernorm);
+        const std::uint32_t qkv_slots[4] = {dst.q_proj, dst.k_proj, dst.v_proj, dst.attn_gate_proj};
+        const std::uint32_t gu_slots[2] = {dst.mlp_gate_proj, dst.mlp_up_proj};
+        dst.qkv_srd_shared_su = srd_su_group_equal(4u, qkv_slots);
+        dst.gu_srd_shared_su = srd_su_group_equal(2u, gu_slots);
         dst.sliding_window = c.is_sliding(i) ? static_cast<std::uint32_t>(c.sliding_window) : 0u;
         if (dst.sliding_window == 0u) {
             dst.global_layer_index = state->num_global_layers++;

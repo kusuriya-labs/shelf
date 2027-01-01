@@ -1763,6 +1763,7 @@ Result<std::unique_ptr<IModelInstance>> muse_glimmer_load(
     opts.verify_quantized_payload_crc = config.verify_payload_crc;
     if (const auto lm_int8 = resolve_lm_head_int8(config); lm_int8.has_value()) {
         opts.quantize_lm_head_int8_w32 = *lm_int8;
+        opts.quantize_lm_head_int8_w32_explicit = true;
     }
     auto weights = shelf::muse_glimmer::load_weights(
         config.model_dir, cfg.value(), arena, stream, opts);

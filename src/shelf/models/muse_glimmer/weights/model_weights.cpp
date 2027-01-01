@@ -365,6 +365,10 @@ Result<ModelWeights> load_weights(const std::string& dir,
     ModelWeights w;
     st = load_mat(prefix + "embed_tokens.weight", false, replicated_shard, w.embed_tokens);
     if (!st.ok()) return st;
+    const bool env_disable_lm_int8 = std::getenv("SHELF_DISABLE_MUSE_LM_HEAD_INT8") != nullptr;
+    const bool compress_lm_head = options.quantize_lm_head_int8_w32_explicit
+        ? options.quantize_lm_head_int8_w32
+        : (options.quantize_lm_head_int8_w32 || (store.is_quantized() && !env_disable_lm_int8));
     if (has_standalone_head) {
         shelf::weights::ShardSpec lm_head_shard = replicated_shard;
         if (tp_ctx.vocab_parallel_lm_head && tp_size > 1u) {
@@ -373,10 +377,10 @@ Result<ModelWeights> load_weights(const std::string& dir,
             lm_head_shard.world_size = tp_size;
             lm_head_shard.pad_rows_align = 128u;
         }
-        st = load_mat("lm_head.weight", options.quantize_lm_head_int8_w32, lm_head_shard, w.lm_head);
+        st = load_mat("lm_head.weight", compress_lm_head, lm_head_shard, w.lm_head);
         if (!st.ok()) return st;
         w.lm_head_tied = false;
-    } else if (options.quantize_lm_head_int8_w32) {
+    } else if (compress_lm_head) {
         if (w.embed_tokens.format() == WeightFormat::Int8W32) {
             w.lm_head = w.embed_tokens;
             w.lm_head_tied = true;

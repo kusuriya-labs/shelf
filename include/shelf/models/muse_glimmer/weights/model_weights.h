@@ -47,6 +47,7 @@ struct MuseGlimmerModel {
 struct LoadOptions {
     bool verify_quantized_payload_crc = false;
     bool quantize_lm_head_int8_w32 = false;
+    bool quantize_lm_head_int8_w32_explicit = false;
     bool vocab_parallel_lm_head = true;
     std::uint32_t tp_size = 1u;
     std::uint32_t tp_rank = 0u;
