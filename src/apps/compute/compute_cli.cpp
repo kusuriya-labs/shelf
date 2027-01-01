@@ -76,7 +76,7 @@ void compute_usage(const char* prog, bool all) {
         {"--prefill-chunk N", "prompt tokens per prefill step and row bucket cap (default 512)", CliHelpTier::Basic},
         {"--device N|N,M", "distinct GPU indices (default 0); select TP for supported multi-GPU models", CliHelpTier::Basic},
         {"--tensor-parallel N", "tensor parallel degree: a power of two (default 1 outside auto mode)", CliHelpTier::Basic},
-        {"--kv-cache-dtype TYPE", "auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16] (default auto)", CliHelpTier::Basic},
+        {"--kv-cache-dtype TYPE", "auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16] | sr_kv[:k4v3|k4v4|k3v3|k3v4][:indep5|ov424][:s16] (default auto)", CliHelpTier::Basic},
         {"--temperature F", "sampling temperature (default 0 = greedy)", CliHelpTier::Basic},
         {"--top-p F", "nucleus sampling threshold in (0, 1] (default 1)", CliHelpTier::Basic},
         {"--top-k N", "keep the N highest logits (default 0 = disabled)", CliHelpTier::Basic},
@@ -265,8 +265,10 @@ auto& max_concurrent_requests = opt.max_concurrent_requests;
         } else if (std::strcmp(argv[i], "--kv-cache-dtype") == 0 && i + 1 < argc) {
             kv_cache_dtype = argv[++i];
             shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+            shelf::kernel::SrKVCacheFormat sr_kv_format{};
             if (kv_cache_dtype != "auto" && kv_cache_dtype != "bf16" && kv_cache_dtype != "fp8" &&
-                !shelf::kernel::parse_rotg4_kv_cache_format(kv_cache_dtype, rotg4_format)) {
+                !shelf::kernel::parse_rotg4_kv_cache_format(kv_cache_dtype, rotg4_format) &&
+                !shelf::kernel::parse_sr_kv_cache_format(kv_cache_dtype, sr_kv_format)) {
                 fprintf(stderr, "bad --kv-cache-dtype: %s\n", kv_cache_dtype.c_str());
                 return kComputeParseError;
             }
@@ -781,6 +783,7 @@ std::string format_kv_cache_dtype(shelf::kernel::KVCacheDType dtype,
     if (dtype == shelf::kernel::KVCacheDType::ROTG4) {
         return "rotg4:k" + std::to_string(format.k_bits) + "v" + std::to_string(format.v_bits);
     }
+    if (dtype == shelf::kernel::KVCacheDType::SR_KV) return "sr_kv";
     return "bf16";
 }
 

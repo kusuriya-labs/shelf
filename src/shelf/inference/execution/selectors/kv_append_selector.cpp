@@ -37,6 +37,14 @@ constexpr KvAppendRule kKvAppendRules[] = {
     // Hybrid MoE at tp_size 2: one KV head per rank.
     { ::shelf::kernel::KVCacheDType::BF16, 1, 256, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::FP8_E4M3, 1, 256, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::SR_KV, 1, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::SR_KV, 2, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::SR_KV, 4, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::SR_KV, 8, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::SR_KV, 1, 256, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::SR_KV, 2, 256, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::SR_KV, 4, 256, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::SR_KV, 8, 256, 16, 1, kMeasuredMaxRows },
 };
 
 }  // namespace

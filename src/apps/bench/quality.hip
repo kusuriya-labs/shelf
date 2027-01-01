@@ -58,7 +58,7 @@ void print_usage(FILE* out) {
         "  --positions N                scored positions (default 0 = to end, max 2048)\n"
         "  --prefill-chunk N            prefill chunk size (default 2048)\n"
         "  --batch-size N               identical teacher-forced sequences (default 1, max 128)\n"
-        "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT] (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
+        "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT]|sr_kv[:FORMAT] (default bf16; e.g. rotg4:k4v4, sr_kv:k4v3)\n"
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --page-tokens N              (default 16)\n"
         "  --arena-gib N|auto           (default auto = free VRAM minus 1.125 GiB)\n"
@@ -165,7 +165,8 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
         } else if (key == "--kv-cache-dtype") {
             const std::string dtype = need_value();
             opts.kv_cache_dtype = dtype;
-            if (!shelf::bench::parse_kv_cache_dtype(dtype, opts.kv_dtype, opts.rotg4_format)) {
+            if (!shelf::bench::parse_kv_cache_dtype(
+                    dtype, opts.kv_dtype, opts.rotg4_format, opts.sr_kv_format)) {
                 fprintf(stderr, "invalid --kv-cache-dtype: %s\n", dtype.c_str());
                 return false;
             }
@@ -273,6 +274,8 @@ shelf::bench::quality::KvDtype to_quality_dtype(shelf::kernel::KVCacheDType dtyp
         return shelf::bench::quality::KvDtype::Fp8E4M3;
     if (dtype == shelf::kernel::KVCacheDType::ROTG4)
         return shelf::bench::quality::KvDtype::RotG4;
+    if (dtype == shelf::kernel::KVCacheDType::SR_KV)
+        return shelf::bench::quality::KvDtype::SrKv;
     return shelf::bench::quality::KvDtype::Bf16;
 }
 
@@ -289,6 +292,7 @@ struct PreparedQualityPlan {
     ::shelf::runtime::ExecutorConfig exec_config;
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    shelf::kernel::SrKVCacheFormat sr_kv_format{};
 };
 
 int prepare_quality_plan(const QualityOptions& opts, PreparedQualityPlan& plan) {
@@ -306,13 +310,15 @@ int prepare_quality_plan(const QualityOptions& opts, PreparedQualityPlan& plan) 
         return 2;
     }
     if (!opts.kv_cache_dtype.empty()) {
-        if (!shelf::bench::parse_kv_cache_dtype(opts.kv_cache_dtype, plan.kv_dtype, plan.rotg4_format)) {
+        if (!shelf::bench::parse_kv_cache_dtype(
+                opts.kv_cache_dtype, plan.kv_dtype, plan.rotg4_format, plan.sr_kv_format)) {
             fprintf(stderr, "invalid --kv-cache-dtype: %s\n", opts.kv_cache_dtype.c_str());
             return 2;
         }
     } else {
         plan.kv_dtype = opts.kv_dtype;
         plan.rotg4_format = opts.rotg4_format;
+        plan.sr_kv_format = opts.sr_kv_format;
     }
     plan.corpus = read_token_corpus(opts.tokens_file);
     if (plan.corpus.empty()) {
@@ -791,7 +797,8 @@ int run_quality_loaded(const QualityOptions& opts,
 
     auto kv_pool_result = shelf::bench::create_bench_kv_pool(
         arena, opts, plan.num_pages, plan.required_seq_len, plan.batch_size,
-        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format);
+        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format,
+        plan.sr_kv_format);
     if (!kv_pool_result.ok()) {
         fprintf(stderr, "PagedKVPool::create failed: %s\n",
                 kv_pool_result.status().message().c_str());
@@ -977,6 +984,7 @@ int run_quality(int argc, char** argv) {
     tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
     tp_cfg.kv_cache_dtype = plan.kv_dtype;
     tp_cfg.rotg4_kv_format = plan.rotg4_format;
+    tp_cfg.sr_kv_format = plan.sr_kv_format;
     tp_cfg.require_exact_logits = true;
     if (plan.rope_profile.has_value()) tp_cfg.rope_profile = *plan.rope_profile;
     auto memory_result = shelf::gpu::GpuMemoryManager::create(opts.devices, arena_bytes);

@@ -54,6 +54,7 @@ struct MemoryPlanInputs {
     std::uint32_t head_dim = 0;
     kernel::KVCacheDType dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_format{};
+    kernel::SrKVCacheFormat sr_kv_format{};
 
     std::uint32_t explicit_pages = 0;
     std::uint64_t requested_context_tokens = 0;

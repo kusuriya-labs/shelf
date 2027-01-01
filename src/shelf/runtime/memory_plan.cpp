@@ -133,14 +133,15 @@ Result<MemoryBudgetDecision> plan_memory_budget(const MemoryPlanInputs& inputs,
 
     decision.page_bytes = state::PagedKVPool::page_bytes(
         inputs.page_tokens, inputs.num_attention_layers, inputs.kv_heads, inputs.head_dim,
-        inputs.dtype, inputs.rotg4_format);
+        inputs.dtype, inputs.rotg4_format, inputs.sr_kv_format);
     if (decision.page_bytes == 0u) {
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
 
     const std::uint32_t pages_fit = state::PagedKVPool::pages_for_budget(
         decision.kv_budget_bytes, inputs.page_tokens, inputs.num_attention_layers,
-        inputs.kv_heads, inputs.head_dim, inputs.dtype, inputs.rotg4_format);
+        inputs.kv_heads, inputs.head_dim, inputs.dtype, inputs.rotg4_format,
+        inputs.sr_kv_format);
     if (pages_fit <= 1u) {
         return Status::insufficient_memory("arena budget cannot hold any KV page", __FILE__,
                                            __LINE__);

@@ -454,6 +454,7 @@ Status ComputeSession::initialize_single_gpu_runtime() {
     exec_config.kv_page_tokens = state.config_.page_tokens;
     exec_config.kv_cache_dtype = state.config_.kv_cache_dtype;
     exec_config.rotg4_kv_format = state.config_.rotg4_kv_format;
+    exec_config.sr_kv_format = state.config_.sr_kv_format;
     exec_config.backend = state.config_.decode_backend;
     exec_config.disable_head_screen = state.config_.require_exact_logits || runtime::logit_bias_enabled();
     exec_config.allocate_rope_positions = vision_plan.enabled && vision_plan.uses_mrope;
@@ -497,7 +498,8 @@ Status ComputeSession::initialize_single_gpu_runtime() {
 
     const std::size_t kv_page_bytes = state::PagedKVPool::page_bytes(
         state.config_.page_tokens, num_attn_layers, kv_heads, head_dim,
-        state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
+        state.config_.kv_cache_dtype, state.config_.rotg4_kv_format,
+        state.config_.sr_kv_format);
     if (kv_page_bytes == 0u) {
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
@@ -512,7 +514,7 @@ Status ComputeSession::initialize_single_gpu_runtime() {
     const std::size_t kv_required_bytes = required_pages * kv_page_bytes +
         state::PagedKVPool::sink_overhead_bytes(required_pages, state.config_.page_tokens,
             num_attn_layers, kv_heads, head_dim, state.config_.kv_cache_dtype,
-            state.config_.rotg4_kv_format);
+            state.config_.rotg4_kv_format, state.config_.sr_kv_format);
 
     const bool explicit_workspace = state.config_.working_set_reserve_bytes != 0u;
     if (!explicit_workspace) {
@@ -646,6 +648,7 @@ Status ComputeSession::initialize_single_gpu_runtime() {
     prepare_request.budget.head_dim = head_dim;
     prepare_request.budget.dtype = state.config_.kv_cache_dtype;
     prepare_request.budget.rotg4_format = state.config_.rotg4_kv_format;
+    prepare_request.budget.sr_kv_format = state.config_.sr_kv_format;
     prepare_request.budget.requested_context_tokens =
         static_cast<std::uint64_t>(max_seq) + 1u;
     prepare_request.budget.allow_auto_shrink_context = auto_shrink_context;
@@ -692,7 +695,8 @@ Status ComputeSession::initialize_single_gpu_runtime() {
     auto finalized = runtime::finalize_local_runtime(
         state.local_, std::move(prepared.value()), max_concurrent, max_blocks_per_sequence,
         gdn_layout, state.config_.page_tokens, num_attn_layers, kv_heads, head_dim,
-        state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
+        state.config_.kv_cache_dtype, state.config_.rotg4_kv_format,
+        state.config_.sr_kv_format);
     if (!finalized.ok()) return finalized.status();
     const std::size_t executor_bytes = finalized.value();
     if (executor_bytes > state.config_.working_set_reserve_bytes) {
@@ -915,6 +919,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     tp_config.page_tokens = state.config_.page_tokens;
     tp_config.kv_cache_dtype = state.config_.kv_cache_dtype;
     tp_config.rotg4_kv_format = state.config_.rotg4_kv_format;
+    tp_config.sr_kv_format = state.config_.sr_kv_format;
     tp_config.memory = &*state.memory_;
     tp_config.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
     tp_config.kv_vram_tokens = state.config_.kv_vram_tokens;

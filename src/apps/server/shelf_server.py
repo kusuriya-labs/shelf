@@ -1078,12 +1078,14 @@ def arena_gib_value(text: str):
 
 
 def kv_cache_dtype_value(text: str):
-    if text in ("auto", "bf16", "fp8", "octave", "rotg4"):
+    if text in ("auto", "bf16", "fp8", "octave", "rotg4", "sr_kv"):
         return text
     if re.fullmatch(r"rotg4:(?:k[45]v4(?::s16)?|s16)", text):
         return text
+    if re.fullmatch(r"sr_kv:k[34]v[34](?::(?:indep5|ov424))?(?::s16)?", text):
+        return text
     raise argparse.ArgumentTypeError(
-        "expected auto, bf16, fp8, octave, rotg4, or a valid rotg4[:k4v4|k5v4][:s16] format"
+        "expected auto, bf16, fp8, octave, rotg4, sr_kv, or a valid rotg4[:k4v4|k5v4][:s16] / sr_kv[:k4v3|k4v4|k3v3|k3v4][:indep5|ov424][:s16] format"
     )
 
 
@@ -1283,7 +1285,7 @@ def build_server_parser(basic_only: bool = False):
                         help="tensor parallel size: a power of two (1, 2, 4, 8, ...); forwarded to compute (default 1; auto on multi-GPU when omitted)")
     parser.add_argument("--kv-cache-dtype", default="auto",
                         type=kv_cache_dtype_value,
-                        help="KV cache dtype: auto | bf16 | fp8 | octave | rotg4[:k4v4|k5v4][:s16] (default auto; resolved by shelf-compute)")
+                        help="KV cache dtype: auto | bf16 | fp8 | octave | rotg4[:k4v4|k5v4][:s16] | sr_kv[:k4v3|k4v4|k3v3|k3v4][:indep5|ov424][:s16] (default auto; resolved by shelf-compute)")
     parser.add_argument("--mtp-kv-cache-dtype", default="auto", type=mtp_kv_cache_dtype_value,
                         help="Mistral 5 MTP KV cache dtype: auto | bf16 | fp8 | rotg4[:k4v4|k5v4][:s16]")
     parser.add_argument("--kv-vram-tokens", type=int, default=None,

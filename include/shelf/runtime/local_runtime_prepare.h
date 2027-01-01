@@ -37,7 +37,8 @@ Result<std::size_t> finalize_local_runtime(
     std::uint32_t max_blocks_per_sequence, const state::GdnStatePoolLayout& gdn_layout,
     std::uint32_t page_tokens, std::uint32_t num_attention_layers, std::uint32_t kv_heads,
     std::uint32_t head_dim, kernel::KVCacheDType dtype,
-    kernel::RotG4KVCacheFormat rotg4_format);
+    kernel::RotG4KVCacheFormat rotg4_format,
+    kernel::SrKVCacheFormat sr_kv_format = {});
 
 }  // namespace runtime
 }  // namespace shelf

@@ -72,7 +72,7 @@ void print_usage(FILE* out) {
         "  --tensor-parallel N          tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1)\n"
         "  --model-dir PATH             (required)\n"
         "  --page-tokens N              (default 16)\n"
-        "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT]  (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
+        "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT]|sr_kv[:FORMAT]  (default bf16; e.g. rotg4:k4v4, sr_kv:k4v3)\n"
         "  --kv-vram-tokens N         cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
         "  --kv-l2-cache-mb MODE      far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
         "  --rope-factor auto | 1 | 2 | 4  (default auto)\n"
@@ -204,7 +204,7 @@ bool parse_args(int argc, char** argv, TgOptions& opts) {
             opts.kv_cache_dtype = need_value();
             shelf::kernel::KVCacheDType parsed = shelf::kernel::KVCacheDType::BF16;
             if (!shelf::bench::parse_kv_cache_dtype(
-                    opts.kv_cache_dtype, parsed, opts.rotg4_format)) {
+                    opts.kv_cache_dtype, parsed, opts.rotg4_format, opts.sr_kv_format)) {
                 fprintf(stderr, "invalid --kv-cache-dtype\n");
                 return false;
             }
@@ -369,10 +369,12 @@ struct PreparedTgPlan {
     uint32_t num_pages = 0;
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    shelf::kernel::SrKVCacheFormat sr_kv_format{};
 };
 
 int prepare_tg_plan(const TgOptions& opts, PreparedTgPlan& plan) {
-    if (!shelf::bench::parse_kv_cache_dtype(opts.kv_cache_dtype, plan.kv_dtype, plan.rotg4_format)) {
+    if (!shelf::bench::parse_kv_cache_dtype(
+            opts.kv_cache_dtype, plan.kv_dtype, plan.rotg4_format, plan.sr_kv_format)) {
         fprintf(stderr, "invalid --kv-cache-dtype: %s\n", opts.kv_cache_dtype.c_str());
         return 2;
     }
@@ -1053,7 +1055,8 @@ int run_tg_loaded(const TgOptions& opts,
 
     auto kv_pool_result = shelf::bench::create_bench_kv_pool(
         arena, opts, plan.num_pages, plan.required_seq_len, 1u,
-        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format);
+        num_attn_layers, kv_heads, head_dim, plan.kv_dtype, plan.rotg4_format,
+        plan.sr_kv_format);
     if (!kv_pool_result.ok()) {
         fprintf(stderr, "PagedKVPool::create failed: %s\n",
                 kv_pool_result.status().message().c_str());
@@ -1239,6 +1242,7 @@ int run_tg(int argc, char** argv) {
     tp_cfg.page_tokens = static_cast<uint32_t>(opts.page_tokens);
     tp_cfg.kv_cache_dtype = plan.kv_dtype;
     tp_cfg.rotg4_kv_format = plan.rotg4_format;
+    tp_cfg.sr_kv_format = plan.sr_kv_format;
     tp_cfg.kv_vram_tokens = opts.kv_vram_tokens;
     tp_cfg.kv_vram_sink_tokens = opts.kv_vram_sink_tokens;
     tp_cfg.kv_l2_cache = opts.kv_l2_cache;

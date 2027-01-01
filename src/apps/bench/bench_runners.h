@@ -30,8 +30,10 @@ inline bool valid_arena_gib(double gib) {
 
 inline bool parse_kv_cache_dtype(const std::string& raw,
                                  shelf::kernel::KVCacheDType& dtype,
-                                 shelf::kernel::RotG4KVCacheFormat& rotg4_format) {
+                                 shelf::kernel::RotG4KVCacheFormat& rotg4_format,
+                                 shelf::kernel::SrKVCacheFormat& sr_kv_format) {
     rotg4_format = shelf::kernel::RotG4KVCacheFormat{};
+    sr_kv_format = shelf::kernel::SrKVCacheFormat{};
     if (raw == "bf16") {
         dtype = shelf::kernel::KVCacheDType::BF16;
         return true;
@@ -44,17 +46,31 @@ inline bool parse_kv_cache_dtype(const std::string& raw,
         dtype = shelf::kernel::KVCacheDType::ROTG4;
         return true;
     }
+    if (shelf::kernel::parse_sr_kv_cache_format(raw, sr_kv_format)) {
+        dtype = shelf::kernel::KVCacheDType::SR_KV;
+        return true;
+    }
     return false;
+}
+
+inline bool parse_kv_cache_dtype(const std::string& raw,
+                                 shelf::kernel::KVCacheDType& dtype,
+                                 shelf::kernel::RotG4KVCacheFormat& rotg4_format) {
+    shelf::kernel::SrKVCacheFormat unused{};
+    return parse_kv_cache_dtype(raw, dtype, rotg4_format, unused);
 }
 
 template <typename Options>
 Result<state::PagedKVPool> create_bench_kv_pool(
     gpu::GpuArena& arena, const Options& opts, uint32_t pages, uint32_t seq_len,
     uint32_t concurrency, uint32_t layers, uint32_t heads, uint32_t head_dim,
-    kernel::KVCacheDType dtype, kernel::RotG4KVCacheFormat format) {
+    kernel::KVCacheDType dtype, kernel::RotG4KVCacheFormat format,
+    kernel::SrKVCacheFormat sr_kv_format = {}) {
     const auto pt = static_cast<uint32_t>(opts.page_tokens);
     if (dtype != kernel::KVCacheDType::ROTG4 || !opts.kv_vram_tokens) {
-        return state::PagedKVPool::create(arena, pages, pt, layers, heads, head_dim, dtype, format);
+        return state::PagedKVPool::create(
+            arena, pages, pt, layers, heads, head_dim, dtype, format,
+            0u, 0u, state::kDefaultVramSinkTokens, sr_kv_format);
     }
     runtime::MemoryPlanInputs inputs;
     inputs.arena_capacity = arena.capacity();
@@ -94,6 +110,7 @@ struct PpOptions {
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    shelf::kernel::SrKVCacheFormat sr_kv_format{};
     uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
@@ -148,6 +165,7 @@ struct TgOptions {
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    shelf::kernel::SrKVCacheFormat sr_kv_format{};
     uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
@@ -202,6 +220,7 @@ struct BatchOptions {
     int page_tokens = 16;
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    shelf::kernel::SrKVCacheFormat sr_kv_format{};
     uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();
@@ -253,6 +272,7 @@ struct QualityOptions {
     std::string kv_cache_dtype = "bf16";
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    shelf::kernel::SrKVCacheFormat sr_kv_format{};
     uint32_t kv_vram_tokens = shelf::state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = shelf::state::kDefaultVramSinkTokens;
     shelf::state::FarLruConfig kv_l2_cache = shelf::state::default_kv_l2_cache_config();

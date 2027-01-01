@@ -21,11 +21,13 @@ enum class KvDtype : uint32_t {
     Bf16 = 0u,
     Fp8E4M3 = 1u,
     RotG4 = 2u,
+    SrKv = 3u,
 };
 
 inline const char* kv_dtype_name(KvDtype dtype) {
     if (dtype == KvDtype::Fp8E4M3) return "fp8";
     if (dtype == KvDtype::RotG4) return "rotg4";
+    if (dtype == KvDtype::SrKv) return "sr_kv";
     return "bf16";
 }
 

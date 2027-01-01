@@ -39,7 +39,8 @@ public:
                           kernel::RotG4KVCacheFormat rotg4_format,
                           std::uint32_t host_pages = 0u,
                           std::uint32_t far_lru_slots_per_layer = 0u,
-                          std::uint32_t vram_sink_tokens = state::kDefaultVramSinkTokens);
+                          std::uint32_t vram_sink_tokens = state::kDefaultVramSinkTokens,
+                          kernel::SrKVCacheFormat sr_kv_format = {});
 
     Status create_executor(ExecutorPlan&& plan);
 

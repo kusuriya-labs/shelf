@@ -1544,6 +1544,9 @@ Result<PendingBatch> submit_co_batch(
     const bool has_external_input_cfg =
         executor.external_input_preparer && executor.input_hidden.data<void>();
     auto snapshot_kv_pool_ptr = [&]() -> const void* {
+        if (ctx.model_state.kv_dtype == static_cast<uint32_t>(::shelf::kernel::KVCacheDType::SR_KV)) {
+            return ctx.model_state.kv_sr_kv.k_pool;
+        }
         if (ctx.model_state.kv_dtype == static_cast<uint32_t>(::shelf::kernel::KVCacheDType::ROTG4)) {
             return ctx.model_state.kv_rotg4.k_pool;
         }
@@ -3571,9 +3574,10 @@ Result<Executor> create_executor_from_plan(
     const ExecutorConfig& config = plan.config;
     if (kv_pool.dtype() != KVCacheDType::BF16
         && kv_pool.dtype() != KVCacheDType::FP8_E4M3
-        && kv_pool.dtype() != KVCacheDType::ROTG4) {
+        && kv_pool.dtype() != KVCacheDType::ROTG4
+        && kv_pool.dtype() != KVCacheDType::SR_KV) {
         return Status::unsupported(
-            "target executor supports BF16, FP8_E4M3 or RotG4 KV only",
+            "target executor supports BF16, FP8_E4M3, RotG4 or SR-KV only",
             __FILE__, __LINE__);
     }
     if (kv_pool.dtype() == KVCacheDType::FP8_E4M3) {
@@ -3599,6 +3603,21 @@ Result<Executor> create_executor_from_plan(
             || device != arena.device()) {
             return Status::invalid_state(
                 "FP8 KV body/scale pools must share the executor arena device",
+                __FILE__, __LINE__);
+        }
+    }
+    if (kv_pool.dtype() == KVCacheDType::SR_KV) {
+        if (!::shelf::kernel::sr_kv_format_valid(kv_pool.sr_kv_format()) ||
+            !::shelf::kernel::sr_kv_head_dim_supported(kv_pool.head_dim())) {
+            return Status::invalid_state(
+                "SR-KV pool format or head dimension is invalid",
+                __FILE__, __LINE__);
+        }
+        const int device = kv_pool.k_pool().physical_device();
+        if (device != kv_pool.v_pool().physical_device() ||
+            device != arena.device()) {
+            return Status::invalid_state(
+                "SR-KV pools must share the executor arena device",
                 __FILE__, __LINE__);
         }
     }
@@ -3843,6 +3862,8 @@ Result<Executor> create_executor_from_plan(
             ms.kv_fp8 = make_paged_kv_fp8_view(kv_pool);
         } else if (kv_pool.dtype() == KVCacheDType::ROTG4) {
             ms.kv_rotg4 = make_paged_kv_rotg4_view(kv_pool);
+        } else if (kv_pool.dtype() == KVCacheDType::SR_KV) {
+            ms.kv_sr_kv = make_paged_kv_sr_kv_view(kv_pool);
         } else {
             ms.kv_bf16 = make_paged_kv_bf16_view(kv_pool);
         }

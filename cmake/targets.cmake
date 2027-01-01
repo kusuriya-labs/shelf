@@ -316,6 +316,7 @@ set(SHELF_OPTIMIZED_KERNEL_SOURCES
 
 set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/attention/rotg4.hip
+    src/shelf/kernels/fused/attention/sr_kv.hip
     src/shelf/kernels/fused/bf16_linear_pair.hip
     src/shelf/kernels/fused/exl3/decode.hip
     src/shelf/kernels/fused/exl3/group_gemm.hip
@@ -328,6 +329,7 @@ set(SHELF_FUSED_KERNEL_SOURCES
     src/shelf/kernels/fused/exl3/rotate_quantize.hip
     src/shelf/kernels/fused/exl3/row_prepare.hip
     src/shelf/kernels/fused/kv_append_rotg4.hip
+    src/shelf/kernels/fused/kv_append_sr_kv.hip
     src/shelf/kernels/fused/moe/combine.hip
     src/shelf/kernels/fused/moe/persistent_m1.hip
     src/shelf/kernels/fused/moe/router.hip

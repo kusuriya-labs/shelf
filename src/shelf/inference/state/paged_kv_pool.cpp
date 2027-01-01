@@ -38,6 +38,16 @@ uint32_t PagedKVPool::max_sink_slots(
     return std::min(num_pages_hint, 64u);
 }
 
+uint32_t PagedKVPool::max_sr_kv_sink_slots(
+    uint32_t num_pages_hint,
+    uint32_t page_tokens,
+    SrKVCacheFormat sr_kv_format) noexcept {
+    if (!kernel::sr_kv_format_valid(sr_kv_format) || page_tokens != 16u || num_pages_hint == 0u) {
+        return 0u;
+    }
+    return std::min(num_pages_hint, 64u);
+}
+
 std::size_t PagedKVPool::sink_overhead_bytes(
     uint32_t num_pages_hint,
     uint32_t page_tokens,
@@ -45,7 +55,38 @@ std::size_t PagedKVPool::sink_overhead_bytes(
     uint32_t kv_heads,
     uint32_t head_dim,
     KVCacheDType dtype,
-    RotG4KVCacheFormat rotg4_format) noexcept {
+    RotG4KVCacheFormat rotg4_format,
+    SrKVCacheFormat sr_kv_format) noexcept {
+    if (dtype == KVCacheDType::SR_KV) {
+        if (num_pages_hint == 0u || page_tokens != 16u || num_attention_layers == 0u ||
+            kv_heads == 0u || !::shelf::kernel::sr_kv_head_dim_supported(head_dim) ||
+            !::shelf::kernel::sr_kv_format_valid(sr_kv_format)) {
+            return 0u;
+        }
+        const uint32_t slots = max_sr_kv_sink_slots(num_pages_hint, page_tokens, sr_kv_format);
+        if (slots == 0u) return 0u;
+        const std::size_t per_slot =
+            static_cast<std::size_t>(std::min<uint32_t>(page_tokens, sr_kv_format.sink_tokens)) *
+            kv_heads * head_dim;
+        const std::size_t sink_kv_bytes =
+            2u * static_cast<std::size_t>(num_attention_layers) * slots * per_slot *
+            sizeof(uint16_t);
+        const std::size_t id_table_bytes =
+            ((static_cast<std::size_t>(num_pages_hint) * sizeof(uint32_t) + 255u) / 256u) * 256u;
+        const std::size_t stats_pool_bytes =
+            ((static_cast<std::size_t>(slots) * num_attention_layers * kv_heads * 4u * head_dim *
+                  sizeof(float) +
+              255u) /
+             256u) *
+            256u;
+        const std::size_t stats_state_bytes =
+            ((static_cast<std::size_t>(slots) * num_attention_layers * kv_heads *
+                  sizeof(uint32_t) +
+              255u) /
+             256u) *
+            256u;
+        return sink_kv_bytes + id_table_bytes + stats_pool_bytes + stats_state_bytes + 1024u;
+    }
     if (dtype != KVCacheDType::ROTG4 ||
         num_pages_hint == 0u || page_tokens == 0u || num_attention_layers == 0u ||
         kv_heads == 0u || !::shelf::kernel::rotg4_head_dim_supported(head_dim) ||
@@ -64,22 +105,22 @@ std::size_t PagedKVPool::sink_overhead_bytes(
         ((static_cast<std::size_t>(num_pages_hint) * sizeof(uint32_t) + 255u) /
          256u) *
         256u;
-    // arena の 256B アラインメント余裕を含める
     return sink_kv_bytes + id_table_bytes + 512u;
 }
 
 uint32_t PagedKVPool::pages_for_budget(
     std::size_t budget, uint32_t page_tokens, uint32_t layers, uint32_t heads,
-    uint32_t head_dim, KVCacheDType dtype, RotG4KVCacheFormat format) noexcept {
-    const auto bytes = page_bytes(page_tokens, layers, heads, head_dim, dtype, format);
+    uint32_t head_dim, KVCacheDType dtype, RotG4KVCacheFormat format,
+    SrKVCacheFormat sr_kv_format) noexcept {
+    const auto bytes = page_bytes(page_tokens, layers, heads, head_dim, dtype, format, sr_kv_format);
     if (bytes == 0u) return 0u;
     uint32_t hi = std::min<std::size_t>(budget / bytes, UINT32_MAX);
-    if (dtype != KVCacheDType::ROTG4) return hi;
+    if (dtype != KVCacheDType::ROTG4 && dtype != KVCacheDType::SR_KV) return hi;
     uint32_t lo = 0u;
     while (lo < hi) {
         const uint32_t mid = hi - (hi - lo) / 2u;
         const auto overhead = sink_overhead_bytes(mid, page_tokens, layers, heads,
-                                                  head_dim, dtype, format);
+                                                  head_dim, dtype, format, sr_kv_format);
         if (overhead <= budget - bytes * mid) lo = mid;
         else hi = mid - 1u;
     }
@@ -92,7 +133,8 @@ std::size_t PagedKVPool::page_bytes(
     uint32_t kv_heads,
     uint32_t head_dim,
     KVCacheDType dtype,
-    RotG4KVCacheFormat rotg4_format) noexcept {
+    RotG4KVCacheFormat rotg4_format,
+    SrKVCacheFormat sr_kv_format) noexcept {
     if (page_tokens == 0u || num_attention_layers == 0u || kv_heads == 0u ||
         head_dim == 0u) {
         return 0u;
@@ -101,6 +143,15 @@ std::size_t PagedKVPool::page_bytes(
         static_cast<std::size_t>(page_tokens) * kv_heads * head_dim;
     const std::size_t body =
         2u * static_cast<std::size_t>(num_attention_layers) * layer_page;
+    if (dtype == KVCacheDType::SR_KV) {
+        if (page_tokens != 16u ||
+            !::shelf::kernel::sr_kv_head_dim_supported(head_dim) ||
+            !::shelf::kernel::sr_kv_format_valid(sr_kv_format))
+            return 0u;
+        return static_cast<std::size_t>(num_attention_layers) *
+               (::shelf::kernel::sr_kv_k_page_bytes(sr_kv_format, kv_heads, head_dim) +
+                ::shelf::kernel::sr_kv_v_page_bytes(sr_kv_format, kv_heads, head_dim));
+    }
     if (dtype == KVCacheDType::ROTG4) {
         if (!::shelf::kernel::rotg4_head_dim_supported(head_dim) ||
             !::shelf::kernel::rotg4_format_valid(rotg4_format))
@@ -155,15 +206,27 @@ Result<PagedKVPool> PagedKVPool::create(
     RotG4KVCacheFormat rotg4_format,
     uint32_t host_pages,
     uint32_t far_lru_slots_per_layer,
-    uint32_t vram_sink_tokens) {
+    uint32_t vram_sink_tokens,
+    SrKVCacheFormat sr_kv_format) {
     if (num_pages == 0) return Status::invalid_argument("num_pages must be > 0", __FILE__, __LINE__);
     if (page_tokens == 0) return Status::invalid_argument("page_tokens must be > 0", __FILE__, __LINE__);
     if (num_attention_layers == 0) return Status::invalid_argument("num_attention_layers must be > 0", __FILE__, __LINE__);
     if (kv_heads == 0) return Status::invalid_argument("kv_heads must be > 0", __FILE__, __LINE__);
     if (head_dim == 0) return Status::invalid_argument("head_dim must be > 0", __FILE__, __LINE__);
     if (dtype != KVCacheDType::BF16 && dtype != KVCacheDType::FP8_E4M3 &&
-        dtype != KVCacheDType::ROTG4) {
+        dtype != KVCacheDType::ROTG4 && dtype != KVCacheDType::SR_KV) {
         return Status::invalid_argument("unknown KV cache dtype", __FILE__, __LINE__);
+    }
+    if (dtype == KVCacheDType::SR_KV) {
+        if (page_tokens != 16u) {
+            return Status::invalid_argument("SR-KV requires page_tokens == 16", __FILE__, __LINE__);
+        }
+        if (!::shelf::kernel::sr_kv_head_dim_supported(head_dim)) {
+            return Status::invalid_argument("SR-KV requires head_dim 128 or 256", __FILE__, __LINE__);
+        }
+        if (!::shelf::kernel::sr_kv_format_valid(sr_kv_format)) {
+            return Status::invalid_argument("invalid SR-KV cache format", __FILE__, __LINE__);
+        }
     }
     if (dtype == KVCacheDType::ROTG4 && !::shelf::kernel::rotg4_head_dim_supported(head_dim)) {
         return Status::invalid_argument("RotG4 KV cache requires head_dim 128 or 256", __FILE__, __LINE__);
@@ -193,8 +256,13 @@ Result<PagedKVPool> PagedKVPool::create(
     }
 
     const bool rotg4 = dtype == KVCacheDType::ROTG4;
-    const auto k_width = rotg4 ? ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format, head_dim) : head_dim;
-    const auto v_width = rotg4 ? ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format, head_dim) : head_dim;
+    const bool sr_kv = dtype == KVCacheDType::SR_KV;
+    const auto k_width = rotg4 ? ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format, head_dim)
+                               : (sr_kv ? (::shelf::kernel::sr_kv_plane_page_bytes(sr_kv_format.k_bits, head_dim) / 16u + 1u)
+                                         : head_dim);
+    const auto v_width = rotg4 ? ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format, head_dim)
+                               : (sr_kv ? (::shelf::kernel::sr_kv_plane_page_bytes(sr_kv_format.v_bits, head_dim) / 16u + 1u)
+                                         : head_dim);
     const uint64_t page_heads = static_cast<uint64_t>(page_tokens) * kv_heads;
     if (page_heads > UINT32_MAX / std::max(k_width, v_width) / std::max(vram_pages, host_pages)) {
         return Status::overflow("KV layer stride exceeds device range", __FILE__, __LINE__);
@@ -203,8 +271,9 @@ Result<PagedKVPool> PagedKVPool::create(
         (dtype == KVCacheDType::FP8_E4M3 && page_heads > UINT32_MAX / sizeof(float))) {
         return Status::overflow("KV page byte stride exceeds device range", __FILE__, __LINE__);
     }
-    const uint32_t sink_slots = rotg4 ? max_sink_slots(vram_pages, page_tokens, rotg4_format) : 0;
-    const uint32_t sink_tokens = std::min(page_tokens, uint32_t(rotg4_format.sink_tokens));
+    const uint32_t sink_slots = rotg4 ? max_sink_slots(vram_pages, page_tokens, rotg4_format)
+                                      : (sr_kv ? max_sr_kv_sink_slots(vram_pages, page_tokens, sr_kv_format) : 0u);
+    const uint32_t sink_tokens = std::min(page_tokens, uint32_t(sr_kv ? sr_kv_format.sink_tokens : rotg4_format.sink_tokens));
     if (sink_slots && static_cast<uint64_t>(sink_tokens) * kv_heads >
                           UINT32_MAX / head_dim / sink_slots) {
         return Status::overflow("KV sink stride exceeds device range", __FILE__, __LINE__);
@@ -232,6 +301,7 @@ Result<PagedKVPool> PagedKVPool::create(
     pool.head_dim_ = head_dim;
     pool.dtype_ = dtype;
     pool.rotg4_format_ = rotg4_format;
+    pool.sr_kv_format_ = sr_kv_format;
     pool.used_count_ = 0;
 
     const std::size_t pool_elems =
@@ -247,7 +317,109 @@ Result<PagedKVPool> PagedKVPool::create(
         * static_cast<std::size_t>(page_tokens)
         * static_cast<std::size_t>(kv_heads);
 
-    if (dtype == KVCacheDType::ROTG4) {
+    if (dtype == KVCacheDType::SR_KV) {
+        const std::size_t k_page_bytes =
+            ::shelf::kernel::sr_kv_k_page_bytes(sr_kv_format, kv_heads, head_dim);
+        const std::size_t v_page_bytes =
+            ::shelf::kernel::sr_kv_v_page_bytes(sr_kv_format, kv_heads, head_dim);
+        const std::size_t k_bytes =
+            static_cast<std::size_t>(num_attention_layers) * num_pages * k_page_bytes;
+        const std::size_t v_bytes =
+            static_cast<std::size_t>(num_attention_layers) * num_pages * v_page_bytes;
+
+        auto k_alloc = arena.allocate_aligned(k_bytes, 256);
+        if (!k_alloc.ok()) return k_alloc.status();
+        auto k_tensor = gpu::Tensor::create<uint8_t>(k_alloc.release(), {k_bytes}, {1});
+        if (!k_tensor.ok()) return k_tensor.status();
+        pool.k_pool_ = k_tensor.release();
+        const hipError_t kz_err = hipMemset(pool.k_pool_.data<uint8_t>(), 0, k_bytes);
+        if (kz_err != hipSuccess) {
+            return Status::hip_error("init SR-KV k_pool", hipGetErrorString(kz_err), __FILE__, __LINE__);
+        }
+
+        auto v_alloc = arena.allocate_aligned(v_bytes, 256);
+        if (!v_alloc.ok()) return v_alloc.status();
+        auto v_tensor = gpu::Tensor::create<uint8_t>(v_alloc.release(), {v_bytes}, {1});
+        if (!v_tensor.ok()) return v_tensor.status();
+        pool.v_pool_ = v_tensor.release();
+        const hipError_t vz_err = hipMemset(pool.v_pool_.data<uint8_t>(), 0, v_bytes);
+        if (vz_err != hipSuccess) {
+            return Status::hip_error("init SR-KV v_pool", hipGetErrorString(vz_err), __FILE__, __LINE__);
+        }
+
+        std::size_t sink_reserved = 0u;
+        const uint32_t s_slots = max_sr_kv_sink_slots(num_pages, page_tokens, sr_kv_format);
+        if (s_slots > 0u) {
+            const uint32_t s_toks = std::min<uint32_t>(page_tokens, sr_kv_format.sink_tokens);
+            const std::size_t sink_elems =
+                static_cast<std::size_t>(num_attention_layers) * s_slots * s_toks *
+                kv_heads * head_dim;
+            const std::size_t sink_bytes = sink_elems * sizeof(uint16_t);
+            auto ks_alloc = arena.allocate_aligned(sink_bytes, 256);
+            if (!ks_alloc.ok()) return ks_alloc.status();
+            auto ks_tensor = gpu::Tensor::create<uint16_t>(ks_alloc.release(), {sink_elems}, {1});
+            if (!ks_tensor.ok()) return ks_tensor.status();
+            pool.k_sink_pool_ = ks_tensor.release();
+
+            auto vs_alloc = arena.allocate_aligned(sink_bytes, 256);
+            if (!vs_alloc.ok()) return vs_alloc.status();
+            auto vs_tensor = gpu::Tensor::create<uint16_t>(vs_alloc.release(), {sink_elems}, {1});
+            if (!vs_tensor.ok()) return vs_tensor.status();
+            pool.v_sink_pool_ = vs_tensor.release();
+
+            auto pid_alloc = arena.allocate_aligned(
+                static_cast<std::size_t>(total_pages) * sizeof(uint32_t), 256);
+            if (!pid_alloc.ok()) return pid_alloc.status();
+            auto pid_tensor = gpu::Tensor::create<uint32_t>(
+                pid_alloc.release(), {total_pages}, {1});
+            if (!pid_tensor.ok()) return pid_tensor.status();
+            pool.d_page_sink_id_ = pid_tensor.release();
+            const hipError_t init_err = hipMemset(
+                pool.d_page_sink_id_.data<uint32_t>(), 0xFF,
+                static_cast<std::size_t>(total_pages) * sizeof(uint32_t));
+            if (init_err != hipSuccess) {
+                return Status::hip_error("init SR-KV page_sink_id table",
+                                         hipGetErrorString(init_err), __FILE__, __LINE__);
+            }
+
+            const std::size_t stats_elems =
+                static_cast<std::size_t>(s_slots) * num_attention_layers * kv_heads * 4u * head_dim;
+            const std::size_t stats_bytes = stats_elems * sizeof(float);
+            auto sp_alloc = arena.allocate_aligned(stats_bytes, 256);
+            if (!sp_alloc.ok()) return sp_alloc.status();
+            auto sp_tensor = gpu::Tensor::create<float>(sp_alloc.release(), {stats_elems}, {1});
+            if (!sp_tensor.ok()) return sp_tensor.status();
+            pool.sr_kv_stats_pool_ = sp_tensor.release();
+
+            const std::size_t state_elems =
+                static_cast<std::size_t>(s_slots) * num_attention_layers * kv_heads;
+            const std::size_t state_bytes = state_elems * sizeof(uint32_t);
+            auto ss_alloc = arena.allocate_aligned(state_bytes, 256);
+            if (!ss_alloc.ok()) return ss_alloc.status();
+            auto ss_tensor = gpu::Tensor::create<uint32_t>(ss_alloc.release(), {state_elems}, {1});
+            if (!ss_tensor.ok()) return ss_tensor.status();
+            pool.sr_kv_stats_state_ = ss_tensor.release();
+            const hipError_t ss_err = hipMemset(
+                pool.sr_kv_stats_state_.data<uint32_t>(), 0, state_bytes);
+            if (ss_err != hipSuccess) {
+                return Status::hip_error("init SR-KV stats_state",
+                                         hipGetErrorString(ss_err), __FILE__, __LINE__);
+            }
+
+            pool.sink_slots_ = s_slots;
+            pool.sink_slot_tokens_ = s_toks;
+            pool.page_sink_id_.assign(total_pages, kInvalidSinkSlot);
+            pool.device_sink_dirty_.assign(total_pages, 0u);
+            pool.sink_free_list_.resize(s_slots);
+            for (uint32_t i = 0; i < s_slots; ++i) {
+                pool.sink_free_list_[i] = s_slots - 1u - i;
+            }
+            sink_reserved = 2u * sink_bytes +
+                static_cast<std::size_t>(total_pages) * sizeof(uint32_t) +
+                stats_bytes + state_bytes;
+        }
+        pool.reserved_bytes_ = k_bytes + v_bytes + sink_reserved;
+    } else if (dtype == KVCacheDType::ROTG4) {
         const std::size_t slots = static_cast<std::size_t>(num_attention_layers) *
                                   num_pages * page_tokens * kv_heads;
         const std::size_t k_bytes =
@@ -911,7 +1083,7 @@ void PagedKVPool::release_sink_page(PageId page) {
 }
 
 Status PagedKVPool::clear_sink_device_if_dirty(PageId page, hipStream_t stream) {
-    if (dtype_ != KVCacheDType::ROTG4 || sink_slots_ == 0u ||
+    if ((dtype_ != KVCacheDType::ROTG4 && dtype_ != KVCacheDType::SR_KV) || sink_slots_ == 0u ||
         page >= num_pages_ || d_page_sink_id_.ndim() == 0u ||
         page >= page_sink_id_.size() || page_sink_id_[page] != kInvalidSinkSlot ||
         page >= device_sink_dirty_.size() || device_sink_dirty_[page] == 0u) {
@@ -930,7 +1102,9 @@ Status PagedKVPool::clear_sink_device_if_dirty(PageId page, hipStream_t stream) 
 
 std::size_t PagedKVPool::sink_plane_bytes() const noexcept {
     if (!sink_slots_) return 0u;
-    return static_cast<std::size_t>(rotg4_format_.sink_tokens) * kv_heads_ * head_dim_ *
+    const uint32_t st = dtype_ == KVCacheDType::SR_KV ? sr_kv_format_.sink_tokens
+                                                       : rotg4_format_.sink_tokens;
+    return static_cast<std::size_t>(st) * kv_heads_ * head_dim_ *
            sizeof(uint16_t) * num_attention_layers_;
 }
 
@@ -994,7 +1168,7 @@ Status PagedKVPool::load_sink(std::span<const PageId> pages, std::span<const uin
 }
 
 Status PagedKVPool::ensure_sink_page(PageId page, hipStream_t stream) {
-    if (dtype_ != KVCacheDType::ROTG4 || sink_slots_ == 0u ||
+    if ((dtype_ != KVCacheDType::ROTG4 && dtype_ != KVCacheDType::SR_KV) || sink_slots_ == 0u ||
         page >= num_pages_ || d_page_sink_id_.ndim() == 0u ||
         page >= page_sink_id_.size()) {
         return Status::make_ok();
@@ -1004,7 +1178,7 @@ Status PagedKVPool::ensure_sink_page(PageId page, hipStream_t stream) {
     }
     if (sink_free_list_.empty() && reclaimer_) (void)reclaimer_(1u, KVReclaimTarget::Sink);
     if (sink_free_list_.empty())
-        return Status::insufficient_memory("RotG4 sink slots exhausted", __FILE__, __LINE__);
+        return Status::insufficient_memory("sink slots exhausted", __FILE__, __LINE__);
     const uint32_t sid = sink_free_list_.back();
     sink_free_list_.pop_back();
     page_sink_id_[page] = sid;
@@ -1016,6 +1190,17 @@ Status PagedKVPool::ensure_sink_page(PageId page, hipStream_t stream) {
         page_sink_id_[page] = kInvalidSinkSlot;
         return Status::hip_error("ensure_sink_page hipMemsetD32Async",
                                  hipGetErrorString(err), __FILE__, __LINE__);
+    }
+    if (dtype_ == KVCacheDType::SR_KV && sr_kv_stats_state_.ndim() > 0u) {
+        const std::size_t slot_states =
+            static_cast<std::size_t>(num_attention_layers_) * kv_heads_;
+        const hipError_t serr = hipMemsetAsync(
+            sr_kv_stats_state_.data<uint32_t>() + static_cast<std::size_t>(sid) * slot_states,
+            0, slot_states * sizeof(uint32_t), stream);
+        if (serr != hipSuccess) {
+            return Status::hip_error("ensure_sink_page clear SR-KV stats_state",
+                                     hipGetErrorString(serr), __FILE__, __LINE__);
+        }
     }
     if (page < device_sink_dirty_.size()) {
         device_sink_dirty_[page] = 0u;
@@ -1059,10 +1244,12 @@ gpu::Tensor PagedKVPool::k_view(uint32_t layer, PageId page) const {
     if (layer >= num_attention_layers_) return gpu::Tensor{};
     if (page >= vram_num_pages_) return gpu::Tensor{};
 
-    std::size_t elems_per_page = dtype_ == KVCacheDType::ROTG4
-        ? static_cast<std::size_t>(page_tokens_) * kv_heads_ *
-              ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format_, head_dim_)
-        : static_cast<std::size_t>(page_tokens_) * kv_heads_ * head_dim_;
+    std::size_t elems_per_page = dtype_ == KVCacheDType::SR_KV
+        ? static_cast<std::size_t>(::shelf::kernel::sr_kv_k_page_bytes(sr_kv_format_, kv_heads_, head_dim_))
+        : (dtype_ == KVCacheDType::ROTG4
+               ? static_cast<std::size_t>(page_tokens_) * kv_heads_ *
+                     ::shelf::kernel::rotg4_k_slot_bytes(rotg4_format_, head_dim_)
+               : static_cast<std::size_t>(page_tokens_) * kv_heads_ * head_dim_);
     std::size_t elems_per_layer = static_cast<std::size_t>(vram_num_pages_) * elems_per_page;
 
     std::size_t layer_offset = static_cast<std::size_t>(layer) * elems_per_layer;
@@ -1084,10 +1271,12 @@ gpu::Tensor PagedKVPool::v_view(uint32_t layer, PageId page) const {
     if (layer >= num_attention_layers_) return gpu::Tensor{};
     if (page >= vram_num_pages_) return gpu::Tensor{};
 
-    std::size_t elems_per_page = dtype_ == KVCacheDType::ROTG4
-        ? static_cast<std::size_t>(page_tokens_) * kv_heads_ *
-              ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format_, head_dim_)
-        : static_cast<std::size_t>(page_tokens_) * kv_heads_ * head_dim_;
+    std::size_t elems_per_page = dtype_ == KVCacheDType::SR_KV
+        ? static_cast<std::size_t>(::shelf::kernel::sr_kv_v_page_bytes(sr_kv_format_, kv_heads_, head_dim_))
+        : (dtype_ == KVCacheDType::ROTG4
+               ? static_cast<std::size_t>(page_tokens_) * kv_heads_ *
+                     ::shelf::kernel::rotg4_v_slot_bytes(rotg4_format_, head_dim_)
+               : static_cast<std::size_t>(page_tokens_) * kv_heads_ * head_dim_);
     std::size_t elems_per_layer = static_cast<std::size_t>(vram_num_pages_) * elems_per_page;
 
     std::size_t layer_offset = static_cast<std::size_t>(layer) * elems_per_layer;
@@ -1115,6 +1304,9 @@ Status PagedKVPool::copy_page_from(
     }
     if (dtype_ == KVCacheDType::ROTG4 && rotg4_format_ != src.rotg4_format_) {
         return Status::invalid_argument("KV page copy RotG4 format mismatch", __FILE__, __LINE__);
+    }
+    if (dtype_ == KVCacheDType::SR_KV && sr_kv_format_ != src.sr_kv_format_) {
+        return Status::invalid_argument("KV page copy SR-KV format mismatch", __FILE__, __LINE__);
     }
     if (page_tokens_ != src.page_tokens_ ||
         num_attention_layers_ != src.num_attention_layers_ ||
@@ -1148,7 +1340,7 @@ Status PagedKVPool::copy_page_from(
     if (&src == this && src_page == dst_page) return Status::make_ok();
     uint32_t src_sid = kInvalidSinkSlot;
     uint32_t dst_sid = kInvalidSinkSlot;
-    if (dtype_ == KVCacheDType::ROTG4 && sink_slots_ > 0u) {
+    if ((dtype_ == KVCacheDType::ROTG4 || dtype_ == KVCacheDType::SR_KV) && sink_slots_ > 0u) {
         src_sid = src.page_sink_slot(src_page);
         if (src_sid != kInvalidSinkSlot) {
             Status sink_st = ensure_sink_page(dst_page, stream);
@@ -1159,6 +1351,81 @@ Status PagedKVPool::copy_page_from(
             Status clear_st = clear_sink_device_if_dirty(dst_page, stream);
             if (!clear_st.ok()) return clear_st;
         }
+    }
+
+    if (dtype_ == KVCacheDType::SR_KV) {
+        const std::size_t k_pbytes =
+            ::shelf::kernel::sr_kv_k_page_bytes(sr_kv_format_, kv_heads_, head_dim_);
+        const std::size_t v_pbytes =
+            ::shelf::kernel::sr_kv_v_page_bytes(sr_kv_format_, kv_heads_, head_dim_);
+        for (uint32_t layer = 0u; layer < num_attention_layers_; ++layer) {
+            hipError_t err = hipMemcpyAsync(
+                k_view(layer, dst_page).data<uint8_t>(),
+                src.k_view(layer, src_page).data<uint8_t>(),
+                k_pbytes, hipMemcpyDeviceToDevice, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("copy_page_from SR-KV K", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            err = hipMemcpyAsync(
+                v_view(layer, dst_page).data<uint8_t>(),
+                src.v_view(layer, src_page).data<uint8_t>(),
+                v_pbytes, hipMemcpyDeviceToDevice, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("copy_page_from SR-KV V", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            if (src_sid != kInvalidSinkSlot && dst_sid != kInvalidSinkSlot &&
+                src.k_sink_pool_.ndim() > 0 && k_sink_pool_.ndim() > 0) {
+                const std::size_t elems_per_slot =
+                    static_cast<std::size_t>(sink_slot_tokens_) * kv_heads_ * head_dim_;
+                const std::size_t src_elems_layer =
+                    static_cast<std::size_t>(src.sink_slots_) * elems_per_slot;
+                const std::size_t dst_elems_layer =
+                    static_cast<std::size_t>(sink_slots_) * elems_per_slot;
+                const std::size_t s_off =
+                    static_cast<std::size_t>(layer) * src_elems_layer +
+                    static_cast<std::size_t>(src_sid) * elems_per_slot;
+                const std::size_t d_off =
+                    static_cast<std::size_t>(layer) * dst_elems_layer +
+                    static_cast<std::size_t>(dst_sid) * elems_per_slot;
+                const std::size_t s_bytes = elems_per_slot * sizeof(uint16_t);
+                err = hipMemcpyAsync(
+                    k_sink_pool_.data<uint16_t>() + d_off,
+                    src.k_sink_pool_.data<uint16_t>() + s_off,
+                    s_bytes, hipMemcpyDeviceToDevice, stream);
+                if (err != hipSuccess) {
+                    return Status::hip_error("copy_page_from SR-KV sink K", hipGetErrorString(err), __FILE__, __LINE__);
+                }
+                err = hipMemcpyAsync(
+                    v_sink_pool_.data<uint16_t>() + d_off,
+                    src.v_sink_pool_.data<uint16_t>() + s_off,
+                    s_bytes, hipMemcpyDeviceToDevice, stream);
+                if (err != hipSuccess) {
+                    return Status::hip_error("copy_page_from SR-KV sink V", hipGetErrorString(err), __FILE__, __LINE__);
+                }
+            }
+        }
+        if (src_sid != kInvalidSinkSlot && dst_sid != kInvalidSinkSlot &&
+            src.sr_kv_stats_pool_.ndim() > 0 && sr_kv_stats_pool_.ndim() > 0) {
+            const std::size_t sp_slot_elems =
+                static_cast<std::size_t>(num_attention_layers_) * kv_heads_ * 4u * head_dim_;
+            hipError_t err = hipMemcpyAsync(
+                sr_kv_stats_pool_.data<float>() + static_cast<std::size_t>(dst_sid) * sp_slot_elems,
+                src.sr_kv_stats_pool_.data<float>() + static_cast<std::size_t>(src_sid) * sp_slot_elems,
+                sp_slot_elems * sizeof(float), hipMemcpyDeviceToDevice, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("copy_page_from SR-KV stats_pool", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+            const std::size_t ss_slot_elems =
+                static_cast<std::size_t>(num_attention_layers_) * kv_heads_;
+            err = hipMemcpyAsync(
+                sr_kv_stats_state_.data<uint32_t>() + static_cast<std::size_t>(dst_sid) * ss_slot_elems,
+                src.sr_kv_stats_state_.data<uint32_t>() + static_cast<std::size_t>(src_sid) * ss_slot_elems,
+                ss_slot_elems * sizeof(uint32_t), hipMemcpyDeviceToDevice, stream);
+            if (err != hipSuccess) {
+                return Status::hip_error("copy_page_from SR-KV stats_state", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
+        return Status::make_ok();
     }
 
     for (uint32_t layer = 0; layer < num_attention_layers_; ++layer) {

@@ -229,7 +229,10 @@ int main(int argc, char** argv) {
     config.tp = static_cast<uint32_t>(opt.tp);
     config.private_target_weights = resolved.private_target_weights;
     config.private_target_lm_head = resolved.private_target_lm_head;
-    if (shelf::kernel::parse_rotg4_kv_cache_format(
+    if (shelf::kernel::parse_sr_kv_cache_format(
+            opt.kv_cache_dtype, config.sr_kv_format)) {
+        config.kv_cache_dtype = shelf::kernel::KVCacheDType::SR_KV;
+    } else if (shelf::kernel::parse_rotg4_kv_cache_format(
             opt.kv_cache_dtype, config.rotg4_kv_format)) {
         config.kv_cache_dtype = shelf::kernel::KVCacheDType::ROTG4;
     } else {

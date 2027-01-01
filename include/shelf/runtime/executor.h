@@ -299,6 +299,7 @@ struct ExecutorConfig {
     uint32_t kv_page_tokens = 16u;
     ::shelf::kernel::KVCacheDType kv_cache_dtype = ::shelf::kernel::KVCacheDType::BF16;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
+    ::shelf::kernel::SrKVCacheFormat sr_kv_format{};
     shelf::scheduling::StopTokens stop_tokens;
 };
 
@@ -473,6 +474,7 @@ struct GraphCacheSlot {
     const void* kv_pool_ptr = nullptr;
     ::shelf::execution::QsaTwoStageGraphKey qsa_stage_key{};
     ::shelf::state::PagedKVPoolRotG4View rotg4_view{};
+    ::shelf::state::PagedKVPoolSrKVView sr_kv_view{};
     ::shelf::state::QsaKeyStatePoolDeviceView qsa_view{};
     const void* ple_conv_base = nullptr;
     const void* token_device_src = nullptr;
@@ -513,6 +515,8 @@ struct Executor {
             ms.kv_fp8 = make_paged_kv_fp8_view(pool);
         } else if (pool.dtype() == KVCacheDType::ROTG4) {
             ms.kv_rotg4 = make_paged_kv_rotg4_view(pool);
+        } else if (pool.dtype() == KVCacheDType::SR_KV) {
+            ms.kv_sr_kv = make_paged_kv_sr_kv_view(pool);
         } else {
             ms.kv_bf16 = make_paged_kv_bf16_view(pool);
         }

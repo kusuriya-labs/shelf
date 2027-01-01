@@ -1,4 +1,5 @@
 #include <shelf/kernels/optimized/attention/paged_verify.h>
+#include <shelf/kernels/fused/attention/sr_kv.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
 #include <shelf/inference/execution/execution_context.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
@@ -35,6 +36,7 @@ namespace {
 using ::shelf::state::PagedKVPoolBF16View;
 using ::shelf::state::PagedKVPoolFP8View;
 using ::shelf::state::PagedKVPoolRotG4View;
+using ::shelf::state::PagedKVPoolSrKVView;
 using ::shelf::runtime::KernelId;
 
 bool qsa_sparse_supported(const PagedAttentionResolvedArgs& args,
@@ -66,6 +68,10 @@ constexpr uint32_t kQsaSparsePrefillMinTokens = ::shelf::runtime::kQsaSparsePref
 
 bool tiled_prefill_supported(const ::shelf::kernel::PagedAttentionCommonArgs& c,
                             ::shelf::kernel::KVCacheDType kv_dtype) {
+    if (kv_dtype == ::shelf::kernel::KVCacheDType::SR_KV) {
+        return c.tree_anc_offsets == nullptr && c.block_mask == nullptr &&
+               (c.head_dim == 128u || c.head_dim == 256u) && c.page_tokens == 16u;
+    }
     return c.tree_anc_offsets == nullptr &&
            (c.head_dim == 256u ||
             (c.head_dim == 128u && c.rows >= kPrefillKernelMinRows &&
@@ -98,12 +104,13 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args_direct(
     const uint32_t q_heads = req.q_features / req.head_dim;
 
     const uint32_t dtype_raw = ctx.model_state.kv_dtype;
-    if (dtype_raw > static_cast<uint32_t>(::shelf::kernel::KVCacheDType::ROTG4))
+    if (dtype_raw > static_cast<uint32_t>(::shelf::kernel::KVCacheDType::SR_KV))
         return Status::invalid_state("paged-attention: unknown KV dtype", __FILE__, __LINE__);
     const ::shelf::kernel::KVCacheDType kv_dtype =
         static_cast<::shelf::kernel::KVCacheDType>(dtype_raw);
     const bool fp8 = kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3;
     const bool rotg4 = kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4;
+    const bool sr_kv = kv_dtype == ::shelf::kernel::KVCacheDType::SR_KV;
 
     uint32_t page_tokens = 0, num_pages = 0, num_layers = 0, kv_heads = 0, pool_head_dim = 0;
     uint32_t ept = 0, epp = 0, epl = 0;
@@ -112,7 +119,25 @@ Result<PagedAttentionResolvedArgs> resolve_paged_attention_args_direct(
     out_args.output_dtype = req.output_dtype;
     out_args.qsa_top_k = req.qsa_top_k;
 
-    if (rotg4) {
+    if (sr_kv) {
+        const PagedKVPoolSrKVView& kv = ctx.model_state.kv_sr_kv;
+        if (kv.k_pool == nullptr || kv.v_pool == nullptr)
+            return Status::invalid_state("paged-attention: SR-KV pool null", __FILE__, __LINE__);
+        page_tokens = kv.page_tokens; num_pages = kv.num_pages;
+        num_layers = kv.num_attention_layers; kv_heads = kv.kv_heads; pool_head_dim = kv.head_dim;
+        ept = kv.kv_heads * kv.head_dim;
+        epp = kv.page_tokens * ept;
+        epl = kv.num_pages * epp;
+        out_args.k_sr_kv_pool = kv.k_pool; out_args.v_sr_kv_pool = kv.v_pool;
+        out_args.k_sr_kv_sink_pool = kv.k_sink_pool;
+        out_args.v_sr_kv_sink_pool = kv.v_sink_pool;
+        out_args.sr_kv_page_sink_ids = kv.page_sink_ids;
+        out_args.sr_kv_stats_pool = kv.stats_pool;
+        out_args.sr_kv_stats_state = kv.stats_state;
+        out_args.sr_kv_sink_slots = kv.sink_slots;
+        out_args.sr_kv_sink_slot_tokens = kv.sink_slot_tokens;
+        out_args.sr_kv_format = kv.format;
+    } else if (rotg4) {
         const PagedKVPoolRotG4View& kv = ctx.model_state.kv_rotg4;
         if (kv.k_pool == nullptr || kv.v_pool == nullptr)
             return Status::invalid_state("paged-attention: RotG4 pool null", __FILE__, __LINE__);
@@ -341,6 +366,7 @@ PagedAttentionPlan plan_paged_attention(
             : ctx.spec.max_visible_tokens;
     const uint32_t verify_min_vis = c.head_dim == 128u ? 128u : kPagedAttentionSplitMinVisible;
     if (!plan.use_prefill && ctx.num_requests == 1u && ctx.num_verify_requests == 1u &&
+        args.kv_dtype != ::shelf::kernel::KVCacheDType::SR_KV &&
         ::shelf::kernel::paged_verify_geometry(c) &&
         eff_visible >= verify_min_vis &&
         ctx.decode_attn_partials != nullptr) {
@@ -363,7 +389,8 @@ PagedAttentionPlan plan_paged_attention(
         }
     }
     if (!plan.use_prefill
-        && args.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4
+        && (args.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4 ||
+            args.kv_dtype == ::shelf::kernel::KVCacheDType::SR_KV)
         && ctx.decode_attn_partials != nullptr
         && args.common.q_heads % args.common.kv_heads == 0u) {
         const uint32_t q_per_kv = args.common.q_heads / args.common.kv_heads;
@@ -508,6 +535,19 @@ void fill_decode_pools(const PagedAttentionResolvedArgs& a,
                             ? PhysicalPagedAttentionVariant::Bf16FullHead
                             : PhysicalPagedAttentionVariant::Bf16PartialHead;
             break;
+        case ::shelf::kernel::KVCacheDType::SR_KV:
+            k.variant = PhysicalPagedAttentionVariant::SrKvPrefill;
+            k.k_pool = reinterpret_cast<uint64_t>(a.k_sr_kv_pool);
+            k.v_pool = reinterpret_cast<uint64_t>(a.v_sr_kv_pool);
+            k.k_extra_pool = reinterpret_cast<uint64_t>(a.k_sr_kv_sink_pool);
+            k.v_extra_pool = reinterpret_cast<uint64_t>(a.v_sr_kv_sink_pool);
+            k.page_sink_ids = reinterpret_cast<uint64_t>(a.sr_kv_page_sink_ids);
+            k.sr_kv_stats_pool = reinterpret_cast<uint64_t>(a.sr_kv_stats_pool);
+            k.sr_kv_stats_state = reinterpret_cast<uint64_t>(a.sr_kv_stats_state);
+            k.sink_slots = a.sr_kv_sink_slots;
+            k.sink_slot_tokens = a.sr_kv_sink_slot_tokens;
+            k.sr_kv_format = a.sr_kv_format;
+            break;
         default:
             k.variant = PhysicalPagedAttentionVariant::Unsupported;
             break;
@@ -545,6 +585,19 @@ void fill_prefill_pools(const PagedAttentionResolvedArgs& a,
             k.sink_slot_tokens = a.rotg4_sink_slot_tokens;
             k.rotg4_format = a.rotg4_format;
             break;
+        case ::shelf::kernel::KVCacheDType::SR_KV:
+            k.variant = PhysicalPagedAttentionVariant::SrKvPrefill;
+            k.k_pool = reinterpret_cast<uint64_t>(a.k_sr_kv_pool);
+            k.v_pool = reinterpret_cast<uint64_t>(a.v_sr_kv_pool);
+            k.k_extra_pool = reinterpret_cast<uint64_t>(a.k_sr_kv_sink_pool);
+            k.v_extra_pool = reinterpret_cast<uint64_t>(a.v_sr_kv_sink_pool);
+            k.page_sink_ids = reinterpret_cast<uint64_t>(a.sr_kv_page_sink_ids);
+            k.sr_kv_stats_pool = reinterpret_cast<uint64_t>(a.sr_kv_stats_pool);
+            k.sr_kv_stats_state = reinterpret_cast<uint64_t>(a.sr_kv_stats_state);
+            k.sink_slots = a.sr_kv_sink_slots;
+            k.sink_slot_tokens = a.sr_kv_sink_slot_tokens;
+            k.sr_kv_format = a.sr_kv_format;
+            break;
         default:
             k.variant = PhysicalPagedAttentionVariant::Unsupported;
             break;
@@ -558,6 +611,51 @@ PhysicalResolveStatus append_decode_region(
     if (a.kv_dtype != ::shelf::kernel::KVCacheDType::ROTG4 &&
         splits > 1u && region.tree_anc_offsets != nullptr)
         splits = 1u;
+
+    if (a.kv_dtype == ::shelf::kernel::KVCacheDType::SR_KV) {
+        const uint64_t per_split_bytes = static_cast<uint64_t>(region.rows) * region.q_heads *
+            (2u + region.head_dim) * sizeof(float);
+        if (ctx.decode_attn_partials == nullptr || per_split_bytes == 0u ||
+            per_split_bytes > ctx.decode_attn_partial_bytes ||
+            out.physical_count + 2u > kPhysicalPagedAttentionMaxKernels)
+            return PhysicalResolveStatus::NotApplicable;
+        splits = static_cast<uint32_t>(
+            std::min<uint64_t>(splits, ctx.decode_attn_partial_bytes / per_split_bytes));
+        const uint32_t q_per_kv = region.q_heads / region.kv_heads;
+        PhysicalPagedAttentionKernel& split = out.kernels[out.physical_count++];
+        split.variant = PhysicalPagedAttentionVariant::SrKvSplit;
+        split.common = region;
+        split.k_pool = reinterpret_cast<uint64_t>(a.k_sr_kv_pool);
+        split.v_pool = reinterpret_cast<uint64_t>(a.v_sr_kv_pool);
+        split.k_extra_pool = reinterpret_cast<uint64_t>(a.k_sr_kv_sink_pool);
+        split.v_extra_pool = reinterpret_cast<uint64_t>(a.v_sr_kv_sink_pool);
+        split.page_sink_ids = reinterpret_cast<uint64_t>(a.sr_kv_page_sink_ids);
+        split.sr_kv_stats_pool = reinterpret_cast<uint64_t>(a.sr_kv_stats_pool);
+        split.sr_kv_stats_state = reinterpret_cast<uint64_t>(a.sr_kv_stats_state);
+        split.sink_slots = a.sr_kv_sink_slots;
+        split.sink_slot_tokens = a.sr_kv_sink_slot_tokens;
+        split.partials = reinterpret_cast<uint64_t>(ctx.decode_attn_partials);
+        split.splits = splits;
+        split.q_per_kv = q_per_kv;
+        split.sr_kv_format = a.sr_kv_format;
+        split.grid = region.rows * region.kv_heads * splits;
+        split.workgroup = 128u;
+        PhysicalPagedAttentionKernel& reduce = out.kernels[out.physical_count++];
+        reduce.variant = PhysicalPagedAttentionVariant::SrKvReduce;
+        reduce.common = region;
+        reduce.page_sink_ids = reinterpret_cast<uint64_t>(a.sr_kv_page_sink_ids);
+        reduce.sr_kv_stats_pool = reinterpret_cast<uint64_t>(a.sr_kv_stats_pool);
+        reduce.sr_kv_stats_state = reinterpret_cast<uint64_t>(a.sr_kv_stats_state);
+        reduce.sink_slots = a.sr_kv_sink_slots;
+        reduce.sink_slot_tokens = a.sr_kv_sink_slot_tokens;
+        reduce.partials = reinterpret_cast<uint64_t>(ctx.decode_attn_partials);
+        reduce.splits = splits;
+        reduce.q_per_kv = q_per_kv;
+        reduce.sr_kv_format = a.sr_kv_format;
+        reduce.grid = region.rows * region.q_heads;
+        reduce.workgroup = region.head_dim;
+        return PhysicalResolveStatus::Applicable;
+    }
 
     if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4) {
         const uint64_t per_split_bytes = static_cast<uint64_t>(region.rows) * region.q_heads *
@@ -721,6 +819,10 @@ PhysicalResolveStatus append_qsa_region(const PagedAttentionResolvedArgs& a,
             k.qsa_q_rot_scratch_bytes = ctx.qsa_scores_bytes;
         }
     }
+    if (a.kv_dtype == ::shelf::kernel::KVCacheDType::SR_KV) {
+        return PhysicalResolveStatus::NotApplicable;
+    }
+
     if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4) {
         k.variant = PhysicalPagedAttentionVariant::QsaSparseRotG4Compact;
         k.common.layer = a.rotg4_source_layer;
@@ -853,7 +955,8 @@ Result<PhysicalResolveStatus> resolve_paged_attention_physical_from_args(
         const uint32_t stride = ::shelf::runtime::qsa_mask_bytes_for_blocks(blocks);
         uint32_t tile_rows = static_cast<uint32_t>(std::min<uint64_t>(
             a.common.rows, ctx.qsa_scores_bytes / stride));
-        if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4) {
+        if (a.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4 ||
+            a.kv_dtype == ::shelf::kernel::KVCacheDType::SR_KV) {
             const uint64_t partial_row_bytes = static_cast<uint64_t>(a.common.q_heads) *
                 plan.splits * (a.common.head_dim + 2u) * sizeof(float);
             tile_rows = static_cast<uint32_t>(std::min<uint64_t>(
@@ -1132,6 +1235,45 @@ hipError_t launch_paged_attention_physical(const PhysicalPagedAttentionPlan& pla
                 herr = ::shelf::kernel::launch_paged_verify_reduce(
                     k.common, plan.kv_dtype, reinterpret_cast<const float*>(k.partials),
                     k.splits, stream);
+                break;
+            case PhysicalPagedAttentionVariant::SrKvSplit:
+                herr = ::shelf::kernel::launch_attention_paged_sr_kv_split(
+                    k.common,
+                    ::shelf::kernel::SrKvAttentionDeviceView{
+                        reinterpret_cast<const uint8_t*>(k.k_pool),
+                        reinterpret_cast<const uint8_t*>(k.v_pool),
+                        reinterpret_cast<const uint16_t*>(k.k_extra_pool),
+                        reinterpret_cast<const uint16_t*>(k.v_extra_pool),
+                        reinterpret_cast<const uint32_t*>(k.page_sink_ids),
+                        reinterpret_cast<const float*>(k.sr_kv_stats_pool),
+                        reinterpret_cast<const uint32_t*>(k.sr_kv_stats_state),
+                        k.sink_slots, k.sink_slot_tokens, k.sr_kv_format},
+                    reinterpret_cast<float*>(k.partials), k.splits, stream);
+                break;
+            case PhysicalPagedAttentionVariant::SrKvReduce:
+                herr = ::shelf::kernel::launch_attention_paged_sr_kv_reduce(
+                    k.common,
+                    ::shelf::kernel::SrKvAttentionDeviceView{
+                        nullptr, nullptr, nullptr, nullptr,
+                        reinterpret_cast<const uint32_t*>(k.page_sink_ids),
+                        reinterpret_cast<const float*>(k.sr_kv_stats_pool),
+                        reinterpret_cast<const uint32_t*>(k.sr_kv_stats_state),
+                        k.sink_slots, k.sink_slot_tokens, k.sr_kv_format},
+                    reinterpret_cast<const float*>(k.partials), k.splits, stream);
+                break;
+            case PhysicalPagedAttentionVariant::SrKvPrefill:
+                herr = ::shelf::kernel::launch_attention_paged_sr_kv_prefill(
+                    k.common,
+                    ::shelf::kernel::SrKvAttentionDeviceView{
+                        reinterpret_cast<const uint8_t*>(k.k_pool),
+                        reinterpret_cast<const uint8_t*>(k.v_pool),
+                        reinterpret_cast<const uint16_t*>(k.k_extra_pool),
+                        reinterpret_cast<const uint16_t*>(k.v_extra_pool),
+                        reinterpret_cast<const uint32_t*>(k.page_sink_ids),
+                        reinterpret_cast<const float*>(k.sr_kv_stats_pool),
+                        reinterpret_cast<const uint32_t*>(k.sr_kv_stats_state),
+                        k.sink_slots, k.sink_slot_tokens, k.sr_kv_format},
+                    stream);
                 break;
             case PhysicalPagedAttentionVariant::RotG4Split:
                 herr = ::shelf::kernel::launch_attention_paged_rotg4_split(

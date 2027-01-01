@@ -238,6 +238,7 @@ enum class PhysicalKvAppendVariant : uint8_t {
     Bf16 = 0,
     Fp8E4M3 = 1,
     RotG4 = 2,
+    SrKv = 3,
     Unsupported = 255,
 };
 
@@ -256,10 +257,14 @@ struct PhysicalKvAppendLaunch {
     uint64_t k_extra_pool = 0;
     uint64_t v_extra_pool = 0;
     uint64_t page_sink_ids = 0;
+    uint64_t sr_kv_stats_pool = 0;
+    uint64_t sr_kv_stats_state = 0;
+    uint32_t sr_kv_rotary_dim = 0;
     uint32_t sink_slots = 0;
     uint32_t sink_slot_tokens = 0;
     uint32_t blocks_per_head = 0;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    ::shelf::kernel::SrKVCacheFormat sr_kv_format{};
     uint32_t grid = 0;
     uint32_t workgroup = 0;
 };
@@ -292,6 +297,9 @@ enum class PhysicalPagedAttentionVariant : uint8_t {
     VerifyReduce = 25,
     QsaSparseRotG4Compact = 26,
     QsaExpandTreeMask = 27,
+    SrKvSplit = 28,
+    SrKvReduce = 29,
+    SrKvPrefill = 30,
     Unsupported = 255,
 };
 
@@ -330,6 +338,9 @@ struct PhysicalPagedAttentionKernel {
     uint64_t qsa_q_rot_scratch = 0;
     uint64_t qsa_q_rot_scratch_bytes = 0;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    ::shelf::kernel::SrKVCacheFormat sr_kv_format{};
+    uint64_t sr_kv_stats_pool = 0;
+    uint64_t sr_kv_stats_state = 0;
 };
 
 inline constexpr uint32_t kPhysicalPagedAttentionMaxPrefillRegions = 64u;

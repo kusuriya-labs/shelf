@@ -2505,11 +2505,15 @@ Result<StepResult> ContinuousBatcher::step() {
                 all_ok = false;
             }
             const bool rotg4_sink_active =
-                kv_pool_.dtype() == KVCacheDType::ROTG4 &&
-                kv_pool_.rotg4_format().sink_tokens > 0u;
+                (kv_pool_.dtype() == KVCacheDType::ROTG4 &&
+                 kv_pool_.rotg4_format().sink_tokens > 0u) ||
+                (kv_pool_.dtype() == KVCacheDType::SR_KV &&
+                 kv_pool_.sr_kv_format().sink_tokens > 0u);
             bool any_in_sink = false;
             if (rotg4_sink_active) {
-                const uint32_t stoks = kv_pool_.rotg4_format().sink_tokens;
+                const uint32_t stoks = kv_pool_.dtype() == KVCacheDType::SR_KV
+                    ? kv_pool_.sr_kv_format().sink_tokens
+                    : kv_pool_.rotg4_format().sink_tokens;
                 for (uint32_t r = 0u; r < nreq; ++r) {
                     RuntimeRequest* req = resolve(plan.scheduled_requests[r]);
                     if (req != nullptr && req->sequence.position < stoks) {

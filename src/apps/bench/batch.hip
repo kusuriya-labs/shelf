@@ -47,7 +47,7 @@ void usage(FILE* f) {
         "                         (default 0; e.g. --device 0,2)\n"
         "  --tensor-parallel N    tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1)\n"
         "  --page-tokens N        (default 16)\n"
-        "  --kv-cache-dtype SPEC  bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
+        "  --kv-cache-dtype SPEC  bf16|fp8|rotg4[:FORMAT]|sr_kv[:FORMAT] (default bf16)\n"
         "  --rope-factor FACTOR   auto | 1 | 2 | 4 (default auto)\n"
         "  --arena-gib N          (default auto = free VRAM minus 1.125 GiB)\n"
         "  --prefix-tokens N      shared prefix length (default 512)\n"
@@ -347,7 +347,8 @@ int run_batch_loaded(const BatchOptions& opts,
 
     shelf::kernel::KVCacheDType kv_dtype = shelf::kernel::KVCacheDType::BF16;
     shelf::kernel::RotG4KVCacheFormat rotg4_format{};
-    if (!parse_kv_cache_dtype(opts.kv_cache_dtype, kv_dtype, rotg4_format)) {
+    shelf::kernel::SrKVCacheFormat sr_kv_format{};
+    if (!parse_kv_cache_dtype(opts.kv_cache_dtype, kv_dtype, rotg4_format, sr_kv_format)) {
         std::fprintf(stderr, "invalid kv_cache_dtype: %s\n", opts.kv_cache_dtype.c_str());
         return 2;
     }
@@ -376,7 +377,7 @@ int run_batch_loaded(const BatchOptions& opts,
 
     auto kv_pool_result = shelf::bench::create_bench_kv_pool(
         arena, opts, num_pages, seq_len, 2u,
-        num_attn_layers, kv_heads, head_dim, kv_dtype, rotg4_format);
+        num_attn_layers, kv_heads, head_dim, kv_dtype, rotg4_format, sr_kv_format);
     if (!kv_pool_result.ok()) {
         std::fprintf(stderr, "PagedKVPool::create failed: %s\n",
                      kv_pool_result.status().message().c_str());

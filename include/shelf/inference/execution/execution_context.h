@@ -90,6 +90,7 @@ struct PrefixBoundaryCaptureTarget {
 struct TpSegmentGraphKey {
     ::shelf::execution::QsaTwoStageGraphKey qsa_stage_key{};
     ::shelf::state::PagedKVPoolRotG4View rotg4_view{};
+    ::shelf::state::PagedKVPoolSrKVView sr_kv_view{};
     ::shelf::state::QsaKeyStatePoolDeviceView qsa_view{};
     uint32_t role = 0;
     uint32_t actual_rows = 0;

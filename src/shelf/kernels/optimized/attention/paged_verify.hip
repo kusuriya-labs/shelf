@@ -827,6 +827,8 @@ hipError_t launch_paged_verify_split(const PagedAttentionCommonArgs& a, KVCacheD
         return launch.template operator()<KVCacheDType::FP8_E4M3>();
     case KVCacheDType::BF16:
         return launch.template operator()<KVCacheDType::BF16>();
+    case KVCacheDType::SR_KV:
+        return hipErrorInvalidValue;
     }
     return hipErrorInvalidValue;
 }

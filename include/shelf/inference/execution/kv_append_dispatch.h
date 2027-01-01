@@ -35,6 +35,17 @@ struct KvAppendResolvedArgs {
     uint32_t rotg4_sink_slots = 0u;
     uint32_t rotg4_sink_slot_tokens = 0u;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
+    uint8_t* k_sr_kv_pool = nullptr;
+    uint8_t* v_sr_kv_pool = nullptr;
+    uint16_t* k_sr_kv_sink_pool = nullptr;
+    uint16_t* v_sr_kv_sink_pool = nullptr;
+    const uint32_t* sr_kv_page_sink_ids = nullptr;
+    float* sr_kv_stats_pool = nullptr;
+    uint32_t* sr_kv_stats_state = nullptr;
+    uint32_t sr_kv_sink_slots = 0u;
+    uint32_t sr_kv_sink_slot_tokens = 0u;
+    uint32_t sr_kv_rotary_dim = 0u;
+    ::shelf::kernel::SrKVCacheFormat sr_kv_format{};
 };
 
 Result<KvAppendResolvedArgs>

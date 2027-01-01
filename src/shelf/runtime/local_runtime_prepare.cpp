@@ -55,7 +55,8 @@ Result<std::size_t> finalize_local_runtime(
     std::uint32_t max_blocks_per_sequence, const state::GdnStatePoolLayout& gdn_layout,
     std::uint32_t page_tokens, std::uint32_t num_attention_layers, std::uint32_t kv_heads,
     std::uint32_t head_dim, kernel::KVCacheDType dtype,
-    kernel::RotG4KVCacheFormat rotg4_format) {
+    kernel::RotG4KVCacheFormat rotg4_format,
+    kernel::SrKVCacheFormat sr_kv_format) {
     if (!local.state_pools_ready()) {
         Status pools = local.create_state_pools(max_sequences, max_blocks_per_sequence,
                                                 gdn_layout);
@@ -67,7 +68,7 @@ Result<std::size_t> finalize_local_runtime(
         num_attention_layers, kv_heads, head_dim, dtype, rotg4_format,
         prepared.budget.host_pages,
         prepared.budget.far_lru.enabled ? prepared.budget.far_lru.slots_per_layer : 0u,
-        prepared.budget.vram_sink_tokens);
+        prepared.budget.vram_sink_tokens, sr_kv_format);
     if (!kv.ok()) {
         (void)local.shutdown();
         return kv;

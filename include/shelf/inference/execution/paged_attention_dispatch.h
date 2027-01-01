@@ -36,6 +36,16 @@ struct PagedAttentionResolvedArgs {
     uint32_t rotg4_sink_slot_tokens = 0u;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_format{};
     uint32_t rotg4_source_layer = 0u;
+    const uint8_t* k_sr_kv_pool = nullptr;
+    const uint8_t* v_sr_kv_pool = nullptr;
+    const uint16_t* k_sr_kv_sink_pool = nullptr;
+    const uint16_t* v_sr_kv_sink_pool = nullptr;
+    const uint32_t* sr_kv_page_sink_ids = nullptr;
+    const float* sr_kv_stats_pool = nullptr;
+    const uint32_t* sr_kv_stats_state = nullptr;
+    uint32_t sr_kv_sink_slots = 0u;
+    uint32_t sr_kv_sink_slot_tokens = 0u;
+    ::shelf::kernel::SrKVCacheFormat sr_kv_format{};
     // Block budget of the QSA select that produced block_mask (0 when the mask has no
     // QSA producer). A batch whose visible blocks fit the budget selects every block, so
     // the dense attention path is used instead of the masked one.

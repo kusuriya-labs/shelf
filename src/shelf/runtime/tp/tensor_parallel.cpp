@@ -200,7 +200,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
 
     const std::size_t kv_page_bytes = PagedKVPool::page_bytes(
         config.page_tokens, attention_layers, local_kv_heads, head_dim,
-        config.kv_cache_dtype, config.rotg4_kv_format);
+        config.kv_cache_dtype, config.rotg4_kv_format, config.sr_kv_format);
     if (kv_page_bytes == 0u) {
         return Status::invalid_state("KV page geometry is zero", __FILE__, __LINE__);
     }
@@ -470,6 +470,7 @@ Result<std::unique_ptr<TpRankRuntime::PreparedRank>> TpRankRuntime::prepare(
     budget_inputs.head_dim = head_dim;
     budget_inputs.dtype = config.kv_cache_dtype;
     budget_inputs.rotg4_format = config.rotg4_kv_format;
+    budget_inputs.sr_kv_format = config.sr_kv_format;
     budget_inputs.explicit_pages = config.kv_pool_pages;
     budget_inputs.requested_context_tokens =
         static_cast<std::uint64_t>(config.max_seq_len) + 1u;
@@ -517,7 +518,8 @@ Result<std::unique_ptr<TpRankRuntime>> TpRankRuntime::finalize(
         rank->local_, std::move(prepared_rank->prepared), config.max_scheduled_requests,
         prepared_rank->max_blocks_per_sequence, prepared_rank->gdn_layout, config.page_tokens,
         prepared_rank->attention_layers, prepared_rank->local_kv_heads,
-        prepared_rank->head_dim, config.kv_cache_dtype, config.rotg4_kv_format);
+        prepared_rank->head_dim, config.kv_cache_dtype, config.rotg4_kv_format,
+        config.sr_kv_format);
     if (!finalized.ok()) return finalized.status();
     const MemoryPlanReport& local_plan = rank->local_.memory_plan();
     plan.kv = local_plan.kv;
@@ -686,6 +688,7 @@ Status TpCoordinator::initialize(const TpCoordinatorConfig& config) {
         rank_config.page_tokens = config.page_tokens;
         rank_config.kv_cache_dtype = config.kv_cache_dtype;
         rank_config.rotg4_kv_format = config.rotg4_kv_format;
+        rank_config.sr_kv_format = config.sr_kv_format;
         rank_config.arena = arenas[r];
         rank_config.stream = streams[r];
         rank_config.working_set_reserve_bytes = config.working_set_reserve_bytes;

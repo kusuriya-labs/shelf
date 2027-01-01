@@ -25,7 +25,8 @@ select_paged_attention_implementation(const PagedAttentionSelectorInput& input) 
              input.output_dtype == ::shelf::runtime::ValueDType::F32) &&
             (input.kv_dtype == ::shelf::kernel::KVCacheDType::BF16 ||
              input.kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3 ||
-             input.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4)) {
+             input.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4 ||
+             input.kv_dtype == ::shelf::kernel::KVCacheDType::SR_KV)) {
             return PagedAttentionImplementation::Optimized;
         }
         return PagedAttentionImplementation::Correctness;
@@ -35,7 +36,8 @@ select_paged_attention_implementation(const PagedAttentionSelectorInput& input) 
         if (input.output_dtype == ::shelf::runtime::ValueDType::F32 &&
             (input.kv_dtype == ::shelf::kernel::KVCacheDType::BF16 ||
              input.kv_dtype == ::shelf::kernel::KVCacheDType::FP8_E4M3 ||
-             input.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4)) {
+             input.kv_dtype == ::shelf::kernel::KVCacheDType::ROTG4 ||
+             input.kv_dtype == ::shelf::kernel::KVCacheDType::SR_KV)) {
             return PagedAttentionImplementation::Optimized;
         }
         return PagedAttentionImplementation::Correctness;

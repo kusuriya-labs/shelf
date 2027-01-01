@@ -231,6 +231,7 @@ public:
         if (pool_ == nullptr) return nullptr;
         if (pool_->dtype() == KVCacheDType::FP8_E4M3) return &fp8_view_;
         if (pool_->dtype() == KVCacheDType::ROTG4) return &rotg4_view_;
+        if (pool_->dtype() == KVCacheDType::SR_KV) return &sr_kv_view_;
         return &bf16_view_;
     }
 
@@ -267,6 +268,8 @@ private:
             fp8_view_ = make_paged_kv_fp8_view(*pool_);
         } else if (pool_->dtype() == KVCacheDType::ROTG4) {
             rotg4_view_ = make_paged_kv_rotg4_view(*pool_);
+        } else if (pool_->dtype() == KVCacheDType::SR_KV) {
+            sr_kv_view_ = make_paged_kv_sr_kv_view(*pool_);
         } else {
             bf16_view_ = make_paged_kv_bf16_view(*pool_);
         }
@@ -277,6 +280,7 @@ private:
     PagedKVPoolBF16View bf16_view_{};
     PagedKVPoolFP8View fp8_view_{};
     PagedKVPoolRotG4View rotg4_view_{};
+    PagedKVPoolSrKVView sr_kv_view_{};
 };
 
 class GdnStatePoolAdapter final : public IStatePool {

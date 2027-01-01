@@ -137,6 +137,7 @@ struct ComputeConfig {
     uint32_t tp = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_kv_format{};
+    kernel::SrKVCacheFormat sr_kv_format{};
     bool kv_cache_dtype_auto = false;
     uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;

@@ -56,7 +56,8 @@ Status LocalRuntime::create_kv_pool(std::uint32_t physical_pages, std::uint32_t 
                                     kernel::RotG4KVCacheFormat rotg4_format,
                                     std::uint32_t host_pages,
                                     std::uint32_t far_lru_slots_per_layer,
-                                    std::uint32_t vram_sink_tokens) {
+                                    std::uint32_t vram_sink_tokens,
+                                    kernel::SrKVCacheFormat sr_kv_format) {
     if (arena_ == nullptr) {
         return Status::invalid_state("local runtime has no arena", __FILE__, __LINE__);
     }
@@ -65,7 +66,7 @@ Status LocalRuntime::create_kv_pool(std::uint32_t physical_pages, std::uint32_t 
     auto result = PagedKVPool::create(*arena_, physical_pages, page_tokens,
                                       num_attention_layers, kv_heads, head_dim, dtype,
                                       rotg4_format, host_pages, far_lru_slots_per_layer,
-                                      vram_sink_tokens);
+                                      vram_sink_tokens, sr_kv_format);
     if (!result.ok()) return result.status();
     kv_pool_.emplace(result.release());
     Status reg = state_pools_.add_pool(state::wrap_paged_kv_pool(*kv_pool_));
